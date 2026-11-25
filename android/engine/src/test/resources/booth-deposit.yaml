@@ -1,0 +1,35 @@
+dalkak: 1                      # 형식 버전
+id: booth-deposit              # 소문자, 숫자, 하이픈
+name: 입금 알림 전달
+version: 1.0.0
+description: 은행 입금 알림을 서버로 보낸다.
+enabled: true
+
+vars:
+  endpoint: { type: string, default: "https://example.com/deposit" }
+  token: { type: string, secret: true }     # 내보내기와 공유 시 값이 지워진다
+
+when:                          # 하나라도 맞으면 시작
+  - notification.received:
+      app: com.shinhan.sbanking
+      text_contains: 입금
+
+if:                            # 전부 맞아야 실행
+  - battery.above: { percent: 5 }
+
+do:
+  - http.request:
+      method: POST
+      url: "{{vars.endpoint}}"
+      headers: { Authorization: "Bearer {{vars.token}}" }
+      body: { text: "{{trigger.text}}", at: "{{run.started_at}}" }
+      timeout: 15s
+      retry: { max: 3, backoff: 10s }
+      save_as: res
+  - if:
+      cond: "{{res.status}} >= 400"
+      then:
+        - notify: { title: 전달 실패, text: "서버 응답 {{res.status}}" }
+
+on_error:                      # 어느 단계든 최종 실패하면 실행
+  - notify: { title: "{{macro.name}} 실패", text: "{{error.message}}" }
