@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DESIGN.md 3절 surface 라이트 -->
+    <color name="window_background">#FAFAFC</color>
+    <color name="ic_launcher_background">#3D5AFE</color>
+</resources>

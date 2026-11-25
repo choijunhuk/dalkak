@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DESIGN.md 3절 surface 다크 -->
+    <color name="window_background">#121318</color>
+</resources>

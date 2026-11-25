@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">딸깍</string>
+
+    <!-- 하단 탭 -->
+    <string name="tab_home">홈</string>
+    <string name="tab_macros">매크로</string>
+    <string name="tab_market">마켓</string>
+    <string name="tab_settings">설정</string>
+
+    <!-- 역할 -->
+    <string name="role_when">언제</string>
+    <string name="role_if">조건</string>
+    <string name="role_do">실행</string>
+
+    <!-- 공통 -->
+    <string name="create_first_macro">첫 매크로 만들기</string>
+    <string name="empty_macros_title">아직 매크로가 없어요</string>
+    <string name="empty_macros_body">알림이 오거나 시간이 되면 할 일을 자동으로 하게 만들어 보세요.</string>
+
+    <!-- 홈 -->
+    <string name="home_suggestions">이런 매크로는 어때요</string>
+    <string name="try_it">써 보기</string>
+    <string name="suggest_deposit_title">입금 알림을 서버로 전달</string>
+    <string name="suggest_deposit_when">은행 앱 알림을 받으면</string>
+    <string name="suggest_deposit_do">서버로 보내기</string>
+    <string name="suggest_charge_title">충전하면 소리 끄기</string>
+    <string name="suggest_charge_when">충전기를 꽂으면</string>
+    <string name="suggest_charge_do">소리 모드 바꾸기</string>
+    <string name="suggest_evening_title">매일 저녁 알림</string>
+    <string name="suggest_evening_when">매일 오후 6시가 되면</string>
+    <string name="suggest_evening_do">알림 띄우기</string>
+
+    <!-- 매크로 -->
+    <string name="add_macro">매크로 추가</string>
+
+    <!-- 마켓 -->
+    <string name="market_title">마켓은 준비 중이에요</string>
+    <string name="market_body">다른 사람이 만든 매크로를 골라 설치하는 곳이에요. 조금만 기다려 주세요.</string>
+
+    <!-- 설정 -->
+    <string name="settings_general">일반</string>
+    <string name="settings_general_sub">테마, 언어</string>
+    <string name="settings_run">실행</string>
+    <string name="settings_run_sub">실패 알림, 기록 보관 기간, 동시 실행</string>
+    <string name="settings_files">파일</string>
+    <string name="settings_files_sub">동기화 폴더, 백업, 가져오기</string>
+    <string name="settings_dev">개발자</string>
+    <string name="settings_dev_sub">adb 트리거, webhook 주소, HTTP 로그 상세</string>
+    <string name="settings_account">계정</string>
+    <string name="settings_account_sub">로그인, 구독, 슬롯</string>
+</resources>
