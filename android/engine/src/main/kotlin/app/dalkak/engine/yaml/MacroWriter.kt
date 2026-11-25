@@ -21,11 +21,15 @@ class MacroWriter {
             else {
                 appendLine("vars:")
                 document.variables.forEach { variable ->
-                    val name = quote(variable.name)
-                    if (name.length > 1_024) {
-                        appendLine("  ? $name")
+                    val quote = quotation(variable.name)
+                    if (quote.length > 1_024) {
+                        append("  ? ").appendQuoted(variable.name, quote)
+                        appendLine()
                         appendLine("  :")
-                    } else appendLine("  $name:")
+                    } else {
+                        append("  ").appendQuoted(variable.name, quote)
+                        appendLine(":")
+                    }
                     field(4, "type", variable.type)
                     variable.default?.let { field(4, "default", it) }
                     if (variable.secret) field(4, "secret", true)
@@ -84,9 +88,11 @@ class MacroWriter {
     }
 
     private fun LimitedOutput.item(indent: Int, type: String, params: Map<String, Any?>) {
-        val key = key(type)
-        if (key.length > 1_024) {
-            appendLine("${" ".repeat(indent)}- ? $key")
+        val quote = keyQuotation(type)
+        append(" ".repeat(indent)).append("- ")
+        if ((quote?.length ?: type.length) > 1_024) {
+            append("? ").appendKey(type, quote)
+            appendLine()
             if (params.isEmpty()) appendLine("${" ".repeat(indent + 2)}: {}")
             else {
                 appendLine("${" ".repeat(indent + 2)}:")
@@ -94,37 +100,44 @@ class MacroWriter {
             }
             return
         }
-        if (params.isEmpty()) { appendLine("${" ".repeat(indent)}- $key: {}"); return }
-        appendLine("${" ".repeat(indent)}- $key:")
+        appendKey(type, quote)
+        if (params.isEmpty()) { appendLine(": {}"); return }
+        appendLine(":")
         params.toSortedMap().forEach { (key, value) -> field(indent + 4, key, value) }
     }
 
     private fun LimitedOutput.field(indent: Int, key: String, value: Any?) {
         val spaces = " ".repeat(indent)
-        val quoted = key(key)
-        if (quoted.length > 1_024) {
-            appendLine("$spaces? $quoted")
+        val quote = keyQuotation(key)
+        append(spaces)
+        if ((quote?.length ?: key.length) > 1_024) {
+            append("? ").appendKey(key, quote)
+            appendLine()
             append("$spaces: ")
-        } else append("$spaces$quoted: ")
+        } else appendKey(key, quote).append(": ")
         scalar(value)
         appendLine()
     }
 
-    private fun key(value: String): String =
-        if (plainKey.matches(value) && value.lowercase() !in reservedKeys) value else quote(value)
+    private fun keyQuotation(value: String): Quotation? =
+        if (plainKey.matches(value) && value.lowercase() !in reservedKeys) null else quotation(value)
+
+    private fun LimitedOutput.appendKey(value: String, quote: Quotation?): LimitedOutput =
+        if (quote == null) append(value) else appendQuoted(value, quote)
 
     private fun LimitedOutput.scalar(value: Any?) {
         when (value) {
             null -> append("null")
-            is String -> append(quote(value))
+            is String -> appendQuoted(value, quotation(value))
             is Boolean, is Number -> append(value.toString())
             is Map<*, *> -> {
                 append('{')
                 value.entries.sortedBy { it.key.toString() }.forEachIndexed { index, (key, child) ->
                     if (index > 0) append(", ")
-                    val quoted = quote(key.toString())
-                    if (quoted.length > 1_024) append("? ")
-                    append(quoted).append(": ")
+                    val name = key.toString()
+                    val quote = quotation(name)
+                    if (quote.length > 1_024) append("? ")
+                    appendQuoted(name, quote).append(": ")
                     scalar(child)
                 }
                 append('}')
@@ -137,63 +150,79 @@ class MacroWriter {
                 }
                 append(']')
             }
-            else -> append(quote(value.toString()))
+            else -> {
+                val text = value.toString()
+                appendQuoted(text, quotation(text))
+            }
         }
     }
 
-    private fun quote(value: String): String {
+    private data class Quotation(val single: Boolean, val length: Int)
+
+    private fun quotation(value: String): Quotation {
         require(value.length <= MAX_DOCUMENT_BYTES) { "정규 형식이 256 KB 제한을 넘었습니다" }
-        val doubleQuoted = doubleQuote(value)
-        val singleQuoted = if (singleQuotedPrintable(value)) "'${value.replace("'", "''")}'" else null
-        return if (singleQuoted != null && singleQuoted.length < doubleQuoted.length) singleQuoted else doubleQuoted
-    }
-
-    private fun singleQuotedPrintable(value: String): Boolean {
+        var singleLength = value.length + 2
+        var doubleLength = singleLength
+        var singleAllowed = true
         var index = 0
         while (index < value.length) {
-            val char = value[index]
-            if (Character.isHighSurrogate(char) && value.getOrNull(index + 1)?.let(Character::isLowSurrogate) == true) {
+            if (value.hasSurrogatePairAt(index)) {
                 index += 2
                 continue
             }
-            if (char.code !in 0x20..0x7e && char.code !in 0xa0..0xd7ff && char.code !in 0xe000..0xfffd ||
-                char == '\u2028' || char == '\u2029') return false
-            index++
+            val char = value[index++]
+            val escape = doubleEscape(char)
+            if (escape != null) {
+                doubleLength += if (escape == UNICODE_ESCAPE) 5 else 1
+                if (char != '"' && char != '\\') singleAllowed = false
+            }
+            if (char == '\'') singleLength++
         }
-        return true
+        return if (singleAllowed && singleLength < doubleLength) Quotation(true, singleLength)
+        else Quotation(false, doubleLength)
     }
 
-    private fun doubleQuote(value: String): String = buildString {
-        append('"')
+    private fun LimitedOutput.appendQuoted(value: String, quote: Quotation): LimitedOutput {
+        val delimiter = if (quote.single) '\'' else '"'
+        append(delimiter)
+        var literalStart = 0
         var index = 0
         while (index < value.length) {
-            val char = value[index]
-            if (Character.isHighSurrogate(char) && value.getOrNull(index + 1)?.let(Character::isLowSurrogate) == true) {
-                append(char)
-                append(value[index + 1])
-                index += 2
+            val char = value[index++]
+            if (value.hasSurrogatePairAt(index - 1)) {
+                index++
                 continue
             }
-            when (char) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (char.code < 0x20 || char.code in 0x7f..0x9f ||
-                    char.code in 0xd800..0xdfff || char.code in 0xfffe..0xffff ||
-                    char == '\u2028' || char == '\u2029') {
-                    append("\\u%04X".format(char.code))
-                } else {
-                    append(char)
+            val escape = if (quote.single) "''".takeIf { char == '\'' } else doubleEscape(char)
+            if (escape != null) {
+                append(value, literalStart, index - 1)
+                append(escape)
+                if (escape == UNICODE_ESCAPE) {
+                    for (shift in 12 downTo 0 step 4) append(HEX[(char.code shr shift) and 0xf])
                 }
+                literalStart = index
             }
-            index++
         }
-        append('"')
+        return append(value, literalStart, value.length).append(delimiter)
+    }
+
+    private fun String.hasSurrogatePairAt(index: Int): Boolean =
+        Character.isHighSurrogate(this[index]) && index < lastIndex && Character.isLowSurrogate(this[index + 1])
+
+    private fun doubleEscape(char: Char): String? = when (char) {
+        '"' -> "\\\""
+        '\\' -> "\\\\"
+        '\n' -> "\\n"
+        '\r' -> "\\r"
+        '\t' -> "\\t"
+        else -> if (char.code < 0x20 || char.code in 0x7f..0x9f ||
+            char.code in 0xd800..0xdfff || char.code in 0xfffe..0xffff ||
+            char == '\u2028' || char == '\u2029') UNICODE_ESCAPE else null
     }
 
     private companion object {
+        const val UNICODE_ESCAPE = "\\u"
+        const val HEX = "0123456789ABCDEF"
         val plainKey = Regex("[A-Za-z_][A-Za-z0-9_.-]*")
         val reservedKeys = setOf("true", "false", "null")
     }

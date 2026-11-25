@@ -171,16 +171,22 @@ class MacroYamlTest {
 
     @Test
     fun writerRejectsOversizedOutputBeforeRenderingLaterSteps() {
-        val payload = "x".repeat(200_000)
-        val action = Step.Action("log", mapOf("message" to mapOf("nested" to List(300) { payload })))
-        val document = MacroDoc(MacroMetadata("sample", "sample", "1.0.0"),
-            triggers = listOf(Trigger("manual")), steps = listOf(action))
+        val longScalar = "x".repeat(200_000)
+        val cases = listOf(
+            "later entries" to mapOf("nested" to List(300) { longScalar }),
+            "escape-heavy scalar" to "\u0001".repeat(60_000),
+        )
         val bean = ManagementFactory.getThreadMXBean() as ThreadMXBean
         val thread = Thread.currentThread().id
-        val before = bean.getThreadAllocatedBytes(thread)
-        assertFailsWith<IllegalArgumentException> { MacroWriter().write(document) }
-        val allocated = bean.getThreadAllocatedBytes(thread) - before
-        assertTrue(allocated < 20L * 1024 * 1024, "Writer allocated $allocated bytes after passing 256 KiB")
+        for ((label, payload) in cases) {
+            val action = Step.Action("log", mapOf("message" to payload))
+            val document = MacroDoc(MacroMetadata("sample", "sample", "1.0.0"),
+                triggers = listOf(Trigger("manual")), steps = listOf(action))
+            val before = bean.getThreadAllocatedBytes(thread)
+            assertFailsWith<IllegalArgumentException> { MacroWriter().write(document) }
+            val allocated = bean.getThreadAllocatedBytes(thread) - before
+            assertTrue(allocated < 20L * 1024 * 1024, "$label allocated $allocated bytes after passing 256 KiB")
+        }
     }
 
     @Test

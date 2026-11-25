@@ -17,7 +17,11 @@ import app.dalkak.engine.yaml.MacroWriter
 import app.dalkak.engine.yaml.ParseResult
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.time.Instant
+import java.util.Base64
+import java.util.spi.ToolProvider
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -500,6 +504,98 @@ class ExecutorTest {
     }
 
     @Test
+    fun jsonEscapeAfterLiteralBackslashIsRedactedInValuesKeysAndErrors() = runTest {
+        val doc = macro("""
+            do:
+              - http.request: {url: 'https://example.com'}
+              - notify: {title: test, text: fail}
+        """).copy(variables = listOf(VarDecl("token", "string", "\ndemo", secret = true)))
+        val echoed = "prefix \\\\ndemo suffix"
+        val masked = "prefix \\*** suffix"
+        val record = Executor(ActionHandler { type, _ ->
+            if (type == "notify") throw ActionFailure(echoed)
+            mapOf(echoed to listOf(echoed))
+        }).run(doc, RunContext(event))
+
+        assertEquals(mapOf(masked to listOf(masked)), record.steps.first().output)
+        assertEquals(masked, record.errorMessage)
+        assertEquals(listOf(masked), record.steps.last().attemptErrors)
+    }
+
+    @Test
+    fun redactsWrappedBase64AndRepeatedPercentEncoding() {
+        val mask = SecretMask().apply {
+            add("ab?>")
+            add("demo-key")
+        }
+        val echoes = listOf(
+            "t=YWI%2FPg%3D%3D&x=1",
+            "t=YWi%2fpg%3d%3d&x=1",
+            """{"t":"YWI\/Pg=="}""",
+            "%2564%2565%256D%256F%252D%256B%2565%2579",
+        )
+        assertEquals(listOf("t=***&x=1", "***", """{"t":"***"}""", "***"), echoes.map(mask::text))
+        val unrelatedEscape = "t=YWi/pg==&x=%20"
+        assertEquals(unrelatedEscape, mask.text(unrelatedEscape))
+    }
+
+    @Test
+    fun redactsJsonWrappedEncodingsAndPercentWrappedJson() {
+        val mask = SecretMask().apply {
+            add("demo key")
+            add("\ndemo\ttest")
+        }
+        val echoes = listOf(
+            """prefix demo\u002520key suffix""",
+            """prefix \\ndemo\\ttest suffix""",
+            """prefix \\ndemo\ttest suffix""",
+            "prefix %5Cndemo%5Cttest suffix",
+        )
+        assertEquals(listOf("prefix *** suffix", "prefix *** suffix", "prefix \\*** suffix", "***"),
+            echoes.map(mask::text))
+    }
+
+    @Test
+    fun redactionPreservesKnownSpansAndHidesUnmappedValuesCompletely() {
+        val mask = SecretMask().apply { add("demo key") }
+        assertEquals(listOf("prefix *** suffix", "prefix *** suffix", "***"), listOf(
+            "prefix demo%20key suffix",
+            "prefix demo%2520key suffix",
+            "prefix demo%2520%256Bey suffix",
+        ).map(mask::text))
+    }
+
+    @Test
+    fun wrappedShortSecretMatchesOnlyTheWholeValue() {
+        val mask = SecretMask().apply { add("😀éx") }
+        val wrapped = "%38%4A%2B%59%67%4D%4F%70%65%41%3D%3D"
+        assertEquals("***", mask.text(wrapped))
+        assertEquals("prefix $wrapped suffix", mask.text("prefix $wrapped suffix"))
+    }
+
+    @Test
+    fun redactionStopsAtThreePercentLayersAndDoesNotDecodeCompositeBase64() {
+        val mask = SecretMask().apply { add("demo-key") }
+        val threeLayers = "%252564%252565%25256D%25256F%25252D%25256B%252565%252579"
+        val fourLayers = threeLayers.replace("%", "%25")
+        val basicAuth = Base64.getEncoder().encodeToString("user:demo-key".toByteArray())
+        assertEquals(listOf("***", fourLayers, basicAuth), listOf(threeLayers, fourLayers, basicAuth).map(mask::text))
+    }
+
+    @Test
+    fun urlEncodingUsesTheAndroid26MethodSignature() {
+        val output = StringWriter()
+        val javap = ToolProvider.findFirst("javap").orElseThrow()
+        val engineClasses = java.io.File(SecretMask::class.java.protectionDomain.codeSource.location.toURI())
+        PrintWriter(output).use { writer ->
+            assertEquals(0, javap.run(writer, writer, "-c", "-p", "-classpath", engineClasses.path, SecretMask::class.java.name))
+        }
+        val calls = output.toString()
+        assertContains(calls, "URLEncoder.encode:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+        assertFalse("URLEncoder.encode:(Ljava/lang/String;Ljava/nio/charset/Charset;)" in calls)
+    }
+
+    @Test
     fun masksLongNearMatchesWithinTwoSeconds() {
         val mask = SecretMask().apply {
             add("a".repeat(32_000) + "b")
@@ -510,6 +606,12 @@ class ExecutorTest {
         val (recorded, elapsed) = measureTimedValue { mask.text(input) }
         assertTrue(elapsed < 2.seconds, "Masking took $elapsed")
         assertEquals("\\" + "a".repeat(8_191) + "… [247812 characters dropped]", recorded)
+
+        mask.add("\nfinish-token")
+        val overlappingEscape = "\\\\" + "a".repeat(256_000) + "\\\\nfinish-token"
+        val (escapedRecord, escapedElapsed) = measureTimedValue { mask.text(overlappingEscape) }
+        assertTrue(escapedElapsed < 2.seconds, "Masking overlapping JSON starts took $escapedElapsed")
+        assertEquals("\\\\" + "a".repeat(8_190) + "… [247814 characters dropped]", escapedRecord)
     }
 
     @Test
