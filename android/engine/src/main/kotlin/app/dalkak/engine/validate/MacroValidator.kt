@@ -7,6 +7,8 @@ import app.dalkak.engine.model.Condition
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.MAX_CALL_DEPTH
 import app.dalkak.engine.model.MAX_REPEAT
+import app.dalkak.engine.model.MAX_RETRIES
+import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.StepOptions
@@ -239,8 +241,10 @@ object MacroValidator {
         private fun inspectOptions(options: StepOptions, path: String, fallback: SourcePosition) {
             options.timeout?.let { checkDuration(it, "$path.timeout", fallback, allowZero = false) }
             options.retry?.let { retry ->
-                if (retry.max !in 0 until Int.MAX_VALUE) error("$path.retry.max", fallback, "retry.max는 0 이상 ${Int.MAX_VALUE - 1} 이하여야 합니다.")
-                checkDuration(retry.backoff, "$path.retry.backoff", fallback, allowZero = true)
+                if (retry.max !in 0..MAX_RETRIES) error("$path.retry.max", fallback, "retry.max는 0부터 $MAX_RETRIES 사이여야 합니다.")
+                if (durationMillis(retry.backoff)?.let { it <= MAX_RETRY_BACKOFF_MILLIS } != true) {
+                    error("$path.retry.backoff", fallback, "retry.backoff는 0ms부터 1h 사이여야 합니다.")
+                }
             }
             options.saveAs?.let { saveAs ->
                 if (saveAs in declared) error("$path.save_as", fallback, "save_as 이름이 선언된 변수와 겹칩니다: $saveAs")

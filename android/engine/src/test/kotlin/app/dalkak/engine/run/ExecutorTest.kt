@@ -24,6 +24,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTimedValue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExecutorTest {
@@ -46,11 +48,14 @@ class ExecutorTest {
             MacroValidator.permissions(reparsed),
         )
 
+        val token = "9f18c6ea4f5d4cafbe1b2f021a84de90"
         val calls = mutableListOf<Pair<String, Map<String, Any?>>>()
         val executor = Executor(
             actionHandler = ActionHandler { type, params ->
                 calls += type to params
-                if (type == "http.request") mapOf("status" to 503) else emptyMap()
+                if (type == "http.request") {
+                    mapOf("status" to 503, "body" to mapOf("ref-$token" to "temporarily unavailable"))
+                } else emptyMap()
             },
             conditionProbe = ConditionProbe { id, params ->
                 assertEquals("battery.above", id)
@@ -61,7 +66,7 @@ class ExecutorTest {
         )
         val record = executor.run(reparsed, RunContext(
             TriggerEvent("notification.received", mapOf("text" to "입금 5,000원")),
-            variables = mapOf("token" to "fixture-credential"),
+            variables = mapOf("token" to token),
             runId = "fixture-run",
         ))
         assertEquals(RunStatus.SUCCESS, record.status)
@@ -74,12 +79,18 @@ class ExecutorTest {
         assertEquals(listOf("http.request", "notify"), calls.map { it.first })
         assertEquals("POST", calls[0].second["method"])
         assertEquals("https://example.com/deposit", calls[0].second["url"])
-        assertEquals(mapOf("Authorization" to "Bearer fixture-credential"), calls[0].second["headers"])
+        assertEquals(mapOf("Authorization" to "Bearer $token"), calls[0].second["headers"])
         assertEquals(mapOf("text" to "입금 5,000원", "at" to now.toString()), calls[0].second["body"])
         assertEquals("서버 응답 503", calls[1].second["text"])
         assertEquals(listOf("do[0]", "do[1]", "do[1].then[0]"), record.steps.map { it.path })
-        assertEquals(mapOf("Authorization" to "Bearer ***"), record.steps.first().input["headers"])
-        assertFalse("fixture-credential" in record.toString())
+        assertEquals(listOf("http.request", "if", "notify"), record.steps.map { it.typeId })
+        assertEquals(calls[0].second + ("headers" to mapOf("Authorization" to "Bearer ***")), record.steps[0].input)
+        assertEquals(mapOf("status" to 503, "body" to mapOf("ref-***" to "temporarily unavailable")), record.steps[0].output)
+        assertEquals(mapOf("cond" to "{{res.status}} >= 400"), record.steps[1].input)
+        assertEquals(mapOf("matched" to true), record.steps[1].output)
+        assertEquals(mapOf("title" to "전달 실패", "text" to "서버 응답 503"), record.steps[2].input)
+        assertEquals(emptyMap(), record.steps[2].output)
+        assertFalse(token in record.toString())
     }
 
     @Test
@@ -398,15 +409,149 @@ class ExecutorTest {
         })
         val result = executor.run(document, RunContext(event, variables = mapOf("token" to secret)))
         assertEquals(RunStatus.FAILED, result.status)
-        assertFalse(secret in result.errorMessage.orEmpty())
+        assertFalse(secret in result.toString())
         assertEquals("https://example.com/***", result.steps[0].input["url"])
         assertEquals(mapOf("Authorization" to "Bearer ***"), result.steps[0].input["headers"])
         assertEquals(mapOf("items" to listOf("prefix *** suffix")), result.steps[0].input["body"])
-        assertEquals(mapOf("echo" to "***", "key-$secret" to listOf("value-***")), result.steps[0].output)
+        assertEquals(mapOf("echo" to "***", "key-***" to listOf("value-***")), result.steps[0].output)
         assertEquals(listOf("server echoed ***"), result.steps[0].attemptErrors)
         assertEquals("repeat ***", result.steps[1].output["message"])
         assertEquals("notification rejected: ***", result.errorMessage)
         assertEquals("caught notification rejected: ***", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun redactsCollidingMapKeysFromTriggerInputsAndHandlerOutputs() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, default: demo-key, secret: true}
+            do:
+              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}'}
+        """)
+        val payload = linkedMapOf(
+            "key-demo-key" to "first",
+            "key-***" to "second",
+            "key-***#2" to "third",
+            "nested" to listOf(mapOf("demo-key" to "fourth", "***" to "fifth")),
+        )
+        val record = Executor(ActionHandler { _, params ->
+            assertEquals(payload, params["body"])
+            payload
+        }).run(doc, RunContext(event.copy(values = mapOf("payload" to payload))))
+
+        val recorded = assertIs<Map<*, *>>(record.steps.single().input["body"])
+        assertEquals(recorded, record.steps.single().output)
+        assertEquals(payload.values.take(3), recorded.values.take(3))
+        assertEquals(4, recorded.size)
+        assertEquals(listOf("fourth", "fifth"), assertIs<Map<*, *>>(assertIs<List<*>>(recorded["nested"]).single()).values.toList())
+        assertFalse("demo-key" in record.toString())
+    }
+
+    @Test
+    fun redactsExactNumericAndBooleanSecretEchoes() = runTest {
+        val doc = macro("""
+            vars:
+              longPin: {type: string, default: '7654321', secret: true}
+              intPin: {type: string, default: '42', secret: true}
+              decimalPin: {type: string, default: '987654', secret: true}
+              flag: {type: string, default: 'true', secret: true}
+            do:
+              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}'}
+        """)
+        val payload = mapOf(
+            "pin" to 7654321L,
+            "nested" to listOf(7654321L, mapOf("value" to 42), 987654.0, true, false, 76543210L, 987654.5),
+        )
+        val record = Executor(ActionHandler { _, params ->
+            assertEquals(payload, params["body"])
+            payload
+        }).run(doc, RunContext(event.copy(values = mapOf("payload" to payload))))
+        val expected = mapOf(
+            "pin" to "***",
+            "nested" to listOf("***", mapOf("value" to "***"), "***", "***", false, 76543210L, 987654.5),
+        )
+        assertEquals(expected, record.steps.single().input["body"])
+        assertEquals(expected, record.steps.single().output)
+    }
+
+    @Test
+    fun arbitraryPercentEncodingsMaskWholeValuesAndTolerateMalformedEscapes() {
+        val mask = SecretMask().apply {
+            add("demo-key")
+            add("demo key")
+            add("a+b")
+            add("demo+key")
+        }
+        val forms = listOf("demo%2Dkey", "%64%65%6D%6F%2D%6B%65%79", "demo+%6Bey", "demo%2b%6Bey")
+        for (form in forms) {
+            assertEquals("***", mask.text("prefix %GG-$form suffix %"))
+            assertEquals(mapOf("***" to "public"), mask.fields(mapOf("prefix $form suffix" to "public")))
+        }
+        assertEquals("***", mask.text("%61+%62"))
+        assertEquals("prefix %61+%62 suffix", mask.text("prefix %61+%62 suffix"))
+        assertEquals("unrelated %GG %", mask.text("unrelated %GG %"))
+        val plusAsSpace = SecretMask().apply { add("demo key") }
+        assertEquals("***", plusAsSpace.text("prefix demo+%6Bey suffix"))
+        val overlapping = SecretMask().apply {
+            add("demo")
+            add("demo-key")
+        }
+        assertEquals("***", overlapping.text("prefix demo%2Dkey suffix"))
+    }
+
+    @Test
+    fun masksLongNearMatchesWithinTwoSeconds() {
+        val mask = SecretMask().apply {
+            add("a".repeat(32_000) + "b")
+            add("a".repeat(17_000) + "c")
+            add("finish-token")
+        }
+        val input = "\\" + "a".repeat(256_000) + "finish-token"
+        val (recorded, elapsed) = measureTimedValue { mask.text(input) }
+        assertTrue(elapsed < 2.seconds, "Masking took $elapsed")
+        assertEquals("\\" + "a".repeat(8_191) + "… [247812 characters dropped]", recorded)
+    }
+
+    @Test
+    fun recordLimitsKeepWholeMasksAndLeaveLiveValuesIntact() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, default: demo-key, secret: true}
+            do:
+              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}', save_as: response}
+              - log: {message: '{{response.payload.late}}'}
+              - notify: {title: test, text: fail}
+        """)
+        val message = "x".repeat(8_190) + "demo-key" + "tail"
+        val values = List(203) { if (it == 0) message else it }
+        val payload = linkedMapOf<String, Any?>("list" to values, "… [3 entries dropped]" to "existing")
+        repeat(200) { payload["entry-$it"] = it }
+        payload["late"] = message
+        val record = Executor(ActionHandler { type, params ->
+            if (type == "notify") throw ActionFailure(message)
+            assertEquals(payload, params["body"])
+            mapOf("payload" to payload)
+        }).run(doc, RunContext(event.copy(values = mapOf("payload" to payload))))
+
+        val expected = "x".repeat(8_190) + "***… [4 characters dropped]"
+        val fields = assertIs<Map<*, *>>(record.steps.first().input["body"])
+        assertEquals(fields, record.steps.first().output["payload"])
+        assertEquals(201, fields.size)
+        assertEquals("existing", fields["… [3 entries dropped]"])
+        assertEquals("… [3 entries dropped]#2", fields.entries.last().key)
+        assertEquals(3, fields.entries.last().value)
+        assertEquals(197, fields["entry-197"])
+        assertFalse("entry-198" in fields)
+        assertFalse("late" in fields)
+        val list = assertIs<List<*>>(fields["list"])
+        assertEquals(201, list.size)
+        assertEquals(expected, list.first())
+        assertEquals(199, list[199])
+        assertEquals("… [3 entries dropped]", list.last())
+        assertEquals(expected, record.steps[1].output["message"])
+        assertEquals(expected, record.errorMessage)
+        assertEquals(listOf(expected), record.steps.last().attemptErrors)
+        assertFalse("demo-key" in record.toString())
     }
 
     @Test
@@ -481,18 +626,26 @@ class ExecutorTest {
         val messages = forms.map { "prefix $it suffix" }
         val doc = macro("""
             do:
-              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}'}
+              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}', headers: '{{trigger.headers}}'}
               - notify: {title: test, text: fail}
         """).copy(variables = listOf(VarDecl("token", "string", secret, secret = true)))
         val record = Executor(ActionHandler { type, _ ->
             if (type == "notify") throw ActionFailure(messages.joinToString("|"))
-            mapOf("nested" to mapOf("messages" to messages))
-        }).run(doc, RunContext(event.copy(values = mapOf("payload" to messages))))
+            mapOf("nested" to mapOf("messages" to messages, "keys" to messages.associateWith { "public" }))
+        }).run(doc, RunContext(event.copy(values = mapOf(
+            "payload" to messages, "headers" to messages.associateWith { "public" },
+        ))))
 
         val masked = List(forms.size) { "prefix *** suffix" }
         assertEquals(RunStatus.FAILED, record.status)
         assertEquals(masked, record.steps.first().input["body"])
-        assertEquals(mapOf("nested" to mapOf("messages" to masked)), record.steps.first().output)
+        val keys = masked.indices.associate { index ->
+            val suffix = if (index == 0) "" else "#${index + 1}"
+            "${masked[index]}$suffix" to "public"
+        }
+        assertEquals(mapOf("nested" to mapOf("messages" to masked, "keys" to keys)), record.steps.first().output)
+        assertEquals(keys, record.steps.first().input["headers"])
+        for (form in forms) assertFalse(form in record.toString())
         assertEquals(masked.joinToString("|"), record.errorMessage)
         assertEquals(listOf(record.errorMessage), record.steps.last().attemptErrors)
     }
@@ -517,7 +670,7 @@ class ExecutorTest {
         assertEquals("do[0]", step.path)
         assertEquals("notify", step.typeId)
         assertEquals(mapOf("title" to "***", "text" to "log"), step.input)
-        assertEquals(mapOf("o" to listOf("***", "log", "***", "encoded bw==", "***", "***")), step.output)
+        assertEquals(mapOf("***" to listOf("***", "log", "***", "encoded bw==", "***", "***")), step.output)
     }
 
     @Test

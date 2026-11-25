@@ -69,6 +69,21 @@ class ExecutorTimingTest {
     }
 
     @Test
+    fun invalidRetryPoliciesFailBeforeHandlerDispatch() = runTest {
+        var calls = 0
+        val executor = Executor(ActionHandler { _, _ -> calls++; emptyMap() }, clock = clock())
+        for ((retry, field) in listOf(
+            RetryPolicy(11) to "retry.max",
+            RetryPolicy(0, "3600001ms") to "retry.backoff",
+        )) {
+            val record = executor.run(document(listOf(notification(StepOptions(retry = retry)))), event)
+            assertEquals(RunStatus.FAILED, record.status)
+            assertContains(record.errorMessage.orEmpty(), field)
+            assertEquals(0, calls)
+        }
+    }
+
+    @Test
     fun backoffUsesVirtualTimeBetweenAttempts() = runTest {
         var calls = 0
         val executor = Executor(

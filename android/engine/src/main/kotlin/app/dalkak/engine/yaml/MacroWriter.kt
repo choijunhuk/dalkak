@@ -9,7 +9,7 @@ class MacroWriter {
     ))
 
     fun write(document: MacroDoc): String {
-        val yaml = buildString {
+        return LimitedOutput().apply {
             val metadata = document.metadata
             field(0, "dalkak", metadata.formatVersion.toLong())
             field(0, "id", metadata.id)
@@ -35,24 +35,22 @@ class MacroWriter {
             items("if", document.conditions.map { it.typeId to it.parameters })
             steps("do", document.steps)
             steps("on_error", document.onError)
-        }
-        require(yaml.toByteArray(Charsets.UTF_8).size <= MAX_DOCUMENT_BYTES) { "정규 형식이 256 KB 제한을 넘었습니다" }
-        return yaml
+        }.toString()
     }
 
-    private fun StringBuilder.items(name: String, items: List<Pair<String, Map<String, Any?>>>) {
+    private fun LimitedOutput.items(name: String, items: List<Pair<String, Map<String, Any?>>>) {
         if (items.isEmpty()) { field(0, name, emptyList<Any>()); return }
         appendLine("$name:")
         items.forEach { (type, params) -> item(2, type, params) }
     }
 
-    private fun StringBuilder.steps(name: String, steps: List<Step>) {
+    private fun LimitedOutput.steps(name: String, steps: List<Step>) {
         if (steps.isEmpty()) { field(0, name, emptyList<Any>()); return }
         appendLine("$name:")
         steps.forEach { step(2, it) }
     }
 
-    private fun StringBuilder.step(indent: Int, step: Step) {
+    private fun LimitedOutput.step(indent: Int, step: Step) {
         when (step) {
             is Step.Action -> item(indent, step.typeId, step.parameters + options(step.options))
             is Step.Stop -> item(indent, "stop", emptyMap())
@@ -72,7 +70,7 @@ class MacroWriter {
         }
     }
 
-    private fun StringBuilder.nestedSteps(indent: Int, name: String, steps: List<Step>) {
+    private fun LimitedOutput.nestedSteps(indent: Int, name: String, steps: List<Step>) {
         if (steps.isEmpty()) { field(indent, name, emptyList<Any>()); return }
         appendLine("${" ".repeat(indent)}$name:")
         steps.forEach { step(indent + 2, it) }
@@ -85,7 +83,7 @@ class MacroWriter {
         if (options.continueOnError) put("continue_on_error", true)
     }
 
-    private fun StringBuilder.item(indent: Int, type: String, params: Map<String, Any?>) {
+    private fun LimitedOutput.item(indent: Int, type: String, params: Map<String, Any?>) {
         val key = key(type)
         if (key.length > 1_024) {
             appendLine("${" ".repeat(indent)}- ? $key")
@@ -101,32 +99,50 @@ class MacroWriter {
         params.toSortedMap().forEach { (key, value) -> field(indent + 4, key, value) }
     }
 
-    private fun StringBuilder.field(indent: Int, key: String, value: Any?) {
+    private fun LimitedOutput.field(indent: Int, key: String, value: Any?) {
         val spaces = " ".repeat(indent)
         val quoted = key(key)
         if (quoted.length > 1_024) {
             appendLine("$spaces? $quoted")
-            appendLine("$spaces: ${scalar(value)}")
-        } else appendLine("$spaces$quoted: ${scalar(value)}")
+            append("$spaces: ")
+        } else append("$spaces$quoted: ")
+        scalar(value)
+        appendLine()
     }
 
     private fun key(value: String): String =
         if (plainKey.matches(value) && value.lowercase() !in reservedKeys) value else quote(value)
 
-    private fun scalar(value: Any?): String = when (value) {
-        null -> "null"
-        is String -> quote(value)
-        is Boolean, is Number -> value.toString()
-        is Map<*, *> -> value.entries.sortedBy { it.key.toString() }
-            .joinToString(", ", "{", "}") { (key, child) ->
-                val quoted = quote(key.toString())
-                "${if (quoted.length > 1_024) "? " else ""}$quoted: ${scalar(child)}"
+    private fun LimitedOutput.scalar(value: Any?) {
+        when (value) {
+            null -> append("null")
+            is String -> append(quote(value))
+            is Boolean, is Number -> append(value.toString())
+            is Map<*, *> -> {
+                append('{')
+                value.entries.sortedBy { it.key.toString() }.forEachIndexed { index, (key, child) ->
+                    if (index > 0) append(", ")
+                    val quoted = quote(key.toString())
+                    if (quoted.length > 1_024) append("? ")
+                    append(quoted).append(": ")
+                    scalar(child)
+                }
+                append('}')
             }
-        is List<*> -> value.joinToString(", ", "[", "]") { scalar(it) }
-        else -> quote(value.toString())
+            is List<*> -> {
+                append('[')
+                value.forEachIndexed { index, child ->
+                    if (index > 0) append(", ")
+                    scalar(child)
+                }
+                append(']')
+            }
+            else -> append(quote(value.toString()))
+        }
     }
 
     private fun quote(value: String): String {
+        require(value.length <= MAX_DOCUMENT_BYTES) { "정규 형식이 256 KB 제한을 넘었습니다" }
         val doubleQuoted = doubleQuote(value)
         val singleQuoted = if (singleQuotedPrintable(value)) "'${value.replace("'", "''")}'" else null
         return if (singleQuoted != null && singleQuoted.length < doubleQuoted.length) singleQuoted else doubleQuoted
@@ -180,5 +196,43 @@ class MacroWriter {
     private companion object {
         val plainKey = Regex("[A-Za-z_][A-Za-z0-9_.-]*")
         val reservedKeys = setOf("true", "false", "null")
+    }
+
+    private class LimitedOutput : Appendable {
+        private val output = StringBuilder()
+        private var bytes = 0
+        private var highSurrogate = false
+
+        override fun append(value: CharSequence?): LimitedOutput = append(value, 0, value?.length ?: 4)
+
+        override fun append(value: CharSequence?, start: Int, end: Int): LimitedOutput {
+            val text = value ?: "null"
+            for (index in start until end) {
+                val char = text[index]
+                if (highSurrogate) {
+                    bytes += if (Character.isLowSurrogate(char)) 4 else 1
+                    highSurrogate = false
+                    if (Character.isLowSurrogate(char)) {
+                        require(bytes <= MAX_DOCUMENT_BYTES) { "정규 형식이 256 KB 제한을 넘었습니다" }
+                        continue
+                    }
+                }
+                when {
+                    Character.isHighSurrogate(char) -> highSurrogate = true
+                    char.code <= 0x7f || Character.isLowSurrogate(char) -> bytes++
+                    char.code <= 0x7ff -> bytes += 2
+                    else -> bytes += 3
+                }
+                require(bytes + (if (highSurrogate) 1 else 0) <= MAX_DOCUMENT_BYTES) {
+                    "정규 형식이 256 KB 제한을 넘었습니다"
+                }
+            }
+            output.append(text, start, end)
+            return this
+        }
+
+        override fun append(value: Char): LimitedOutput = append(value.toString())
+
+        override fun toString(): String = output.toString()
     }
 }

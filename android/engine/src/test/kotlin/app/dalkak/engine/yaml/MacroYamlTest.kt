@@ -7,6 +7,8 @@ import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.Trigger
 import app.dalkak.engine.model.VarDecl
+import com.sun.management.ThreadMXBean
+import java.lang.management.ManagementFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -97,6 +99,88 @@ class MacroYamlTest {
             repeat(25) { appendLine("  - log: {message: *payload}") }
         }
         assertIs<ParseResult.Failure>(parser.parse(expanded))
+    }
+
+    @Test
+    fun scalarAliasesCannotExpandAcceptedModelFarBeyondInputSize() {
+        val payload = "x".repeat(12_000)
+        val text = buildString {
+            appendLine("dalkak: 1")
+            appendLine("id: sample")
+            appendLine("name: sample")
+            appendLine("version: 1.0.0")
+            appendLine("when: [{manual: {}}]")
+            appendLine("do:")
+            appendLine("  - log: {message: &payload '$payload'}")
+            repeat(12) { appendLine("  - log: {message: *payload}") }
+        }
+        assertTrue(text.toByteArray().size < 16_000)
+        assertIs<ParseResult.Failure>(parser.parse(text))
+    }
+
+    @Test
+    fun smallScalarAliasRemainsReadable() {
+        val text = """
+            dalkak: 1
+            id: sample
+            name: sample
+            version: 1.0.0
+            when: [{manual: {}}]
+            do:
+              - log: {message: &word hello}
+              - log: {message: *word}
+        """.trimIndent()
+        val document = assertIs<ParseResult.Success>(parser.parse(text)).document
+        assertEquals("hello", (document.steps.last() as Step.Action).parameters["message"])
+    }
+
+    @Test
+    fun emptyCollectionAliasesCannotMultiplyNodeCountBeyondInputBudget() {
+        val text = buildString {
+            appendLine("dalkak: 1")
+            appendLine("id: sample")
+            appendLine("name: sample")
+            appendLine("version: 1.0.0")
+            appendLine("when: [{manual: {}}]")
+            appendLine("do:")
+            appendLine("  - log: {message: &empty [${List(300) { "[]" }.joinToString(", ")}]}")
+            repeat(30) { appendLine("  - log: {message: *empty}") }
+        }
+        assertIs<ParseResult.Failure>(parser.parse(text))
+    }
+
+    @Test
+    fun aliasExpansionAlsoBoundsSourcePositionPaths() {
+        val key = "k".repeat(4_000)
+        val numbers = List(24) { "1" }.joinToString(", ")
+        val source = """
+            dalkak: 1
+            id: sample
+            name: sample
+            version: 1.0.0
+            when: [{manual: {}}]
+            do:
+              - log:
+                  message: &payload
+                    ? "$key"
+                    : [$numbers]
+        """.trimIndent()
+        assertIs<ParseResult.Success>(parser.parse(source))
+        assertIs<ParseResult.Failure>(parser.parse("$source\n  - log: {message: *payload}"))
+    }
+
+    @Test
+    fun writerRejectsOversizedOutputBeforeRenderingLaterSteps() {
+        val payload = "x".repeat(200_000)
+        val action = Step.Action("log", mapOf("message" to mapOf("nested" to List(300) { payload })))
+        val document = MacroDoc(MacroMetadata("sample", "sample", "1.0.0"),
+            triggers = listOf(Trigger("manual")), steps = listOf(action))
+        val bean = ManagementFactory.getThreadMXBean() as ThreadMXBean
+        val thread = Thread.currentThread().id
+        val before = bean.getThreadAllocatedBytes(thread)
+        assertFailsWith<IllegalArgumentException> { MacroWriter().write(document) }
+        val allocated = bean.getThreadAllocatedBytes(thread) - before
+        assertTrue(allocated < 20L * 1024 * 1024, "Writer allocated $allocated bytes after passing 256 KiB")
     }
 
     @Test

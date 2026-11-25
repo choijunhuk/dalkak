@@ -68,6 +68,20 @@ class MacroValidatorTest {
     }
 
     @Test
+    fun retryLimitsRejectElevenRetriesAndBackoffOverOneHour() {
+        val doc = document(steps = listOf(
+            Step.Action("log", mapOf("message" to "ok"), StepOptions(retry = RetryPolicy(11, "1h"))),
+            Step.Action("log", mapOf("message" to "ok"), StepOptions(retry = RetryPolicy(10, "3600001ms"))),
+        ))
+        val issues = MacroValidator.validate(doc)
+        assertEquals(listOf("do[0].retry.max", "do[1].retry.backoff"), issues.map { it.path })
+        assertTrue(issues.all { it.severity == Severity.ERROR })
+        assertTrue(MacroValidator.validate(document(steps = listOf(
+            Step.Action("log", mapOf("message" to "ok"), StepOptions(retry = RetryPolicy(10, "1h"))),
+        ))).isEmpty())
+    }
+
+    @Test
     fun futureAndUndeclaredReferencesAreReported() {
         val issues = MacroValidator.validate(document(steps = listOf(
             Step.Action("log", mapOf("message" to "{{later.id}} {{vars.absent}}")),

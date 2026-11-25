@@ -24,11 +24,12 @@ data class ParseError(val position: SourcePosition, val message: String, val pat
 /** Converts only YAML's standard scalar, sequence, and mapping nodes. */
 class MacroParser {
     fun parse(text: String): ParseResult {
-        if (text.length > MAX_DOCUMENT_BYTES || text.toByteArray(Charsets.UTF_8).size > MAX_DOCUMENT_BYTES) {
+        val inputBytes = if (text.length > MAX_DOCUMENT_BYTES) Int.MAX_VALUE else text.toByteArray(Charsets.UTF_8).size
+        if (inputBytes > MAX_DOCUMENT_BYTES) {
             return ParseResult.Failure(listOf(ParseError(SourcePosition(), "파일이 256 KB 제한을 넘었습니다")))
         }
         return try {
-            Reader().parse(text)
+            Reader(inputBytes).parse(text)
         } catch (e: MarkedYamlEngineException) {
             val mark = e.problemMark.orElse(null)
             ParseResult.Failure(listOf(ParseError(
@@ -42,10 +43,12 @@ class MacroParser {
         }
     }
 
-    private class Reader {
+    private class Reader(inputBytes: Int) {
         private val errors = mutableListOf<ParseError>()
         private val positions = linkedMapOf<String, SourcePosition>()
         private var visited = 0
+        private var expansionBudget = inputBytes * 4
+        private var positionBudget = inputBytes * 32
         private val settings = LoadSettings.builder()
             .setAllowDuplicateKeys(false)
             .setAllowRecursiveKeys(false)
@@ -89,7 +92,7 @@ class MacroParser {
             if (checkRoundTrip) {
                 val canonical = MacroWriter().write(doc)
                 if (canonical != text) {
-                    val reopened = Reader().parse(canonical, checkRoundTrip = false)
+                    val reopened = Reader(canonical.toByteArray(Charsets.UTF_8).size).parse(canonical, checkRoundTrip = false)
                     if (reopened !is ParseResult.Success || reopened.document != doc) {
                         return failure("정규 형식으로 저장한 문서를 다시 읽을 수 없습니다")
                     }
@@ -171,7 +174,7 @@ class MacroParser {
 
         private fun mapping(node: Node?, path: String, allowed: Set<String>? = null): Map<String, Node> {
             if (node == null || node is ScalarNode && node.tag == Tag.NULL) return emptyMap()
-            positions[path] = location(node)
+            recordPosition(path, node)
             if (node !is MappingNode) {
                 issue(node, path, "맵 형식이어야 합니다")
                 return emptyMap()
@@ -186,8 +189,9 @@ class MacroParser {
                     continue
                 }
                 val key = keyNode.value
+                budgetBytes(key)
                 val keyPath = if (path.isEmpty()) key else "$path.$key"
-                positions[keyPath] = location(keyNode)
+                recordPosition(keyPath, keyNode)
                 if (allowed != null && key !in allowed) issue(keyNode, keyPath, "알 수 없는 키 '$key'입니다")
                 if (key in result) issue(keyNode, keyPath, "중복된 키 '$key'입니다")
                 result[key] = tuple.valueNode
@@ -197,7 +201,7 @@ class MacroParser {
 
         private fun sequence(node: Node?, path: String): List<Node> {
             if (node == null) return emptyList()
-            positions[path] = location(node)
+            recordPosition(path, node)
             if (node !is SequenceNode) {
                 issue(node, path, "목록 형식이어야 합니다")
                 return emptyList()
@@ -209,22 +213,25 @@ class MacroParser {
 
         private fun value(node: Node?, path: String, depth: Int = 0): Any? {
             if (node == null) return null
-            positions[path] = location(node)
+            recordPosition(path, node)
             budget(1)
             if (depth > 50) throw ParseLimitException()
             return when (node) {
-                is ScalarNode -> when (node.tag) {
-                    Tag.STR -> node.value
-                    Tag.NULL -> null
-                    Tag.BOOL -> when (node.value.lowercase()) {
-                        "true" -> true
-                        "false" -> false
-                        else -> { issue(node, path, "참/거짓 형식을 확인하세요"); null }
+                is ScalarNode -> {
+                    budgetBytes(node.value)
+                    when (node.tag) {
+                        Tag.STR -> node.value
+                        Tag.NULL -> null
+                        Tag.BOOL -> when (node.value.lowercase()) {
+                            "true" -> true
+                            "false" -> false
+                            else -> { issue(node, path, "참/거짓 형식을 확인하세요"); null }
+                        }
+                        Tag.INT -> node.value.replace("_", "").toLongOrNull().also { if (it == null) issue(node, path, "정수 형식을 확인하세요") }
+                        Tag.FLOAT -> node.value.replace("_", "").toDoubleOrNull()?.takeIf { it.isFinite() }
+                            .also { if (it == null) issue(node, path, "숫자 형식을 확인하세요") }
+                        else -> { issue(node, path, "허용되지 않은 YAML 태그입니다"); null }
                     }
-                    Tag.INT -> node.value.replace("_", "").toLongOrNull().also { if (it == null) issue(node, path, "정수 형식을 확인하세요") }
-                    Tag.FLOAT -> node.value.replace("_", "").toDoubleOrNull()?.takeIf { it.isFinite() }
-                        .also { if (it == null) issue(node, path, "숫자 형식을 확인하세요") }
-                    else -> { issue(node, path, "허용되지 않은 YAML 태그입니다"); null }
                 }
                 is SequenceNode -> {
                     if (node.tag != Tag.SEQ) issue(node, path, "허용되지 않은 YAML 태그입니다")
@@ -268,9 +275,25 @@ class MacroParser {
         private fun issue(node: Node, path: String, message: String) { errors += ParseError(location(node), message, path) }
         private fun failure(message: String) = ParseResult.Failure(listOf(ParseError(SourcePosition(), message)))
         private fun location(node: Node) = SourcePosition(node.startMark.map { it.line + 1 }.orElse(1), node.startMark.map { it.column + 1 }.orElse(1))
+        private fun recordPosition(path: String, node: Node) {
+            if (path !in positions) {
+                // Each expanded child stores its ancestor names again in its full path.
+                positionBudget -= path.length
+                if (positionBudget < 0) throw ParseLimitException()
+            }
+            positions[path] = location(node)
+        }
         private fun budget(count: Int) {
             visited += count
             if (visited > 20_000) throw ParseLimitException()
+            chargeExpanded(count)
+        }
+        private fun budgetBytes(value: String) {
+            chargeExpanded(value.toByteArray(Charsets.UTF_8).size)
+        }
+        private fun chargeExpanded(size: Int) {
+            expansionBudget -= size
+            if (expansionBudget < 0) throw ParseLimitException()
         }
         private fun <T> frozenList(values: List<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
         private fun <K, V> frozenMap(values: Map<K, V>): Map<K, V> = Collections.unmodifiableMap(LinkedHashMap(values))

@@ -257,6 +257,8 @@ private fun frozenValue(value: Any?, active: IdentityHashMap<Any, Boolean>, dept
 
 const val MAX_REPEAT = 10_000
 const val MAX_CALL_DEPTH = 8
+const val MAX_RETRIES = 10
+const val MAX_RETRY_BACKOFF_MILLIS = 3_600_000L
 
 private val durationPattern = Regex("([0-9]+)(ms|s|m|h)")
 

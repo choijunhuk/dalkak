@@ -6,6 +6,8 @@ import app.dalkak.engine.expr.valuesEqual
 import app.dalkak.engine.model.Condition
 import app.dalkak.engine.model.MAX_CALL_DEPTH
 import app.dalkak.engine.model.MAX_REPEAT
+import app.dalkak.engine.model.MAX_RETRIES
+import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.StepOptions
@@ -176,7 +178,7 @@ class Executor(
             }
             val start = clock.monotonicMillis()
             val options = (item as? Step.Action)?.options ?: StepOptions()
-            val retries = if (context.dryRun) 0 else options.retry?.max ?: 0
+            val retries = if (context.dryRun) 0 else options.retry?.max?.coerceIn(0, MAX_RETRIES) ?: 0
             try {
                 while (true) {
                     trace.attempts++
@@ -217,7 +219,7 @@ class Executor(
                             throw StepFailure(message)
                         }
                     }
-                    val backoff = durationMillis(options.retry!!.backoff)!!
+                    val backoff = durationMillis(options.retry!!.backoff)!!.coerceAtMost(MAX_RETRY_BACKOFF_MILLIS)
                     if (backoff == 0L) yield() else delay(backoff)
                 }
             } catch (cancelled: CancellationException) {
