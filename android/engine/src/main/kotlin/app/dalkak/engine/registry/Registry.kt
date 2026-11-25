@@ -1,5 +1,7 @@
 package app.dalkak.engine.registry
 
+import app.dalkak.engine.model.durationMillis
+
 enum class Kind { TRIGGER, CONDITION, ACTION }
 
 enum class ParameterType { STRING, INTEGER, NUMBER, BOOLEAN, MAP, LIST, DURATION, ANY }
@@ -15,7 +17,54 @@ data class ParameterSpec(
     val default: Any? = null,
     val description: String,
     val permissions: Set<String> = emptySet(),
-)
+    val minimum: Long? = null,
+    val maximum: Long? = null,
+    val allowedValues: Set<String>? = null,
+    val allowedElements: Set<String>? = null,
+    val positiveDuration: Boolean = false,
+    val token: Boolean = false,
+    val clockTime: Boolean = false,
+) {
+    fun accepts(value: Any?): Boolean {
+        if (!type.accepts(value)) return false
+        if (allowedValues != null && (value !is String || value !in allowedValues)) return false
+        if (allowedElements != null && (value !is List<*> || value.any { it !is String || it !in allowedElements })) return false
+        if (value is Number && minimum != null && value.toLong() < minimum) return false
+        if (value is Number && maximum != null && value.toLong() > maximum) return false
+        if (positiveDuration && value is String && durationMillis(value) == 0L) return false
+        if (token && value is String && !HTTP_METHOD.matches(value)) return false
+        if (clockTime && value is String && !CLOCK_TIME.matches(value)) return false
+        return true
+    }
+
+    fun constraintDescription(): String? = when {
+        allowedValues != null -> "one of ${allowedValues.sorted().joinToString(", ")}"
+        allowedElements != null -> "a list of ${allowedElements.sorted().joinToString(", ")}"
+        minimum != null && maximum != null -> "between $minimum and $maximum"
+        minimum != null -> "at least $minimum"
+        maximum != null -> "at most $maximum"
+        positiveDuration -> "a positive duration"
+        token -> "a valid HTTP method token"
+        clockTime -> "an HH:mm 24-hour time"
+        else -> null
+    }
+
+    private companion object {
+        val HTTP_METHOD = Regex("[!#\$%&'*+.^_`|~0-9A-Za-z-]+")
+        val CLOCK_TIME = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+    }
+}
+
+fun ParameterType.accepts(value: Any?): Boolean = when (this) {
+    ParameterType.STRING -> value is String
+    ParameterType.INTEGER -> value is Byte || value is Short || value is Int || value is Long
+    ParameterType.NUMBER -> value is Number
+    ParameterType.BOOLEAN -> value is Boolean
+    ParameterType.MAP -> value is Map<*, *>
+    ParameterType.LIST -> value is List<*>
+    ParameterType.DURATION -> value is String && durationMillis(value) != null
+    ParameterType.ANY -> true
+}
 
 data class Definition(
     val id: String,
@@ -28,6 +77,7 @@ data class Definition(
     val risk: Risk = Risk.LOW,
     val osNote: String? = null,
     val variants: Set<BuildVariant> = setOf(BuildVariant.PLAY, BuildVariant.FULL),
+    val outputFields: Set<String>? = null,
 ) {
     fun requiredPermissions(configured: Map<String, Any?>): Set<String> = buildSet {
         addAll(permissions)
@@ -55,21 +105,21 @@ object Registry {
     val definitions: List<Definition> = listOf(
         Definition(
             "manual", Kind.TRIGGER, "수동 실행", "직접 실행하면", setOf("수동", "직접", "manual", "widget", "위젯", "타일"),
-            listOf(p("source", ParameterType.STRING, "앱, 위젯 또는 빠른 설정 타일")),
+            listOf(p("source", ParameterType.STRING, "앱, 위젯 또는 빠른 설정 타일", allowedValues = setOf("app", "widget", "tile"))),
         ),
         Definition(
             "time.at", Kind.TRIGGER, "정해진 시각", "{at}에", setOf("시간", "시각", "알람", "time", "schedule"),
-            listOf(p("at", ParameterType.STRING, "실행 시각", true)),
+            listOf(p("at", ParameterType.STRING, "실행 시각", true, clockTime = true)),
             permissions = setOf("android.permission.SCHEDULE_EXACT_ALARM"),
             osNote = "정확한 시각 실행에는 Android의 정확한 알람 접근 허용이 필요할 수 있습니다.",
         ),
         Definition(
             "time.every", Kind.TRIGGER, "일정 간격", "{interval}마다", setOf("주기", "간격", "반복", "time", "interval"),
-            listOf(p("interval", ParameterType.DURATION, "실행 간격", true)),
+            listOf(p("interval", ParameterType.DURATION, "실행 간격", true, positiveDuration = true)),
         ),
         Definition(
             "battery.level", Kind.TRIGGER, "배터리 잔량", "배터리가 {percent}%가 되면", setOf("배터리", "잔량", "battery", "level"),
-            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true)),
+            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true, minimum = 0, maximum = 100)),
         ),
         Definition("power.connected", Kind.TRIGGER, "전원 연결", "충전기를 연결하면", setOf("전원", "충전", "power", "connected")),
         Definition("power.disconnected", Kind.TRIGGER, "전원 분리", "충전기를 분리하면", setOf("전원", "충전", "power", "disconnected")),
@@ -117,19 +167,21 @@ object Registry {
 
         Definition(
             "battery.above", Kind.CONDITION, "배터리 잔량 이상", "배터리가 {percent}%보다 높으면", setOf("배터리", "이상", "battery", "above"),
-            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true)),
+            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true, minimum = 0, maximum = 100)),
         ),
         Definition(
             "battery.below", Kind.CONDITION, "배터리 잔량 이하", "배터리가 {percent}%보다 낮으면", setOf("배터리", "이하", "battery", "below"),
-            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true)),
+            listOf(p("percent", ParameterType.INTEGER, "기준 배터리 잔량(0~100)", true, minimum = 0, maximum = 100)),
         ),
         Definition(
             "time.between", Kind.CONDITION, "시간 범위", "{start}부터 {end} 사이면", setOf("시간", "범위", "time", "between"),
-            listOf(p("start", ParameterType.STRING, "시작 시각", true), p("end", ParameterType.STRING, "종료 시각", true)),
+            listOf(p("start", ParameterType.STRING, "시작 시각", true, clockTime = true),
+                p("end", ParameterType.STRING, "종료 시각", true, clockTime = true)),
         ),
         Definition(
             "day.of_week", Kind.CONDITION, "요일", "{days} 요일이면", setOf("요일", "주중", "주말", "day", "weekday"),
-            listOf(p("days", ParameterType.LIST, "실행할 요일 목록", true)),
+            listOf(p("days", ParameterType.LIST, "실행할 요일 목록", true,
+                allowedElements = setOf("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"))),
         ),
         Definition(
             "wifi.is_connected", Kind.CONDITION, "Wi-Fi 연결 상태", "Wi-Fi에 연결되어 있으면", setOf("와이파이", "연결", "wifi", "connected"),
@@ -156,7 +208,7 @@ object Registry {
         Definition(
             "http.request", Kind.ACTION, "HTTP 요청", "{url}에 HTTP 요청", setOf("웹", "서버", "전송", "http", "request", "api"),
             listOf(
-                p("method", ParameterType.STRING, "HTTP 메서드", default = "GET"),
+                p("method", ParameterType.STRING, "HTTP 메서드", default = "GET", token = true),
                 p("url", ParameterType.STRING, "요청 URL", true),
                 p("headers", ParameterType.MAP, "요청 헤더"),
                 p("body", ParameterType.ANY, "요청 본문"),
@@ -166,14 +218,17 @@ object Registry {
         Definition(
             "var.set", Kind.ACTION, "변수 설정", "{name} 변수에 값 저장", setOf("변수", "저장", "설정", "var", "set"),
             listOf(p("name", ParameterType.STRING, "변수 이름", true), p("value", ParameterType.ANY, "저장할 값", true)),
+            outputFields = setOf("value"),
         ),
         Definition(
             "log", Kind.ACTION, "기록 남기기", "{message} 기록", setOf("기록", "로그", "log", "record"),
             listOf(p("message", ParameterType.STRING, "남길 메시지", true)),
+            outputFields = setOf("message"),
         ),
         Definition(
             "wait", Kind.ACTION, "기다리기", "{for} 기다림", setOf("대기", "기다리기", "wait", "delay"),
             listOf(p("for", ParameterType.DURATION, "대기 시간", true)),
+            outputFields = emptySet(),
         ),
         Definition(
             "vibrate", Kind.ACTION, "진동", "{for} 진동", setOf("진동", "vibrate", "haptic"),
@@ -186,12 +241,14 @@ object Registry {
         ),
         Definition(
             "volume.set", Kind.ACTION, "음량 설정", "음량을 {level}로 설정", setOf("음량", "볼륨", "volume", "sound"),
-            listOf(p("level", ParameterType.INTEGER, "설정할 음량", true), p("stream", ParameterType.STRING, "음량 종류")),
+            listOf(p("level", ParameterType.INTEGER, "설정할 음량", true, minimum = 0),
+                p("stream", ParameterType.STRING, "음량 종류", allowedValues = setOf(
+                    "voice_call", "system", "ring", "music", "alarm", "notification", "dtmf", "accessibility"))),
             permissions = setOf("android.permission.MODIFY_AUDIO_SETTINGS"),
         ),
         Definition(
             "ringer.set", Kind.ACTION, "벨소리 모드 설정", "벨소리 모드를 {mode}로 설정", setOf("벨소리", "무음", "진동", "ringer", "silent"),
-            listOf(p("mode", ParameterType.STRING, "normal, vibrate 또는 silent", true)),
+            listOf(p("mode", ParameterType.STRING, "normal, vibrate 또는 silent", true, allowedValues = setOf("normal", "vibrate", "silent"))),
             permissions = setOf("android.permission.MODIFY_AUDIO_SETTINGS"),
             osNote = "방해 금지 모드와 관련된 변경은 별도 접근 허용이 필요할 수 있습니다.",
         ),
@@ -212,7 +269,8 @@ object Registry {
         ),
         Definition(
             "settings.open_panel", Kind.ACTION, "설정 패널 열기", "{panel} 설정 패널 열기", setOf("설정", "와이파이", "패널", "settings", "wifi", "panel"),
-            listOf(p("panel", ParameterType.STRING, "열 설정 패널", default = "wifi")),
+            listOf(p("panel", ParameterType.STRING, "열 설정 패널", default = "wifi",
+                allowedValues = setOf("wifi", "internet_connectivity", "nfc", "volume"))),
             osNote = "Android 10 이상에서 Wi-Fi를 직접 켜거나 끌 수 없어 설정 패널을 엽니다.",
         ),
         Definition(
@@ -269,5 +327,14 @@ object Registry {
         description: String,
         required: Boolean = false,
         default: Any? = null,
-    ) = ParameterSpec(name, type, required, default, description)
+        minimum: Long? = null,
+        maximum: Long? = null,
+        allowedValues: Set<String>? = null,
+        allowedElements: Set<String>? = null,
+        positiveDuration: Boolean = false,
+        token: Boolean = false,
+        clockTime: Boolean = false,
+    ) = ParameterSpec(name, type, required, default, description, minimum = minimum, maximum = maximum,
+        allowedValues = allowedValues, allowedElements = allowedElements,
+        positiveDuration = positiveDuration, token = token, clockTime = clockTime)
 }

@@ -10,6 +10,10 @@ import app.dalkak.engine.model.StepOptions
 import app.dalkak.engine.model.Trigger
 import app.dalkak.engine.model.VarDecl
 import app.dalkak.engine.registry.Risk
+import app.dalkak.engine.run.Executor
+import app.dalkak.engine.run.RunContext
+import app.dalkak.engine.run.RunStatus
+import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.spi.MacroLookup
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
@@ -56,7 +60,7 @@ class MacroValidatorTest {
         val position = SourcePosition(15, 9)
         val doc = document(steps = listOf(
             Step.Action("log", mapOf("message" to "ok"), StepOptions(timeout = "0s", retry = RetryPolicy(-1, "oops"))),
-            Step.Wait("1d"),
+            Step.Action("wait", mapOf("for" to "1d")),
         )).copy(positions = mapOf("do[0].timeout" to position))
         val issues = MacroValidator.validate(doc)
         assertEquals(setOf("do[0].timeout", "do[0].retry.max", "do[0].retry.backoff", "do[1].for"), issues.map { it.path }.toSet())
@@ -78,19 +82,23 @@ class MacroValidatorTest {
     fun saveAsInOneBranchIsNotDefinitelyAvailable() {
         val issues = MacroValidator.validate(document(steps = listOf(
             Step.If("true == true", listOf(Step.Action("log", mapOf("message" to "x"), StepOptions(saveAs = "result")))),
-            Step.Action("log", mapOf("message" to "{{result.value}}")),
+            Step.Action("log", mapOf("message" to "{{result.message}}")),
         )))
         assertEquals("do[1].message", issues.single().path)
     }
 
     @Test
-    fun saveAsFromBothBranchesCanBeRead() {
+    fun saveAsFromBothBranchesCanBeRead() = runBlocking {
         val save = Step.Action("log", mapOf("message" to "x"), StepOptions(saveAs = "result"))
-        val issues = MacroValidator.validate(document(steps = listOf(
+        val doc = document(steps = listOf(
             Step.If("true == true", listOf(save), listOf(save)),
-            Step.Action("log", mapOf("message" to "{{result.value}}")),
-        )))
+            Step.Action("log", mapOf("message" to "{{result.message}}")),
+        ))
+        val issues = MacroValidator.validate(doc)
         assertTrue(issues.isEmpty(), issues.toString())
+        val result = Executor().run(doc, RunContext(TriggerEvent("manual")))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals("x", result.steps.last().output["message"])
     }
 
     @Test
@@ -111,12 +119,137 @@ class MacroValidatorTest {
     }
 
     @Test
-    fun explicitNullAnyAndLiteralVariableDefaultsAreValid() {
+    fun explicitNullVarSetIsRejectedForStringVariable() {
         val doc = document(
             variables = listOf(VarDecl("text", "String", default = "{{unresolved.literal}}")),
             steps = listOf(Step.Action("var.set", mapOf("name" to "text", "value" to null))),
         )
-        assertTrue(MacroValidator.validate(doc).isEmpty())
+        assertEquals("do[0].value", MacroValidator.validate(doc).single().path)
+    }
+
+    @Test
+    fun secretRequiresStringAndShortDefaultWarns() {
+        val doc = document(variables = listOf(
+            VarDecl("number", "number", 987654.0, secret = true),
+            VarDecl("short", "string", "o", secret = true),
+            VarDecl("empty", "string", "", secret = true),
+        ))
+        val issues = MacroValidator.validate(doc)
+        assertEquals(listOf("vars.number.secret", "vars.short.default", "vars.empty.default"), issues.map { it.path })
+        assertEquals(listOf(Severity.ERROR, Severity.WARNING, Severity.WARNING), issues.map { it.severity })
+        assertTrue(issues[1].message.contains("4"))
+        assertTrue(issues[2].message.contains("마스킹되지"))
+    }
+
+    @Test
+    fun literalVarSetChecksDeclaredTypeButReferencesStayDynamic() {
+        val doc = document(
+            variables = listOf(VarDecl("count", "integer"), VarDecl("text", "string")),
+            steps = listOf(
+                Step.Action("var.set", mapOf("name" to "count", "value" to "bad")),
+                Step.Action("var.set", mapOf("name" to "text", "value" to 7)),
+                Step.Action("var.set", mapOf("name" to "count", "value" to "{{vars.count}}")),
+            ),
+        )
+        assertEquals(listOf("do[0].value", "do[1].value"), MacroValidator.validate(doc).map { it.path })
+    }
+
+    @Test
+    fun registryLimitsRejectInvalidLiterals() {
+        val doc = document(
+            triggers = listOf(Trigger("battery.level", mapOf("percent" to 101))),
+            conditions = listOf(Condition("battery.above", mapOf("percent" to -1))),
+            steps = listOf(
+                Step.Action("ringer.set", mapOf("mode" to "nonsense")),
+                Step.Action("http.request", mapOf("method" to "BAD METHOD", "url" to "https://example.com")),
+            ),
+        )
+        assertEquals(
+            setOf("when[0].percent", "if[0].percent", "do[0].mode", "do[1].method"),
+            MacroValidator.validate(doc).filter { it.severity == Severity.ERROR }.map { it.path }.toSet(),
+        )
+    }
+
+    @Test
+    fun registryLimitsCoverFixedSetsTimesAndNonNegativeVolume() {
+        val doc = document(
+            triggers = listOf(
+                Trigger("manual", mapOf("source" to "unknown")),
+                Trigger("time.at", mapOf("at" to "25:00")),
+                Trigger("time.every", mapOf("interval" to "0ms")),
+            ),
+            conditions = listOf(
+                Condition("day.of_week", mapOf("days" to listOf("funday"))),
+                Condition("time.between", mapOf("start" to "12:60", "end" to "12:00")),
+            ),
+            steps = listOf(
+                Step.Action("volume.set", mapOf("level" to -1, "stream" to "unknown")),
+                Step.Action("settings.open_panel", mapOf("panel" to "unknown")),
+            ),
+        )
+        assertEquals(setOf("when[0].source", "when[1].at", "when[2].interval", "if[0].days", "if[1].start",
+            "do[0].level", "do[0].stream", "do[1].panel"), MacroValidator.validate(doc).map { it.path }.toSet())
+    }
+
+    @Test
+    fun quotedTemplateInConditionWarnsWithoutSubstitution() {
+        val doc = document(
+            variables = listOf(VarDecl("v", "string", "hi")),
+            conditions = listOf(Condition("expr", mapOf("cond" to "'{{vars.v}}' == 'hi'"))),
+            steps = listOf(Step.If("'{{vars.v}}' == 'hi'", listOf(Step.Stop()))),
+        )
+        val issues = MacroValidator.validate(doc)
+        assertEquals(listOf("if[0].cond", "do[0].cond"), issues.map { it.path })
+        assertTrue(issues.all { it.severity == Severity.WARNING })
+    }
+
+    @Test
+    fun knownBuiltInOutputFieldsAreChecked() {
+        val doc = document(steps = listOf(
+            Step.Action("log", mapOf("message" to "x"), StepOptions(saveAs = "logResult")),
+            Step.Action("var.set", mapOf("name" to "text", "value" to "x"), StepOptions(saveAs = "setResult")),
+            Step.Action("log", mapOf("message" to "{{logResult.value}} {{setResult.message}}")),
+        ), variables = listOf(VarDecl("text", "string")))
+        assertEquals(listOf("do[2].message", "do[2].message"), MacroValidator.validate(doc).map { it.path })
+    }
+
+    @Test
+    fun optionalSavedOutputOverwriteNarrowsKnownFields() {
+        val prior = Step.Action("log", mapOf("message" to "first"), StepOptions(saveAs = "saved"))
+        val overwrite = Step.Action("var.set", mapOf("name" to "text", "value" to "second"),
+            StepOptions(saveAs = "saved", continueOnError = true))
+        val followup = Step.Action("log", mapOf("message" to "{{saved.message}}"))
+        val retryDoc = document(variables = listOf(VarDecl("text", "string")),
+            steps = listOf(prior, overwrite, followup))
+        val loopDoc = retryDoc.copy(steps = listOf(prior,
+            Step.Repeat(whileCondition = "{{vars.go}} == true", steps = listOf(overwrite.copy(
+                options = overwrite.options.copy(continueOnError = false)))), followup),
+            variables = listOf(VarDecl("text", "string"), VarDecl("go", "boolean", false)))
+        assertEquals("do[2].message", MacroValidator.validate(retryDoc).single().path)
+        assertEquals("do[2].message", MacroValidator.validate(loopDoc).single().path)
+    }
+
+    @Test
+    fun templatedWeekdaysDeferEnumCheckButMixedNumericTemplateIsWrongType() {
+        val doc = document(
+            variables = listOf(VarDecl("day", "string", "monday")),
+            conditions = listOf(
+                Condition("day.of_week", mapOf("days" to listOf("{{vars.day}}"))),
+                Condition("battery.above", mapOf("percent" to "prefix{{vars.day}}")),
+            ),
+        )
+        val issue = MacroValidator.validate(doc).single()
+        assertEquals("if[1].percent", issue.path)
+        assertTrue(issue.message.contains("integer"), issue.message)
+    }
+
+    @Test
+    fun templatedWeekdaysStillRejectOtherInvalidLiterals() {
+        val doc = document(
+            variables = listOf(VarDecl("day", "string", "monday")),
+            conditions = listOf(Condition("day.of_week", mapOf("days" to listOf("{{vars.day}}", "funday")))),
+        )
+        assertEquals("if[0].days", MacroValidator.validate(doc).single().path)
     }
 
     @Test

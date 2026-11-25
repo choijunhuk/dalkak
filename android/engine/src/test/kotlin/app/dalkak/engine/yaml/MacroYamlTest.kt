@@ -2,6 +2,8 @@ package app.dalkak.engine.yaml
 
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.MacroMetadata
+import app.dalkak.engine.model.Condition
+import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.Trigger
 import app.dalkak.engine.model.VarDecl
@@ -156,5 +158,164 @@ class MacroYamlTest {
         val saved = assertIs<ParseResult.Success>(parser.parse(writer.write(original))).document
         assertEquals(listOf(VarDecl("token", "string", secret = true), VarDecl("label", "string", "public")), shared.withoutPositions().variables)
         assertEquals(original.withoutPositions(), saved.withoutPositions())
+    }
+
+    @Test
+    fun escapedNonPrintableCharactersRoundTrip() {
+        val input = """
+            dalkak: 1
+            id: sample
+            name: "\uFFFE\uFFFF\uD800\uDC00"
+            version: 1.0.0
+            when: [{manual: {}}]
+            do: [{log: {message: "\uD800"}}]
+        """.trimIndent()
+        val original = assertIs<ParseResult.Success>(parser.parse(input)).document
+        val written = MacroWriter().write(original)
+        assertEquals(original, assertIs<ParseResult.Success>(parser.parse(written)).document)
+        assertTrue("\\uFFFE" in written && "\\uFFFF" in written && "\\uD800" in written)
+    }
+
+    @Test
+    fun compactScalarKeepsAcceptedDocumentReopenable() {
+        val slashes = "\\".repeat(140_000)
+        val input = "dalkak: 1\nid: sample\nname: sample\nversion: 1.0.0\nwhen: [{manual: {}}]\ndo: [{log: {message: '$slashes'}}]"
+        val original = assertIs<ParseResult.Success>(parser.parse(input)).document
+        val written = MacroWriter().write(original)
+        assertTrue(written.toByteArray().size <= 256 * 1024)
+        assertEquals(original, assertIs<ParseResult.Success>(parser.parse(written)).document)
+    }
+
+    @Test
+    fun supplementaryCharactersStayCompactAndReopenable() {
+        val emoji = "😀".repeat(40_000)
+        val input = "dalkak: 1\nid: sample\nname: sample\nversion: 1.0.0\nwhen: [{manual: {}}]\ndo: [{log: {message: \"$emoji\"}}]"
+        val original = assertIs<ParseResult.Success>(parser.parse(input)).document
+        val written = MacroWriter().write(original)
+        assertEquals(original, assertIs<ParseResult.Success>(parser.parse(written)).document)
+        assertTrue(written.toByteArray().size <= 256 * 1024)
+    }
+
+    @Test
+    fun explicitLongYamlKeyRoundTrips() {
+        val key = "k".repeat(1_100)
+        val input = "dalkak: 1\nid: sample\nname: sample\nversion: 1.0.0\nwhen: [{manual: {}}]\ndo:\n  - log:\n      message:\n        ? \"$key\"\n        : value"
+        val original = assertIs<ParseResult.Success>(parser.parse(input)).document
+        val written = MacroWriter().write(original)
+        assertEquals(original, assertIs<ParseResult.Success>(parser.parse(written)).document)
+    }
+
+    @Test
+    fun explicitLongStructuralKeysRoundTrip() {
+        val key = "k".repeat(1_100)
+        val input = "dalkak: 1\nid: sample\nname: sample\nversion: 1.0.0\nvars:\n  ? \"$key\"\n  : {type: string}\nwhen: [{manual: {}}]\ndo:\n  - ? \"$key\"\n    : {}"
+        val original = assertIs<ParseResult.Success>(parser.parse(input)).document
+        val written = MacroWriter().write(original)
+        assertEquals(original, assertIs<ParseResult.Success>(parser.parse(written)).document)
+    }
+
+    @Test
+    fun parserRejectsDocumentWhoseCanonicalFormExceedsLimit() {
+        val text = "dalkak: 1\nid: sample\nname: sample\nversion: 1.0.0\nwhen: [{manual: {}}]\ndo: [{log: {message: '${"x".repeat(262_000)}'}}]"
+        val result = parser.parse(text)
+        val failure = assertIs<ParseResult.Failure>(result)
+        assertTrue(failure.errors.any { "256 KB" in it.message })
+    }
+
+    @Test
+    fun actionWaitAndSourcePositionsRoundTripWithPlainEquality() {
+        val original = MacroDoc(
+            MacroMetadata("sample", "sample", "1.0.0", position = SourcePosition(8, 2)),
+            triggers = listOf(Trigger("manual", position = SourcePosition(9, 3))),
+            conditions = listOf(Condition("expr", mapOf("cond" to "true"), SourcePosition(10, 4))),
+            steps = listOf(
+                Step.Action("wait", mapOf("for" to "0ms"), position = SourcePosition(11, 5)),
+                Step.Action("log", mapOf("message" to "ok")),
+                Step.Action("var.set", mapOf("name" to "v", "value" to 1)),
+                Step.If("true", listOf(Step.Stop())),
+                Step.Repeat(times = 1, steps = listOf(Step.Call("child"))),
+            ),
+            positions = mapOf("do[0]" to SourcePosition(11, 5)),
+        )
+        val parsed = assertIs<ParseResult.Success>(parser.parse(MacroWriter().write(original))).document
+        assertIs<Step.Action>(parsed.steps.first())
+        assertEquals(original, parsed)
+        assertEquals(original.hashCode(), parsed.hashCode())
+    }
+
+    @Test
+    fun sourcePositionsDoNotAffectEqualityOrHashCode() {
+        val position = SourcePosition(12, 4)
+        val doc = MacroDoc(
+            MacroMetadata("sample", "sample", "1.0.0"),
+            variables = listOf(VarDecl("v", "string", "hi")),
+            triggers = listOf(Trigger("manual")),
+            conditions = listOf(Condition("expr", mapOf("cond" to "true"))),
+            steps = listOf(Step.Action("log", mapOf("message" to "hi"))),
+            onError = listOf(Step.Stop()),
+        )
+        val relocated = doc.copy(
+            metadata = doc.metadata.copy(position = position),
+            variables = listOf(doc.variables.single().copy(position = position)),
+            triggers = listOf(doc.triggers.single().copy(position = position)),
+            conditions = listOf(doc.conditions.single().copy(position = position)),
+            steps = listOf(assertIs<Step.Action>(doc.steps.single()).copy(position = position)),
+            onError = listOf(Step.Stop(position)),
+            positions = mapOf("do[0]" to position),
+        )
+
+        assertEquals(doc, relocated)
+        assertEquals(doc.hashCode(), relocated.hashCode())
+    }
+
+    @Test
+    fun constructionAndCopyFreezeNestedCollections() {
+        val nested = mutableListOf<Any?>("before")
+        val fields = mutableMapOf<String, Any?>("message" to nested)
+        val action = Step.Action("log", fields)
+        val sourceSteps = mutableListOf<Step>(action)
+        val sourceVariables = mutableListOf(VarDecl("payload", "list", nested))
+        val doc = MacroDoc(MacroMetadata("sample", "sample", "1.0.0"), sourceVariables,
+            mutableListOf(Trigger("manual", fields)), steps = sourceSteps)
+        val copy = doc.copy(steps = sourceSteps)
+        fields["message"] = "after"
+        nested.clear()
+        sourceSteps.clear()
+        sourceVariables.clear()
+        assertEquals(listOf("before"), action.parameters["message"])
+        assertEquals(listOf("before"), doc.variables.single().default)
+        assertEquals(1, doc.steps.size)
+        assertEquals(1, copy.steps.size)
+        assertFailsWith<UnsupportedOperationException> {
+            (action.parameters as MutableMap<String, Any?>)["message"] = "after"
+        }
+        assertFailsWith<UnsupportedOperationException> {
+            (doc.steps as MutableList<Step>).clear()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Step.Action("log", mapOf("message" to arrayOf("mutable")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Step.Action("log", mapOf("message" to mapOf(mutableListOf("mutable") to "value")))
+        }
+    }
+
+    @Test
+    fun controlStepsAndCallArgumentsSnapshotTheirInputs() {
+        val body = mutableListOf<Step>(Step.Stop())
+        val args = mutableMapOf<String, Any?>("payload" to mutableListOf("before"))
+        val branch = Step.If("true", body)
+        val repeat = Step.Repeat(times = 1, steps = body)
+        val call = Step.Call("child", args)
+        val copiedCall = call.copy(args = args)
+        body.clear()
+        (args["payload"] as MutableList<*>).clear()
+        args.clear()
+        assertEquals(1, branch.thenSteps.size)
+        assertEquals(1, repeat.steps.size)
+        assertEquals(listOf("before"), call.args["payload"])
+        assertEquals(listOf("before"), copiedCall.args["payload"])
+        assertFailsWith<UnsupportedOperationException> { (branch.thenSteps as MutableList<Step>).clear() }
+        assertFailsWith<UnsupportedOperationException> { (call.args as MutableMap<String, Any?>).clear() }
     }
 }

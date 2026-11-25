@@ -15,6 +15,7 @@ import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.ParameterType
 import app.dalkak.engine.registry.Registry
 import app.dalkak.engine.registry.Risk
+import app.dalkak.engine.registry.accepts
 import app.dalkak.engine.spi.MacroLookup
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.ParseResult
@@ -139,20 +140,29 @@ object MacroValidator {
                 } else if (variable.default != null && !parameterType.accepts(variable.default)) {
                     error("$path.default", variable.position, "기본값이 변수 타입 ${variable.type}과 맞지 않습니다.")
                 }
+                if (variable.secret && parameterType != ParameterType.STRING) {
+                    error("$path.secret", variable.position, "비밀 변수는 string 타입이어야 합니다.")
+                }
+                val secretDefault = variable.default as? String
+                if (variable.secret && secretDefault != null && secretDefault.codePointCount(0, secretDefault.length) < 4) {
+                    val message = if (secretDefault.isEmpty()) "빈 비밀 기본값은 기록에서 마스킹되지 않습니다."
+                        else "4자 미만의 비밀 기본값은 기록 값 전체가 일치할 때만 마스킹됩니다."
+                    warning("$path.default", variable.position, message)
+                }
             }
 
-            doc.triggers.forEachIndexed { index, trigger -> inspectItem(trigger.typeId, trigger.parameters, Kind.TRIGGER, "when[$index]", trigger.position, emptySet()) }
+            doc.triggers.forEachIndexed { index, trigger -> inspectItem(trigger.typeId, trigger.parameters, Kind.TRIGGER, "when[$index]", trigger.position, emptyMap()) }
             doc.conditions.forEachIndexed { index, condition -> inspectCondition(condition, "if[$index]") }
-            inspectSteps(doc.steps, "do", emptySet())
-            inspectSteps(doc.onError, "on_error", emptySet())
+            inspectSteps(doc.steps, "do", emptyMap())
+            inspectSteps(doc.onError, "on_error", emptyMap())
             return issues
         }
 
         private fun inspectCondition(condition: Condition, path: String) {
-            inspectItem(condition.typeId, condition.parameters, Kind.CONDITION, path, condition.position, emptySet())
+            inspectItem(condition.typeId, condition.parameters, Kind.CONDITION, path, condition.position, emptyMap())
             if (condition.typeId == "expr") {
                 val expression = condition.parameters["cond"]
-                if (expression is String) checkExpression(expression, "$path.cond", condition.position, emptySet())
+                if (expression is String) checkExpression(expression, "$path.cond", condition.position, emptyMap())
             }
             if (condition.typeId == "var.equals") {
                 val name = condition.parameters["name"]
@@ -160,7 +170,11 @@ object MacroValidator {
             }
         }
 
-        private fun inspectSteps(steps: List<Step>, prefix: String, available: Set<String>): Set<String>? {
+        private fun inspectSteps(
+            steps: List<Step>,
+            prefix: String,
+            available: Map<String, Set<String>?>,
+        ): Map<String, Set<String>?>? {
             var current = available
             var canContinue = true
             steps.forEachIndexed { index, step ->
@@ -171,23 +185,30 @@ object MacroValidator {
                         inspectOptions(step.options, path, step.position)
                         if (step.typeId == "var.set") {
                             val name = step.parameters["name"]
-                            if (name is String && !name.contains("{{") && name !in declared) error("$path.name", step.position, "선언되지 않은 변수입니다: $name")
+                            val literalName = (name as? String)?.takeUnless { "{{" in it }
+                            val declaration = doc.variables.firstOrNull { it.name == literalName }
+                            if (literalName != null && declaration == null) error("$path.name", step.position, "선언되지 않은 변수입니다: $name")
+                            val value = step.parameters["value"]
+                            val declaredType = declaration?.type
+                            val type = declaredType?.let(::variableType)
+                            if (step.parameters.containsKey("value") && !(value is String && "{{" in value)
+                                && type != null && !type.accepts(value)) {
+                                error("$path.value", step.position, "값이 변수 타입 ${declaredType}과 맞지 않습니다.")
+                            }
                         }
                         val saveAs = step.options.saveAs
-                        if (saveAs != null && !step.options.continueOnError && validSaveAs(saveAs)) current = current + saveAs
-                    }
-                    is Step.Wait -> {
-                        inspectItem("wait", mapOf("for" to step.duration), Kind.ACTION, path, step.position, current)
-                        inspectOptions(step.options, path, step.position)
-                        val saveAs = step.options.saveAs
-                        if (saveAs != null && !step.options.continueOnError && validSaveAs(saveAs)) current = current + saveAs
+                        if (saveAs != null && !step.options.continueOnError && validSaveAs(saveAs)) {
+                            current = current + (saveAs to Registry.find(step.typeId, Kind.ACTION)?.outputFields)
+                        } else if (saveAs != null && step.options.continueOnError && validSaveAs(saveAs) && saveAs in current) {
+                            current = sharedOutputs(current, current + (saveAs to Registry.find(step.typeId, Kind.ACTION)?.outputFields))
+                        }
                     }
                     is Step.If -> {
                         checkExpression(step.cond, "$path.cond", step.position, current)
                         val thenAvailable = inspectSteps(step.thenSteps, "$path.then", current)
                         val elseAvailable = inspectSteps(step.elseSteps, "$path.else", current)
                         when {
-                            thenAvailable != null && elseAvailable != null -> current = thenAvailable intersect elseAvailable
+                            thenAvailable != null && elseAvailable != null -> current = sharedOutputs(thenAvailable, elseAvailable)
                             thenAvailable != null -> current = thenAvailable
                             elseAvailable != null -> current = elseAvailable
                             else -> canContinue = false
@@ -200,6 +221,8 @@ object MacroValidator {
                         val afterBody = inspectSteps(step.steps, "$path.do", current)
                         if ((step.times ?: 0) > 0) {
                             if (afterBody == null) canContinue = false else current = afterBody
+                        } else if (step.whileCondition != null && afterBody != null) {
+                            current = sharedOutputs(current, afterBody)
                         }
                     }
                     is Step.Call -> {
@@ -227,7 +250,16 @@ object MacroValidator {
 
         private fun validSaveAs(name: String): Boolean = namePattern.matches(name) && name !in builtinRoots && name !in declared
 
-        private fun inspectItem(typeId: String, parameters: Map<String, Any?>, kind: Kind, path: String, fallback: SourcePosition, available: Set<String>) {
+        private fun sharedOutputs(
+            first: Map<String, Set<String>?>,
+            second: Map<String, Set<String>?>,
+        ): Map<String, Set<String>?> = (first.keys intersect second.keys).associateWith { name ->
+            val firstFields = first[name]
+            val secondFields = second[name]
+            if (firstFields != null && secondFields != null) firstFields intersect secondFields else null
+        }
+
+        private fun inspectItem(typeId: String, parameters: Map<String, Any?>, kind: Kind, path: String, fallback: SourcePosition, available: Map<String, Set<String>?>) {
             val definition = Registry.find(typeId, kind)
             if (definition == null) {
                 error(path, fallback, "알 수 없는 ${kind.name.lowercase()} 타입입니다: $typeId")
@@ -243,8 +275,14 @@ object MacroValidator {
                 when {
                     spec == null -> error(parameterPath, fallback, "알 수 없는 파라미터입니다: $name")
                     value is String && isExactReference(value) -> Unit
-                    spec.type == ParameterType.DURATION && value is String -> checkDuration(value, parameterPath, fallback, allowZero = true)
+                    value is String && "{{" in value && spec.type in setOf(ParameterType.STRING, ParameterType.DURATION, ParameterType.ANY) -> Unit
                     !spec.type.accepts(value) -> error(parameterPath, fallback, "${name}의 타입이 ${spec.type.name.lowercase()}과 맞지 않습니다.")
+                    spec.allowedElements != null && value is List<*> && value.any { element ->
+                        element !is String || ("{{" !in element && element !in spec.allowedElements)
+                    } -> error(parameterPath, fallback, "${name}은(는) ${spec.constraintDescription()} 값이어야 합니다.")
+                    hasTemplate(value) -> Unit
+                    !spec.accepts(value) -> error(parameterPath, fallback,
+                        "${name}은(는) ${spec.constraintDescription() ?: spec.type.name.lowercase()} 값이어야 합니다.")
                 }
                 if (!(kind == Kind.CONDITION && typeId == "expr" && name == "cond")) {
                     checkValue(value, parameterPath, fallback, available)
@@ -254,20 +292,29 @@ object MacroValidator {
 
         private fun isExactReference(value: String) = exactReference.matches(value)
 
+        private fun hasTemplate(value: Any?): Boolean = when (value) {
+            is String -> "{{" in value
+            is List<*> -> value.any(::hasTemplate)
+            is Map<*, *> -> value.values.any(::hasTemplate)
+            else -> false
+        }
+
         private fun checkDuration(value: String, path: String, fallback: SourcePosition, allowZero: Boolean) {
             val millis = durationMillis(value)
             if (millis == null || (!allowZero && millis == 0L)) error(path, fallback, "기간은 500ms, 15s, 5m, 2h 형식의 ${if (allowZero) "음수가 아닌" else "양수"} 값이어야 합니다.")
         }
 
-        private fun checkExpression(source: String, path: String, fallback: SourcePosition, available: Set<String>) {
+        private fun checkExpression(source: String, path: String, fallback: SourcePosition, available: Map<String, Set<String>?>) {
             try {
-                Expressions.parse(source).references.forEach { checkReference(it, path, fallback, available) }
+                val expression = Expressions.parse(source)
+                expression.references.forEach { checkReference(it, path, fallback, available) }
+                if (expression.quotedTemplate) warning(path, fallback, "조건식의 따옴표 안에 있는 {{ 참조는 치환되지 않습니다.")
             } catch (failure: IllegalArgumentException) {
                 error(path, fallback, "조건식이 올바르지 않습니다: ${failure.message ?: "구문을 확인하세요."}")
             }
         }
 
-        private fun checkValue(value: Any?, path: String, fallback: SourcePosition, available: Set<String>) {
+        private fun checkValue(value: Any?, path: String, fallback: SourcePosition, available: Map<String, Set<String>?>) {
             when (value) {
                 is String -> try {
                     Templates.references(value).forEach { checkReference(it, path, fallback, available) }
@@ -280,7 +327,7 @@ object MacroValidator {
             }
         }
 
-        private fun checkReference(reference: String, path: String, fallback: SourcePosition, available: Set<String>) {
+        private fun checkReference(reference: String, path: String, fallback: SourcePosition, available: Map<String, Set<String>?>) {
             val root = reference.substringBefore('.')
             when {
                 root == "vars" -> {
@@ -289,11 +336,18 @@ object MacroValidator {
                 }
                 root in builtinRoots -> if (!reference.contains('.')) error(path, fallback, "참조에 필드 이름이 필요합니다: $reference")
                 root !in available -> error(path, fallback, "아직 정의되지 않은 save_as 값을 참조합니다: $reference")
+                reference.contains('.') && available[root] != null &&
+                    reference.substringAfter('.').substringBefore('.') !in available.getValue(root)!! ->
+                    error(path, fallback, "알 수 없는 출력 필드입니다: $reference")
             }
         }
 
         private fun error(path: String, fallback: SourcePosition, message: String) {
             issues += ValidationIssue(Severity.ERROR, path, doc.positions[path] ?: fallback, message)
+        }
+
+        private fun warning(path: String, fallback: SourcePosition, message: String) {
+            issues += ValidationIssue(Severity.WARNING, path, doc.positions[path] ?: fallback, message)
         }
     }
 }
@@ -306,15 +360,4 @@ internal fun variableType(name: String): ParameterType? = when (name.lowercase()
     "map" -> ParameterType.MAP
     "list" -> ParameterType.LIST
     else -> null
-}
-
-internal fun ParameterType.accepts(value: Any?): Boolean = when (this) {
-    ParameterType.STRING -> value is String
-    ParameterType.INTEGER -> value is Byte || value is Short || value is Int || value is Long
-    ParameterType.NUMBER -> value is Number
-    ParameterType.BOOLEAN -> value is Boolean
-    ParameterType.MAP -> value is Map<*, *>
-    ParameterType.LIST -> value is List<*>
-    ParameterType.DURATION -> value is String && durationMillis(value) != null
-    ParameterType.ANY -> true
 }

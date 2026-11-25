@@ -8,28 +8,36 @@ class MacroWriter {
         variables = document.variables.map { if (it.secret) it.copy(default = null) else it },
     ))
 
-    fun write(document: MacroDoc): String = buildString {
-        val metadata = document.metadata
-        field(0, "dalkak", metadata.formatVersion.toLong())
-        field(0, "id", metadata.id)
-        field(0, "name", metadata.name)
-        field(0, "version", metadata.version)
-        metadata.description?.let { field(0, "description", it) }
-        field(0, "enabled", metadata.enabled)
-        if (document.variables.isEmpty()) field(0, "vars", emptyMap<String, Any?>())
-        else {
-            appendLine("vars:")
-            document.variables.forEach { variable ->
-                appendLine("  ${quote(variable.name)}:")
-                field(4, "type", variable.type)
-                variable.default?.let { field(4, "default", it) }
-                if (variable.secret) field(4, "secret", true)
+    fun write(document: MacroDoc): String {
+        val yaml = buildString {
+            val metadata = document.metadata
+            field(0, "dalkak", metadata.formatVersion.toLong())
+            field(0, "id", metadata.id)
+            field(0, "name", metadata.name)
+            field(0, "version", metadata.version)
+            metadata.description?.let { field(0, "description", it) }
+            field(0, "enabled", metadata.enabled)
+            if (document.variables.isEmpty()) field(0, "vars", emptyMap<String, Any?>())
+            else {
+                appendLine("vars:")
+                document.variables.forEach { variable ->
+                    val name = quote(variable.name)
+                    if (name.length > 1_024) {
+                        appendLine("  ? $name")
+                        appendLine("  :")
+                    } else appendLine("  $name:")
+                    field(4, "type", variable.type)
+                    variable.default?.let { field(4, "default", it) }
+                    if (variable.secret) field(4, "secret", true)
+                }
             }
+            items("when", document.triggers.map { it.typeId to it.parameters })
+            items("if", document.conditions.map { it.typeId to it.parameters })
+            steps("do", document.steps)
+            steps("on_error", document.onError)
         }
-        items("when", document.triggers.map { it.typeId to it.parameters })
-        items("if", document.conditions.map { it.typeId to it.parameters })
-        steps("do", document.steps)
-        steps("on_error", document.onError)
+        require(yaml.toByteArray(Charsets.UTF_8).size <= MAX_DOCUMENT_BYTES) { "정규 형식이 256 KB 제한을 넘었습니다" }
+        return yaml
     }
 
     private fun StringBuilder.items(name: String, items: List<Pair<String, Map<String, Any?>>>) {
@@ -47,7 +55,6 @@ class MacroWriter {
     private fun StringBuilder.step(indent: Int, step: Step) {
         when (step) {
             is Step.Action -> item(indent, step.typeId, step.parameters + options(step.options))
-            is Step.Wait -> item(indent, "wait", mapOf("for" to step.duration) + options(step.options))
             is Step.Stop -> item(indent, "stop", emptyMap())
             is Step.Call -> item(indent, "call", mapOf("macro" to step.macro, "args" to step.args))
             is Step.If -> {
@@ -80,13 +87,27 @@ class MacroWriter {
 
     private fun StringBuilder.item(indent: Int, type: String, params: Map<String, Any?>) {
         val key = key(type)
+        if (key.length > 1_024) {
+            appendLine("${" ".repeat(indent)}- ? $key")
+            if (params.isEmpty()) appendLine("${" ".repeat(indent + 2)}: {}")
+            else {
+                appendLine("${" ".repeat(indent + 2)}:")
+                params.toSortedMap().forEach { (name, value) -> field(indent + 4, name, value) }
+            }
+            return
+        }
         if (params.isEmpty()) { appendLine("${" ".repeat(indent)}- $key: {}"); return }
         appendLine("${" ".repeat(indent)}- $key:")
         params.toSortedMap().forEach { (key, value) -> field(indent + 4, key, value) }
     }
 
     private fun StringBuilder.field(indent: Int, key: String, value: Any?) {
-        appendLine("${" ".repeat(indent)}${key(key)}: ${scalar(value)}")
+        val spaces = " ".repeat(indent)
+        val quoted = key(key)
+        if (quoted.length > 1_024) {
+            appendLine("$spaces? $quoted")
+            appendLine("$spaces: ${scalar(value)}")
+        } else appendLine("$spaces$quoted: ${scalar(value)}")
     }
 
     private fun key(value: String): String =
@@ -97,26 +118,61 @@ class MacroWriter {
         is String -> quote(value)
         is Boolean, is Number -> value.toString()
         is Map<*, *> -> value.entries.sortedBy { it.key.toString() }
-            .joinToString(", ", "{", "}") { (key, child) -> "${quote(key.toString())}: ${scalar(child)}" }
+            .joinToString(", ", "{", "}") { (key, child) ->
+                val quoted = quote(key.toString())
+                "${if (quoted.length > 1_024) "? " else ""}$quoted: ${scalar(child)}"
+            }
         is List<*> -> value.joinToString(", ", "[", "]") { scalar(it) }
         else -> quote(value.toString())
     }
 
-    private fun quote(value: String): String = buildString {
+    private fun quote(value: String): String {
+        val doubleQuoted = doubleQuote(value)
+        val singleQuoted = if (singleQuotedPrintable(value)) "'${value.replace("'", "''")}'" else null
+        return if (singleQuoted != null && singleQuoted.length < doubleQuoted.length) singleQuoted else doubleQuoted
+    }
+
+    private fun singleQuotedPrintable(value: String): Boolean {
+        var index = 0
+        while (index < value.length) {
+            val char = value[index]
+            if (Character.isHighSurrogate(char) && value.getOrNull(index + 1)?.let(Character::isLowSurrogate) == true) {
+                index += 2
+                continue
+            }
+            if (char.code !in 0x20..0x7e && char.code !in 0xa0..0xd7ff && char.code !in 0xe000..0xfffd ||
+                char == '\u2028' || char == '\u2029') return false
+            index++
+        }
+        return true
+    }
+
+    private fun doubleQuote(value: String): String = buildString {
         append('"')
-        value.forEach { char ->
+        var index = 0
+        while (index < value.length) {
+            val char = value[index]
+            if (Character.isHighSurrogate(char) && value.getOrNull(index + 1)?.let(Character::isLowSurrogate) == true) {
+                append(char)
+                append(value[index + 1])
+                index += 2
+                continue
+            }
             when (char) {
                 '"' -> append("\\\"")
                 '\\' -> append("\\\\")
                 '\n' -> append("\\n")
                 '\r' -> append("\\r")
                 '\t' -> append("\\t")
-                else -> if (char.code < 0x20 || char.code in 0x7f..0x9f || char == '\u2028' || char == '\u2029') {
-                    append("\\u%04x".format(char.code))
+                else -> if (char.code < 0x20 || char.code in 0x7f..0x9f ||
+                    char.code in 0xd800..0xdfff || char.code in 0xfffe..0xffff ||
+                    char == '\u2028' || char == '\u2029') {
+                    append("\\u%04X".format(char.code))
                 } else {
                     append(char)
                 }
             }
+            index++
         }
         append('"')
     }

@@ -9,7 +9,7 @@ import org.snakeyaml.engine.v2.exceptions.MarkedYamlEngineException
 import org.snakeyaml.engine.v2.nodes.*
 import java.util.Collections
 
-private const val MAX_DOCUMENT_BYTES = 256 * 1024
+internal const val MAX_DOCUMENT_BYTES = 256 * 1024
 
 sealed interface ParseResult {
     data class Success(val document: MacroDoc) : ParseResult
@@ -54,7 +54,7 @@ class MacroParser {
             .setUseMarks(true)
             .build()
 
-        fun parse(text: String): ParseResult {
+        fun parse(text: String, checkRoundTrip: Boolean = true): ParseResult {
             val documents = Compose(settings).composeAllFromString(text).iterator()
             if (!documents.hasNext()) return failure("YAML 문서가 비어 있습니다")
             val root = documents.next()
@@ -85,7 +85,17 @@ class MacroParser {
             val steps = steps(top["do"], "do")
             val onError = steps(top["on_error"], "on_error")
             val doc = MacroDoc(metadata, variables, triggers, conditions, steps, onError, frozenMap(positions))
-            return if (errors.isEmpty()) ParseResult.Success(doc) else ParseResult.Failure(errors)
+            if (errors.isNotEmpty()) return ParseResult.Failure(errors)
+            if (checkRoundTrip) {
+                val canonical = MacroWriter().write(doc)
+                if (canonical != text) {
+                    val reopened = Reader().parse(canonical, checkRoundTrip = false)
+                    if (reopened !is ParseResult.Success || reopened.document != doc) {
+                        return failure("정규 형식으로 저장한 문서를 다시 읽을 수 없습니다")
+                    }
+                }
+            }
+            return ParseResult.Success(doc)
         }
 
         private fun steps(node: Node?, path: String): List<Step> = frozenList(sequence(node, path).mapIndexedNotNull { index, item ->
@@ -114,10 +124,6 @@ class MacroParser {
                 "call" -> {
                     val fields = mapping(bodyNode, bodyPath, setOf("macro", "args"))
                     Step.Call(string(fields["macro"], "$bodyPath.macro") ?: "", values(fields["args"], "$bodyPath.args"), pos)
-                }
-                "wait" -> {
-                    val fields = mapping(bodyNode, bodyPath, setOf("for") + COMMON_OPTIONS)
-                    Step.Wait(string(fields["for"], "$bodyPath.for") ?: "", options(fields, bodyPath), pos)
                 }
                 "stop" -> {
                     mapping(bodyNode, bodyPath, emptySet())

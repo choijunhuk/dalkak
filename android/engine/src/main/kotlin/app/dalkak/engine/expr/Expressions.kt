@@ -63,6 +63,7 @@ object Templates {
 
 interface Expression {
     val references: List<String>
+    val quotedTemplate: Boolean get() = false
     fun evaluate(resolve: (String) -> Any?): Boolean
 }
 
@@ -74,6 +75,7 @@ object Expressions {
         val root = parser.parse()
         return object : Expression {
             override val references: List<String> = parser.references.toList()
+            override val quotedTemplate: Boolean = parser.quotedTemplate
             override fun evaluate(resolve: (String) -> Any?): Boolean = truthy(root.eval(resolve))
         }
     }
@@ -150,6 +152,8 @@ private data class Token(val type: String, val text: String, val column: Int)
 
 private class Parser(private val source: String) {
     val references = linkedSetOf<String>()
+    var quotedTemplate = false
+        private set
     private val tokens = tokenize(source)
     private var index = 0
     private var depth = 0
@@ -266,6 +270,7 @@ private class Parser(private val source: String) {
                         } else text.append(char)
                     }
                     require(closed) { "Unclosed string at column ${start + 1}" }
+                    if ("{{" in text) quotedTemplate = true
                     result += Token("string", text.toString(), start + 1)
                 }
                 input[cursor].isDigit() || (input[cursor] == '-' && input.getOrNull(cursor + 1)?.isDigit() == true) -> {

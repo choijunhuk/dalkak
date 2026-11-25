@@ -20,6 +20,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -118,9 +119,37 @@ class ExecutorTimingTest {
     }
 
     @Test
+    fun lateHandlerReturnFailsAndKeepsPreviousSaveAsValue() = runTest {
+        var elapsed = 0L
+        var calls = 0
+        val clock = object : Clock {
+            override fun now() = Instant.EPOCH.plusMillis(elapsed)
+            override fun monotonicMillis() = elapsed
+        }
+        val executor = Executor(ActionHandler { _, _ ->
+            if (++calls == 1) mapOf("value" to "previous")
+            else {
+                elapsed += 1_001
+                mapOf("value" to "too late")
+            }
+        }, clock = clock)
+        val record = executor.run(document(listOf(
+            notification(StepOptions(saveAs = "result")),
+            notification(StepOptions(timeout = "1s", saveAs = "result", continueOnError = true)),
+            Step.Action("log", mapOf("message" to "{{result.value}}")),
+        )), event)
+
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(listOf(StepStatus.SUCCESS, StepStatus.FAILED, StepStatus.SUCCESS), record.steps.map { it.status })
+        assertContains(record.steps[1].errorMessage.orEmpty(), "timed out")
+        assertEquals(emptyMap(), record.steps[1].output)
+        assertEquals("previous", record.steps.last().output["message"])
+    }
+
+    @Test
     fun waitUsesVirtualTimeAndProducesElapsedDuration() = runTest {
         val executor = Executor(clock = clock())
-        val record = executor.run(document(listOf(Step.Wait("5m"))), event)
+        val record = executor.run(document(listOf(Step.Action("wait", mapOf("for" to "5m")))), event)
 
         assertEquals(RunStatus.SUCCESS, record.status)
         assertEquals(300_000L, record.steps.single().elapsedMillis)
@@ -167,7 +196,7 @@ class ExecutorTimingTest {
         val executor = Executor(clock = clock())
         var completed: RunRecord? = null
         val pending = backgroundScope.launch {
-            executor.run(document(listOf(Step.Wait("1h"))), event) { completed = it }
+            executor.run(document(listOf(Step.Action("wait", mapOf("for" to "1h")))), event) { completed = it }
         }
 
         runCurrent()

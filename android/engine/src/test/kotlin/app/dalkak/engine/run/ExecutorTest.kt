@@ -4,6 +4,7 @@ import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.MacroMetadata
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.Trigger
+import app.dalkak.engine.model.VarDecl
 import app.dalkak.engine.registry.Risk
 import app.dalkak.engine.spi.ActionFailure
 import app.dalkak.engine.spi.ActionHandler
@@ -182,16 +183,77 @@ class ExecutorTest {
         val executor = Executor()
         val fixedResult = executor.run(fixed, RunContext(event))
         assertEquals(RunStatus.SUCCESS, fixedResult.status)
-        assertEquals(10_001, fixedResult.steps.size)
+        assertEquals(2_000, fixedResult.steps.size)
+        assertEquals(8_001, fixedResult.droppedStepCount)
+        assertEquals(10_000, fixedResult.steps.first().output["iterations"])
 
         val infinite = fixed.copy(steps = listOf(Step.Repeat(
             whileCondition = "true", steps = listOf(Step.Action("log", mapOf("message" to "repeat"))),
         )))
         val result = executor.run(infinite, RunContext(event))
         assertEquals(RunStatus.FAILED, result.status)
-        assertEquals(10_001, result.steps.size)
+        assertEquals(2_000, result.steps.size)
+        assertEquals(8_001, result.droppedStepCount)
         assertEquals(10_000, result.steps.first().output["iterations"])
         assertContains(result.steps.first().errorMessage.orEmpty(), "10000")
+    }
+
+    @Test
+    fun nestedCallsAndRepeatsShareTheRunLimitAndStillRecover() = runTest {
+        val parent = macro("""
+            do:
+              - repeat:
+                  times: 11
+                  do:
+                    - call: {macro: child}
+              - log: {message: unreachable}
+            on_error:
+              - log: {message: '{{error.message}}'}
+        """)
+        val child = macro("""
+            do:
+              - repeat:
+                  times: 10000
+                  do:
+                    - notify: {title: test, text: iteration}
+        """, id = "child")
+        var calls = 0
+        val executor = Executor(
+            actionHandler = ActionHandler { _, _ -> mapOf("sequence" to ++calls) },
+            macroLookup = MacroLookup { child },
+        )
+        val record = executor.run(parent, RunContext(event))
+
+        assertEquals(RunStatus.FAILED, record.status)
+        assertContains(record.errorMessage.orEmpty(), "100000")
+        assertEquals(99_979, calls)
+        assertEquals(2_000, record.steps.size)
+        assertEquals(98_001, record.droppedStepCount)
+        assertEquals("do[0]", record.steps.first().path)
+        assertEquals(997, record.steps[999].output["sequence"])
+        assertEquals(calls, record.steps[1998].output["sequence"])
+        assertEquals("on_error[0]", record.steps.last().path)
+        assertEquals(record.errorMessage, record.steps.last().output["message"])
+    }
+
+    @Test
+    fun recordKeepsFirstAndLastThousandInExecutionOrder() = runTest {
+        val doc = macro("""
+            do:
+              - repeat:
+                  times: 2001
+                  do:
+                    - notify: {title: test, text: iteration}
+        """)
+        var calls = 0
+        val record = Executor(ActionHandler { _, _ -> mapOf("sequence" to ++calls) }).run(doc, RunContext(event))
+
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(2_001, calls)
+        assertEquals(2_000, record.steps.size)
+        assertEquals(2, record.droppedStepCount)
+        assertEquals("do[0]", record.steps.first().path)
+        assertEquals((1..999).toList() + (1002..2001).toList(), record.steps.drop(1).map { it.output["sequence"] })
     }
 
     @Test
@@ -310,7 +372,7 @@ class ExecutorTest {
     }
 
     @Test
-    fun secretIsRedactedFromNestedKeysValuesOutputAndEveryAttemptError() = runTest {
+    fun secretIsRedactedFromNestedValuesOutputAndEveryAttemptError() = runTest {
         val document = macro("""
             vars:
               token: {type: string, secret: true}
@@ -336,11 +398,11 @@ class ExecutorTest {
         })
         val result = executor.run(document, RunContext(event, variables = mapOf("token" to secret)))
         assertEquals(RunStatus.FAILED, result.status)
-        assertFalse(secret in result.toString())
+        assertFalse(secret in result.errorMessage.orEmpty())
         assertEquals("https://example.com/***", result.steps[0].input["url"])
         assertEquals(mapOf("Authorization" to "Bearer ***"), result.steps[0].input["headers"])
         assertEquals(mapOf("items" to listOf("prefix *** suffix")), result.steps[0].input["body"])
-        assertEquals(mapOf("echo" to "***", "key-***" to listOf("value-***")), result.steps[0].output)
+        assertEquals(mapOf("echo" to "***", "key-$secret" to listOf("value-***")), result.steps[0].output)
         assertEquals(listOf("server echoed ***"), result.steps[0].attemptErrors)
         assertEquals("repeat ***", result.steps[1].output["message"])
         assertEquals("notification rejected: ***", result.errorMessage)
@@ -388,7 +450,7 @@ class ExecutorTest {
     }
 
     @Test
-    fun secretCollectionsAreMaskedAsAWholeAndAsIndividualFields() = runTest {
+    fun secretCollectionsAreRejectedBeforeAnyHandlerRuns() = runTest {
         val document = macro("""
             vars:
               auth: {type: map, secret: true}
@@ -397,15 +459,100 @@ class ExecutorTest {
               - log: {message: 'auth {{vars.auth}} includes {{vars.auth.key}}'}
         """)
         val privateValue = mapOf("key" to "private-value")
-        val executor = Executor(ActionHandler { _, params ->
-            assertEquals(privateValue, params["body"])
-            mapOf("nested" to privateValue)
-        })
+        var dispatched = false
+        val executor = Executor(ActionHandler { _, _ -> dispatched = true; emptyMap() })
         val result = executor.run(document, RunContext(event, variables = mapOf("auth" to privateValue)))
-        assertEquals(RunStatus.SUCCESS, result.status)
-        assertEquals("***", result.steps.first().input["body"])
-        assertEquals("***", result.steps.first().output["nested"])
-        assertEquals("auth *** includes ***", result.steps.last().output["message"])
+        assertEquals(RunStatus.FAILED, result.status)
+        assertContains(result.errorMessage.orEmpty(), "vars.auth")
+        assertTrue(result.steps.isEmpty())
+        assertFalse(dispatched)
+    }
+
+    @Test
+    fun encodedSecretFormsAreRedactedInValuesAndErrors() = runTest {
+        val secret = "😀 \"\n"
+        val forms = listOf(
+            secret, "😀 \\\"\\n",
+            "\\uD83D\\ude00 \\u0022\\u000a", "😀 \\u0022\\n",
+            "%F0%9F%98%80%20%22%0A", "%F0%9F%98%80+%22%0A",
+            "%F0%9f%98%80%20%22%0a",
+            "8J+YgCAiCg==", "8J+YgCAiCg", "8J-YgCAiCg==", "8J-YgCAiCg",
+        )
+        val messages = forms.map { "prefix $it suffix" }
+        val doc = macro("""
+            do:
+              - http.request: {url: 'https://example.com', body: '{{trigger.payload}}'}
+              - notify: {title: test, text: fail}
+        """).copy(variables = listOf(VarDecl("token", "string", secret, secret = true)))
+        val record = Executor(ActionHandler { type, _ ->
+            if (type == "notify") throw ActionFailure(messages.joinToString("|"))
+            mapOf("nested" to mapOf("messages" to messages))
+        }).run(doc, RunContext(event.copy(values = mapOf("payload" to messages))))
+
+        val masked = List(forms.size) { "prefix *** suffix" }
+        assertEquals(RunStatus.FAILED, record.status)
+        assertEquals(masked, record.steps.first().input["body"])
+        assertEquals(mapOf("nested" to mapOf("messages" to masked)), record.steps.first().output)
+        assertEquals(masked.joinToString("|"), record.errorMessage)
+        assertEquals(listOf(record.errorMessage), record.steps.last().attemptErrors)
+    }
+
+    @Test
+    fun shortSecretsMaskOnlyWholeValuesAndNeverStructuralFields() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, default: o, secret: true}
+              path: {type: string, default: 'do[0]', secret: true}
+              kind: {type: string, default: notify, secret: true}
+            do:
+              - notify: {title: o, text: log}
+        """, id = "demo").let { it.copy(metadata = it.metadata.copy(version = "o")) }
+        val record = Executor(ActionHandler { _, _ ->
+            mapOf("o" to listOf("o", "log", "bw==", "encoded bw==", "do[0]", "notify"))
+        }).run(doc, RunContext(TriggerEvent("o"), runId = "o"))
+
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(listOf("o", "demo", "o", "o"), listOf(record.id, record.macroId, record.macroVersion, record.triggerType))
+        val step = record.steps.single()
+        assertEquals("do[0]", step.path)
+        assertEquals("notify", step.typeId)
+        assertEquals(mapOf("title" to "***", "text" to "log"), step.input)
+        assertEquals(mapOf("o" to listOf("***", "log", "***", "encoded bw==", "***", "***")), step.output)
+    }
+
+    @Test
+    fun emptySecretLeavesEmptyStringsUnchanged() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, default: '', secret: true}
+            do:
+              - log: {message: '{{vars.token}}'}
+        """)
+        val record = Executor().run(doc, RunContext(event))
+
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(mapOf("message" to ""), record.steps.single().input)
+        assertEquals(mapOf("message" to ""), record.steps.single().output)
+    }
+
+    @Test
+    fun invalidResolvedRangeAndEnumFailBeforeActionDispatch() = runTest {
+        val doc = macro("""
+            do:
+              - volume.set: {level: '{{trigger.level}}', continue_on_error: true}
+              - ringer.set: {mode: '{{trigger.mode}}'}
+        """)
+        var dispatched = false
+        val record = Executor(ActionHandler { _, _ -> dispatched = true; emptyMap() })
+            .run(doc, RunContext(event.copy(values = mapOf("level" to -1L, "mode" to "nonsense"))))
+
+        assertEquals(RunStatus.FAILED, record.status)
+        assertFalse(dispatched)
+        assertEquals(listOf(StepStatus.FAILED, StepStatus.FAILED), record.steps.map { it.status })
+        assertContains(record.steps.first().errorMessage.orEmpty(), "level")
+        assertContains(record.steps.first().errorMessage.orEmpty(), "0")
+        assertContains(record.steps.last().errorMessage.orEmpty(), "mode")
+        assertContains(record.steps.last().errorMessage.orEmpty(), "vibrate")
     }
 
     @Test

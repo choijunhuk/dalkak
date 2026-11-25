@@ -12,12 +12,13 @@ import app.dalkak.engine.model.StepOptions
 import app.dalkak.engine.model.durationMillis
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.registry.accepts
 import app.dalkak.engine.spi.ActionHandler
 import app.dalkak.engine.spi.Clock
 import app.dalkak.engine.spi.ConditionProbe
 import app.dalkak.engine.spi.MacroLookup
 import app.dalkak.engine.validate.MacroValidator
-import app.dalkak.engine.validate.accepts
+import app.dalkak.engine.validate.Severity
 import app.dalkak.engine.validate.variableType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -26,6 +27,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+
+private const val MAX_RUN_STEPS = 100_000
+private const val RECORDS_PER_END = 1_000
 
 class Executor(
     private val actionHandler: ActionHandler = ActionHandler { id, _ -> error("No handler for '$id'") },
@@ -45,9 +49,13 @@ class Executor(
 
     private inner class Execution(private val context: RunContext) {
         private val started = clock.now()
-        private val triggerValues = snapshotFields(context.trigger.values)
+        private val triggerValues = context.trigger.values
         private val mask = SecretMask()
-        private val records = mutableListOf<Trace>()
+        private val firstRecords = ArrayList<Trace>(RECORDS_PER_END)
+        private val lastRecords = ArrayDeque<Trace>(RECORDS_PER_END)
+        private var executedSteps = 0
+        private var recoverySteps = 0
+        private var recoveringFromLimit = false
 
         suspend fun run(document: MacroDoc): RunRecord {
             var errorMessage: String? = null
@@ -60,15 +68,15 @@ class Executor(
                 RunStatus.FAILED
             }
             return RunRecord(
-                mask.text(context.runId), mask.text(document.metadata.id),
-                mask.text(document.metadata.version), mask.text(context.trigger.typeId),
-                started, clock.now(), status, records.map(::record), context.dryRun,
-                errorMessage?.let(mask::text),
+                context.runId, document.metadata.id, document.metadata.version, context.trigger.typeId,
+                started, clock.now(), status,
+                (firstRecords + lastRecords).map(::record), context.dryRun,
+                errorMessage?.let(mask::text), executedSteps + recoverySteps - firstRecords.size - lastRecords.size,
             )
         }
 
         private fun record(trace: Trace): StepRecord = StepRecord(
-            mask.text(trace.path), mask.text(trace.typeId), trace.status, trace.attempts, trace.elapsedMillis,
+            trace.path, trace.typeId, trace.status, trace.attempts, trace.elapsedMillis,
             mask.fields(trace.input), mask.fields(trace.output), trace.error?.let(mask::text),
             trace.attemptErrors.map(mask::text),
         )
@@ -91,7 +99,7 @@ class Executor(
             }
             currentCoroutineContext().ensureActive()
             if (!document.metadata.enabled) return RunStatus.SKIPPED
-            val issue = MacroValidator.validate(document).firstOrNull()
+            val issue = MacroValidator.validate(document).firstOrNull { it.severity == Severity.ERROR }
             if (issue != null) throw StepFailure("${issue.path}: ${issue.message}")
             arguments.forEach { (name, value) -> assign(frame, name, value) }
 
@@ -109,10 +117,14 @@ class Executor(
                 steps(frame, document.steps, "${prefix}do", depth)
             } catch (failure: StepFailure) {
                 frame.error = failure.message
+                val wasRecovering = recoveringFromLimit
+                recoveringFromLimit = wasRecovering || failure is StepLimitExceeded
                 try {
                     steps(frame, document.onError, "${prefix}on_error", depth)
-                } catch (_: StepFailure) {
-                    // The recovery failure is already recorded. Keep the original cause.
+                } catch (recovery: StepFailure) {
+                    if (recovery is StepLimitExceeded && failure !is StepLimitExceeded) throw recovery
+                } finally {
+                    recoveringFromLimit = wasRecovering
                 }
                 throw failure
             }
@@ -147,14 +159,23 @@ class Executor(
         }
 
         private suspend fun step(frame: Frame, item: Step, path: String, depth: Int): Flow {
-            val trace = Trace(path, item.typeId)
-            records += trace
-            val start = clock.monotonicMillis()
-            val options = when (item) {
-                is Step.Action -> item.options
-                is Step.Wait -> item.options
-                else -> StepOptions()
+            if (recoveringFromLimit) {
+                // Recovery must still be able to run after exhaustion, with its own shared bound.
+                if (recoverySteps == MAX_RUN_STEPS) throw StepLimitExceeded()
+                recoverySteps++
+            } else {
+                if (executedSteps == MAX_RUN_STEPS) throw StepLimitExceeded()
+                executedSteps++
             }
+            val trace = Trace(path, item.typeId)
+            if (firstRecords.size < RECORDS_PER_END) {
+                firstRecords.add(trace)
+            } else {
+                if (lastRecords.size == RECORDS_PER_END) lastRecords.removeFirst()
+                lastRecords.addLast(trace)
+            }
+            val start = clock.monotonicMillis()
+            val options = (item as? Step.Action)?.options ?: StepOptions()
             val retries = if (context.dryRun) 0 else options.retry?.max ?: 0
             try {
                 while (true) {
@@ -164,8 +185,14 @@ class Executor(
                         val flow = if (timeout == null || context.dryRun) {
                             execute(frame, item, trace, depth)
                         } else {
-                            withTimeoutOrNull(durationMillis(timeout)!!) { execute(frame, item, trace, depth) }
-                                ?: throw StepFailure("Step timed out after $timeout")
+                            val limit = durationMillis(timeout)!!
+                            val attemptStarted = clock.monotonicMillis()
+                            val completed = withTimeoutOrNull(limit) { execute(frame, item, trace, depth) }
+                            if (completed == null || clock.monotonicMillis() - attemptStarted >= limit) {
+                                trace.output = emptyMap()
+                                throw StepFailure("Step timed out after $timeout")
+                            }
+                            completed
                         }
                         currentCoroutineContext().ensureActive()
                         options.saveAs?.let { name ->
@@ -182,9 +209,10 @@ class Executor(
                         currentCoroutineContext().ensureActive()
                         val message = failure.message ?: "Step execution failed"
                         trace.attemptErrors += message
-                        if (trace.attempts > retries) {
+                        if (failure is StepLimitExceeded || trace.attempts > retries) {
                             trace.error = message
                             trace.status = StepStatus.FAILED
+                            if (failure is StepLimitExceeded) throw failure
                             if (options.continueOnError) return Flow.NEXT
                             throw StepFailure(message)
                         }
@@ -207,11 +235,6 @@ class Executor(
                     val params = resolved(frame, item.typeId, Kind.ACTION, item.parameters)
                     trace.input = params
                     trace.output = action(frame, item.typeId, params)
-                    Flow.NEXT
-                }
-                is Step.Wait -> {
-                    trace.input = resolved(frame, "wait", Kind.ACTION, mapOf("for" to item.duration))
-                    trace.output = action(frame, "wait", trace.input)
                     Flow.NEXT
                 }
                 is Step.Stop -> Flow.STOP
@@ -306,7 +329,8 @@ class Executor(
             frame.possible = true
             return try {
                 if (body() == Flow.NEXT) frame.state() else null
-            } catch (_: StepFailure) {
+            } catch (failure: StepFailure) {
+                if (failure is StepLimitExceeded) throw failure
                 frame.mayFail = true
                 null
             } finally {
@@ -356,8 +380,10 @@ class Executor(
             for (spec in Registry.find(typeId, kind)!!.parameters) {
                 if (!supplied.containsKey(spec.name) && spec.default == null) continue
                 val value = if (supplied.containsKey(spec.name)) resolve(frame, supplied[spec.name]) else spec.default
-                if (value != UnknownValue && !spec.type.accepts(value)) {
-                    throw StepFailure("Parameter '${spec.name}' must be ${spec.type.name.lowercase()}")
+                if (value != UnknownValue && !spec.accepts(value)) {
+                    val expected = spec.constraintDescription().takeIf { spec.type.accepts(value) }
+                        ?: spec.type.name.lowercase()
+                    throw StepFailure("Parameter '${spec.name}' must be $expected")
                 }
                 put(spec.name, value)
             }
@@ -405,7 +431,8 @@ class Executor(
     }
 
     private enum class Flow { NEXT, STOP }
-    private class StepFailure(message: String) : RuntimeException(message)
+    private open class StepFailure(message: String) : RuntimeException(message)
+    private class StepLimitExceeded : StepFailure("Run exceeds $MAX_RUN_STEPS executed steps")
     private class UnavailableValue : RuntimeException()
 
     private class Trace(val path: String, val typeId: String) {
