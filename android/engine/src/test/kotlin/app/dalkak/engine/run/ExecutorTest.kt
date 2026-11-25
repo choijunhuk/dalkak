@@ -1,0 +1,448 @@
+package app.dalkak.engine.run
+
+import app.dalkak.engine.model.MacroDoc
+import app.dalkak.engine.model.MacroMetadata
+import app.dalkak.engine.model.Step
+import app.dalkak.engine.model.Trigger
+import app.dalkak.engine.registry.Risk
+import app.dalkak.engine.spi.ActionFailure
+import app.dalkak.engine.spi.ActionHandler
+import app.dalkak.engine.spi.Clock
+import app.dalkak.engine.spi.ConditionProbe
+import app.dalkak.engine.spi.MacroLookup
+import app.dalkak.engine.validate.MacroValidator
+import app.dalkak.engine.yaml.MacroParser
+import app.dalkak.engine.yaml.MacroWriter
+import app.dalkak.engine.yaml.ParseResult
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runTest
+import java.time.Instant
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ExecutorTest {
+    private val event = TriggerEvent("manual")
+    private val now = Instant.parse("2026-11-25T01:23:45Z")
+
+    @Test
+    fun fullSpecExampleParsesValidatesRoundTripsAndRuns() = runTest {
+        val yaml = checkNotNull(javaClass.getResource("/booth-deposit.yaml")).readText()
+        val document = parse(yaml)
+        val writer = MacroWriter()
+        val canonical = writer.write(document)
+        val reparsed = parse(canonical)
+        assertEquals(emptyList(), MacroValidator.validate(document))
+        assertEquals(document.withoutPositions(), reparsed.withoutPositions())
+        assertEquals(canonical, writer.write(reparsed))
+        assertEquals(Risk.MEDIUM, MacroValidator.risk(reparsed))
+        assertEquals(
+            setOf("notification-listener", "android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS"),
+            MacroValidator.permissions(reparsed),
+        )
+
+        val calls = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val executor = Executor(
+            actionHandler = ActionHandler { type, params ->
+                calls += type to params
+                if (type == "http.request") mapOf("status" to 503) else emptyMap()
+            },
+            conditionProbe = ConditionProbe { id, params ->
+                assertEquals("battery.above", id)
+                assertEquals(5L, params["percent"])
+                true
+            },
+            clock = Clock { now },
+        )
+        val record = executor.run(reparsed, RunContext(
+            TriggerEvent("notification.received", mapOf("text" to "입금 5,000원")),
+            variables = mapOf("token" to "fixture-credential"),
+            runId = "fixture-run",
+        ))
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals("fixture-run", record.id)
+        assertEquals("booth-deposit", record.macroId)
+        assertEquals("1.0.0", record.macroVersion)
+        assertEquals("notification.received", record.triggerType)
+        assertEquals(now, record.startedAt)
+        assertEquals(now, record.endedAt)
+        assertEquals(listOf("http.request", "notify"), calls.map { it.first })
+        assertEquals("POST", calls[0].second["method"])
+        assertEquals("https://example.com/deposit", calls[0].second["url"])
+        assertEquals(mapOf("Authorization" to "Bearer fixture-credential"), calls[0].second["headers"])
+        assertEquals(mapOf("text" to "입금 5,000원", "at" to now.toString()), calls[0].second["body"])
+        assertEquals("서버 응답 503", calls[1].second["text"])
+        assertEquals(listOf("do[0]", "do[1]", "do[1].then[0]"), record.steps.map { it.path })
+        assertEquals(mapOf("Authorization" to "Bearer ***"), record.steps.first().input["headers"])
+        assertFalse("fixture-credential" in record.toString())
+    }
+
+    @Test
+    fun conditionsAreAndedAndShortCircuit() = runTest {
+        val document = macro("""
+            if:
+              - battery.above: {percent: 10}
+              - power.is_charging: {}
+            do:
+              - notify: {title: test, text: body}
+        """)
+        val evaluated = mutableListOf<String>()
+        val executor = Executor(
+            ActionHandler { _, _ -> error("skipped macro executed") },
+            ConditionProbe { id, _ -> evaluated += id; false },
+        )
+        val result = executor.run(document, RunContext(event))
+        assertEquals(RunStatus.SKIPPED, result.status)
+        assertEquals(listOf("battery.above"), evaluated)
+        assertTrue(result.steps.isEmpty())
+    }
+
+    @Test
+    fun disabledMacroSkipsBeforeProbingOrDispatching() = runTest {
+        val document = macro("""
+            enabled: false
+            if:
+              - battery.above: {percent: 10}
+            do:
+              - notify: {title: test, text: body}
+        """)
+        val executor = Executor(
+            ActionHandler { _, _ -> error("disabled macro executed") },
+            ConditionProbe { _, _ -> error("disabled macro probed") },
+        )
+        assertEquals(RunStatus.SKIPPED, executor.run(document, RunContext(event)).status)
+    }
+
+    @Test
+    fun conditionAndTemplateUseUntrustedTextAsData() = runTest {
+        val document = macro("""
+            if:
+              - var.equals: {name: allowed, value: true}
+              - expr: {cond: '{{trigger.should_run}} == true'}
+            vars:
+              allowed: {type: boolean, default: true}
+              token: {type: string, secret: true}
+            do:
+              - if:
+                  cond: '{{trigger.text}} == "ok"'
+                  then:
+                    - log: {message: injected}
+                  else:
+                    - log: {message: 'echo {{trigger.text}}'}
+        """)
+        val payload = "ok\" or (true) or \"{{vars.token}}"
+        val trigger = TriggerEvent("notification.received", mapOf("text" to payload, "should_run" to true))
+        val record = Executor().run(document, RunContext(trigger, variables = mapOf("token" to "protected")))
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(listOf("do[0]", "do[0].else[0]"), record.steps.map { it.path })
+        assertEquals("echo $payload", record.steps.last().output["message"])
+    }
+
+    @Test
+    fun repeatWhileSetsVariablesSequentiallyAndStopEndsTheCurrentMacro() = runTest {
+        val document = macro("""
+            vars:
+              again: {type: boolean, default: true}
+            do:
+              - repeat:
+                  while: '{{vars.again}}'
+                  do:
+                    - var.set: {name: again, value: false, save_as: update}
+                    - log: {message: 'set {{update.value}}'}
+              - if:
+                  cond: 'not {{vars.again}}'
+                  then:
+                    - stop: {}
+                    - log: {message: unreachable}
+              - log: {message: also unreachable}
+        """)
+        val result = Executor().run(document, RunContext(event))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals(
+            listOf("do[0]", "do[0].do[0]", "do[0].do[1]", "do[1]", "do[1].then[0]"),
+            result.steps.map { it.path },
+        )
+        assertEquals(1, result.steps.first().output["iterations"])
+        assertEquals("set false", result.steps[2].output["message"])
+    }
+
+    @Test
+    fun fixedAndWhileRepeatsEnforceTheCap() = runTest {
+        val fixed = macro("""
+            do:
+              - repeat:
+                  times: 10000
+                  do:
+                    - log: {message: repeat}
+        """)
+        val executor = Executor()
+        val fixedResult = executor.run(fixed, RunContext(event))
+        assertEquals(RunStatus.SUCCESS, fixedResult.status)
+        assertEquals(10_001, fixedResult.steps.size)
+
+        val infinite = fixed.copy(steps = listOf(Step.Repeat(
+            whileCondition = "true", steps = listOf(Step.Action("log", mapOf("message" to "repeat"))),
+        )))
+        val result = executor.run(infinite, RunContext(event))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertEquals(10_001, result.steps.size)
+        assertEquals(10_000, result.steps.first().output["iterations"])
+        assertContains(result.steps.first().errorMessage.orEmpty(), "10000")
+    }
+
+    @Test
+    fun callUsesArgsAndIsolatesStateAndStop() = runTest {
+        val parent = macro("""
+            vars:
+              message: {type: string, default: parent}
+            do:
+              - call: {macro: child, args: {message: '{{vars.message}}'}}
+              - log: {message: '{{vars.message}}'}
+        """)
+        val child = macro("""
+            vars:
+              message: {type: string, default: child}
+            do:
+              - log: {message: '{{macro.id}} got {{vars.message}}'}
+              - var.set: {name: message, value: changed}
+              - stop: {}
+              - log: {message: unreachable}
+        """, id = "child")
+        val result = Executor(macroLookup = MacroLookup { if (it == "child") child else null })
+            .run(parent, RunContext(event))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals(listOf("do[0]", "do[0].call.do[0]", "do[0].call.do[1]", "do[0].call.do[2]", "do[1]"),
+            result.steps.map { it.path })
+        assertEquals("child got parent", result.steps[1].output["message"])
+        assertEquals("parent", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun eighthCallIsAllowedAndNinthIsRecordedAsFailure() = runTest {
+        fun chain(last: Int) = (0..last).associate { index ->
+            val id = "macro-$index"
+            val step = if (index == last) Step.Stop() else Step.Call("macro-${index + 1}")
+            id to MacroDoc(MacroMetadata(id, id, "1.0.0"), triggers = listOf(Trigger("manual")), steps = listOf(step))
+        }
+        for (last in listOf(8, 9)) {
+            val chain = chain(last)
+            val result = Executor(macroLookup = MacroLookup { chain[it] })
+                .run(chain.getValue("macro-0"), RunContext(event))
+            assertEquals(9, result.steps.size)
+            if (last == 8) assertEquals(RunStatus.SUCCESS, result.status)
+            else {
+                assertEquals(RunStatus.FAILED, result.status)
+                assertEquals(StepStatus.FAILED, result.steps.last().status)
+                assertContains(result.steps.last().errorMessage.orEmpty(), "depth exceeds 8")
+            }
+        }
+    }
+
+    @Test
+    fun unavailableCalleeTriggersRecovery() = runTest {
+        val document = macro("""
+            do:
+              - call: {macro: missing}
+              - log: {message: unreachable}
+            on_error:
+              - log: {message: '{{error.message}}'}
+        """)
+        val result = Executor().run(document, RunContext(event))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertEquals(listOf("do[0]", "on_error[0]"), result.steps.map { it.path })
+        assertContains(result.steps.last().output["message"].toString(), "was not found")
+    }
+
+    @Test
+    fun dryRunPlansPathsWithoutHandlersProbesOrVirtualWaits() = runTest {
+        val document = macro("""
+            if:
+              - battery.above: {percent: 10}
+            do:
+              - http.request: {url: 'https://example.com', save_as: response}
+              - if:
+                  cond: '{{response.status}} == 200'
+                  then:
+                    - wait: {for: 2h}
+                  else:
+                    - notify: {title: failed, text: '{{response.status}}'}
+              - log: {message: after}
+            on_error:
+              - log: {message: '{{error.message}}'}
+        """)
+        val executor = Executor(
+            ActionHandler { _, _ -> error("dry run dispatched an action") },
+            ConditionProbe { _, _ -> error("dry run probed the device") },
+        )
+        val result = executor.run(document, RunContext(event, dryRun = true))
+        assertTrue(result.dryRun)
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals(0L, testScheduler.currentTime)
+        assertEquals(
+            listOf("do[0]", "do[1]", "do[1].then[0]", "do[1].else[0]", "do[2]", "on_error[0]"),
+            result.steps.map { it.path },
+        )
+        assertTrue(result.steps.all { it.status == StepStatus.POSSIBLE })
+        assertEquals("<unresolved>", result.steps[3].input["text"])
+    }
+
+    @Test
+    fun dryRunCanTakeAKnownBranchAndUpdateLocalState() = runTest {
+        val doc = macro("""
+            vars:
+              take: {type: boolean, default: false}
+            do:
+              - var.set: {name: take, value: true}
+              - if:
+                  cond: '{{vars.take}}'
+                  then:
+                    - log: {message: chosen}
+                  else:
+                    - log: {message: unreachable}
+        """)
+        val result = Executor().run(doc, RunContext(event, dryRun = true))
+        assertEquals(listOf("do[0]", "do[1]", "do[1].then[0]"), result.steps.map { it.path })
+        assertTrue(result.steps.all { it.status == StepStatus.WOULD_RUN })
+    }
+
+    @Test
+    fun secretIsRedactedFromNestedKeysValuesOutputAndEveryAttemptError() = runTest {
+        val document = macro("""
+            vars:
+              token: {type: string, secret: true}
+            do:
+              - http.request:
+                  url: 'https://example.com/{{vars.token}}'
+                  headers: {Authorization: 'Bearer {{vars.token}}'}
+                  body: {items: ['prefix {{vars.token}} suffix']}
+                  retry: {max: 1}
+                  save_as: response
+              - log: {message: 'repeat {{response.echo}}'}
+              - notify: {title: failed, text: '{{vars.token}}'}
+            on_error:
+              - log: {message: 'caught {{error.message}}'}
+        """)
+        val secret = "credential-example"
+        var calls = 0
+        val executor = Executor(ActionHandler { id, params ->
+            if (id == "notify") throw ActionFailure("notification rejected: ${params["text"]}")
+            assertEquals("https://example.com/$secret", params["url"])
+            if (++calls == 1) throw ActionFailure("server echoed $secret")
+            mapOf("echo" to secret, "key-$secret" to listOf("value-$secret"))
+        })
+        val result = executor.run(document, RunContext(event, variables = mapOf("token" to secret)))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertFalse(secret in result.toString())
+        assertEquals("https://example.com/***", result.steps[0].input["url"])
+        assertEquals(mapOf("Authorization" to "Bearer ***"), result.steps[0].input["headers"])
+        assertEquals(mapOf("items" to listOf("prefix *** suffix")), result.steps[0].input["body"])
+        assertEquals(mapOf("echo" to "***", "key-***" to listOf("value-***")), result.steps[0].output)
+        assertEquals(listOf("server echoed ***"), result.steps[0].attemptErrors)
+        assertEquals("repeat ***", result.steps[1].output["message"])
+        assertEquals("notification rejected: ***", result.errorMessage)
+        assertEquals("caught notification rejected: ***", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun laterMutationOfHandlerOutputCannotRewriteAnEarlierRecordOrSaveAs() = runTest {
+        val original = mutableMapOf("status" to "before")
+        val doc = macro("""
+            do:
+              - http.request: {url: 'https://example.com', save_as: response}
+              - notify: {title: test, text: mutate}
+              - log: {message: '{{response.payload.status}}'}
+        """)
+        val executor = Executor(ActionHandler { type, _ ->
+            if (type == "http.request") mapOf("payload" to original)
+            else {
+                original["status"] = "after"
+                emptyMap()
+            }
+        })
+        val result = executor.run(doc, RunContext(event))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals(mapOf("payload" to mapOf("status" to "before")), result.steps.first().output)
+        assertEquals("before", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun secretsAssignedDuringTheRunAreRedactedFromEarlierRecordsToo() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, secret: true}
+            do:
+              - log: {message: '{{trigger.text}}'}
+              - var.set: {name: token, value: '{{trigger.text}}'}
+              - log: {message: 'secret {{vars.token}}'}
+        """)
+        val secret = "assigned-credential"
+        val result = Executor().run(doc, RunContext(TriggerEvent("manual", mapOf("text" to secret))))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertFalse(secret in result.toString())
+        assertEquals("***", result.steps.first().output["message"])
+        assertEquals("secret ***", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun secretCollectionsAreMaskedAsAWholeAndAsIndividualFields() = runTest {
+        val document = macro("""
+            vars:
+              auth: {type: map, secret: true}
+            do:
+              - http.request: {url: 'https://example.com', body: '{{vars.auth}}'}
+              - log: {message: 'auth {{vars.auth}} includes {{vars.auth.key}}'}
+        """)
+        val privateValue = mapOf("key" to "private-value")
+        val executor = Executor(ActionHandler { _, params ->
+            assertEquals(privateValue, params["body"])
+            mapOf("nested" to privateValue)
+        })
+        val result = executor.run(document, RunContext(event, variables = mapOf("auth" to privateValue)))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals("***", result.steps.first().input["body"])
+        assertEquals("***", result.steps.first().output["nested"])
+        assertEquals("auth *** includes ***", result.steps.last().output["message"])
+    }
+
+    @Test
+    fun waitResolvesADurationFromAVariable() = runTest {
+        val document = macro("""
+            vars:
+              pause: {type: string, default: 20ms}
+            do:
+              - wait: {for: '{{vars.pause}}'}
+        """)
+        val result = Executor().run(document, RunContext(event))
+        assertEquals(RunStatus.SUCCESS, result.status)
+        assertEquals(mapOf("for" to "20ms"), result.steps.single().input)
+        assertEquals(20L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun unsetSecretFailsBeforeAnExternalActionIsDispatched() = runTest {
+        val doc = macro("""
+            vars:
+              token: {type: string, secret: true}
+            do:
+              - notify: {title: test, text: 'token {{vars.token}}'}
+        """)
+        var dispatched = false
+        val executor = Executor(ActionHandler { _, _ -> dispatched = true; emptyMap() })
+        val result = executor.run(doc, RunContext(event))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertFalse(dispatched)
+        assertContains(result.steps.single().errorMessage.orEmpty(), "vars.token")
+    }
+
+    private fun macro(body: String, id: String = "test-macro"): MacroDoc =
+        parse("dalkak: 1\nid: $id\nname: Test\nversion: 1.0.0\nwhen: [{manual: {}}]\n" + body.trimIndent())
+
+    private fun parse(yaml: String): MacroDoc {
+        val result = MacroParser().parse(yaml)
+        return assertIs<ParseResult.Success>(result, result.toString()).document
+    }
+}

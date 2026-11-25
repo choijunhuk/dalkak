@@ -1,0 +1,81 @@
+package app.dalkak.engine.registry
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class RegistryTest {
+    @Test
+    fun sectionEightTypesAreCompleteAndUnique() {
+        val triggers = setOf(
+            "manual", "time.at", "time.every", "battery.level", "power.connected", "power.disconnected",
+            "wifi.connected", "wifi.disconnected", "notification.received", "boot.completed", "intent.received",
+            "webhook", "sms.received",
+        )
+        val conditions = setOf(
+            "battery.above", "battery.below", "time.between", "day.of_week", "wifi.is_connected",
+            "power.is_charging", "var.equals", "expr",
+        )
+        val actions = setOf(
+            "notify", "http.request", "var.set", "log", "wait", "vibrate", "tts.speak", "volume.set",
+            "ringer.set", "app.open", "url.open", "clipboard.set", "settings.open_panel", "flashlight.set",
+            "macro.enable", "macro.disable", "sms.send",
+        )
+
+        assertEquals(triggers, Registry.definitions.filter { it.kind == Kind.TRIGGER }.map { it.id }.toSet())
+        assertEquals(conditions, Registry.definitions.filter { it.kind == Kind.CONDITION }.map { it.id }.toSet())
+        assertEquals(actions, Registry.definitions.filter { it.kind == Kind.ACTION }.map { it.id }.toSet())
+        assertEquals(Registry.definitions.size, Registry.definitions.map { it.kind to it.id }.toSet().size)
+        assertTrue(Registry.definitions.all { definition ->
+            definition.title.isNotBlank() && definition.sentenceTemplate.isNotBlank() &&
+                definition.keywords.any { it.any(Char::isLetter) } && definition.variants.isNotEmpty() &&
+                definition.parameters.all { it.description.isNotBlank() }
+        })
+    }
+
+    @Test
+    fun exampleSchemasAndInstallWarnings() {
+        val trigger = assertNotNull(Registry.find("notification.received", Kind.TRIGGER))
+        assertEquals(setOf("app", "text_contains"), trigger.parameters.map { it.name }.toSet())
+        assertEquals(Risk.MEDIUM, trigger.risk)
+        assertTrue("notification-listener" in trigger.permissions)
+
+        val request = assertNotNull(Registry.find("http.request", Kind.ACTION))
+        assertEquals(setOf("method", "url", "headers", "body"), request.parameters.map { it.name }.toSet())
+        assertEquals(setOf("url"), request.parameters.filter { it.required }.map { it.name }.toSet())
+        assertEquals(Risk.MEDIUM, request.risk)
+        assertTrue("android.permission.INTERNET" in request.permissions)
+
+        val send = assertNotNull(Registry.find("sms.send", Kind.ACTION))
+        assertEquals(setOf(BuildVariant.FULL), send.variants)
+        assertEquals(Risk.HIGH, send.risk)
+        assertTrue("android.permission.SEND_SMS" in send.permissions)
+        assertEquals(setOf(BuildVariant.FULL), Registry.find("sms.received", Kind.TRIGGER)?.variants)
+        assertTrue(Registry.definitions.filter { it.id !in setOf("sms.send", "sms.received") }
+            .all { BuildVariant.PLAY in it.variants && BuildVariant.FULL in it.variants })
+
+        assertTrue(assertNotNull(Registry.find("settings.open_panel", Kind.ACTION)).osNote!!.contains("Android 10"))
+    }
+
+    @Test
+    fun preferredKindRanksAheadOfTextRelevance() {
+        val matches = Registry.search("battery", Kind.CONDITION)
+        assertTrue(matches.isNotEmpty())
+        assertEquals(Kind.CONDITION, matches.first().kind)
+        assertTrue(matches.any { it.kind == Kind.TRIGGER })
+        assertEquals("notification.received", Registry.search("notification.received").first().id)
+        assertTrue(Registry.search("와이파이").any { it.id == "wifi.connected" })
+        assertTrue(Registry.search("battery nonexistent").isEmpty())
+        assertFalse(Registry.search("sms", Kind.ACTION).first().kind == Kind.TRIGGER)
+    }
+
+    @Test
+    fun descriptionsUseConfiguredValuesOnce() {
+        val notification = assertNotNull(Registry.find("notification.received", Kind.TRIGGER))
+        assertEquals("신한 앱 알림을 받으면", notification.describe(mapOf("app" to "신한")))
+        assertEquals("설정한 앱 알림을 받으면", notification.describe(emptyMap()))
+        assertEquals("{{vars.token}} 앱 알림을 받으면", notification.describe(mapOf("app" to "{{vars.token}}")))
+    }
+}

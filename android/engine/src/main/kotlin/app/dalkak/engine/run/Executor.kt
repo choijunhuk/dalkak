@@ -1,0 +1,439 @@
+package app.dalkak.engine.run
+
+import app.dalkak.engine.expr.Expressions
+import app.dalkak.engine.expr.Templates
+import app.dalkak.engine.expr.valuesEqual
+import app.dalkak.engine.model.Condition
+import app.dalkak.engine.model.MAX_CALL_DEPTH
+import app.dalkak.engine.model.MAX_REPEAT
+import app.dalkak.engine.model.MacroDoc
+import app.dalkak.engine.model.Step
+import app.dalkak.engine.model.StepOptions
+import app.dalkak.engine.model.durationMillis
+import app.dalkak.engine.registry.Kind
+import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.spi.ActionHandler
+import app.dalkak.engine.spi.Clock
+import app.dalkak.engine.spi.ConditionProbe
+import app.dalkak.engine.spi.MacroLookup
+import app.dalkak.engine.validate.MacroValidator
+import app.dalkak.engine.validate.accepts
+import app.dalkak.engine.validate.variableType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+
+class Executor(
+    private val actionHandler: ActionHandler = ActionHandler { id, _ -> error("No handler for '$id'") },
+    private val conditionProbe: ConditionProbe = ConditionProbe { id, _ -> error("No probe for '$id'") },
+    private val clock: Clock = Clock.SYSTEM,
+    private val macroLookup: MacroLookup = MacroLookup { null },
+) {
+    /**
+     * The completion callback also sees cancelled records when a cancelled coroutine's caller
+     * cannot retrieve its return value (for example through Deferred.await).
+     */
+    suspend fun run(
+        document: MacroDoc,
+        context: RunContext,
+        onCompletion: (RunRecord) -> Unit = {},
+    ): RunRecord = Execution(context).run(document).also(onCompletion)
+
+    private inner class Execution(private val context: RunContext) {
+        private val started = clock.now()
+        private val triggerValues = snapshotFields(context.trigger.values)
+        private val mask = SecretMask()
+        private val records = mutableListOf<Trace>()
+
+        suspend fun run(document: MacroDoc): RunRecord {
+            var errorMessage: String? = null
+            val status = try {
+                runMacro(document, context.variables, "", 0, false)
+            } catch (_: CancellationException) {
+                RunStatus.CANCELLED
+            } catch (failure: Exception) {
+                errorMessage = failure.message ?: "Macro execution failed"
+                RunStatus.FAILED
+            }
+            return RunRecord(
+                mask.text(context.runId), mask.text(document.metadata.id),
+                mask.text(document.metadata.version), mask.text(context.trigger.typeId),
+                started, clock.now(), status, records.map(::record), context.dryRun,
+                errorMessage?.let(mask::text),
+            )
+        }
+
+        private fun record(trace: Trace): StepRecord = StepRecord(
+            mask.text(trace.path), mask.text(trace.typeId), trace.status, trace.attempts, trace.elapsedMillis,
+            mask.fields(trace.input), mask.fields(trace.output), trace.error?.let(mask::text),
+            trace.attemptErrors.map(mask::text),
+        )
+
+        private suspend fun runMacro(
+            document: MacroDoc,
+            arguments: Map<String, Any?>,
+            prefix: String,
+            depth: Int,
+            possible: Boolean,
+        ): RunStatus {
+            val frame = Frame(document, possible)
+            for (declaration in document.variables) {
+                val default = snapshotValue(declaration.default)
+                if (declaration.secret) {
+                    mask.add(default)
+                    mask.add(snapshotValue(arguments[declaration.name]))
+                }
+                frame.vars[declaration.name] = default ?: UnknownValue
+            }
+            currentCoroutineContext().ensureActive()
+            if (!document.metadata.enabled) return RunStatus.SKIPPED
+            val issue = MacroValidator.validate(document).firstOrNull()
+            if (issue != null) throw StepFailure("${issue.path}: ${issue.message}")
+            arguments.forEach { (name, value) -> assign(frame, name, value) }
+
+            var uncertainCondition = false
+            for (condition in document.conditions) {
+                when (conditionMatches(frame, condition)) {
+                    false -> return RunStatus.SKIPPED
+                    null -> uncertainCondition = true
+                    true -> Unit
+                }
+            }
+            frame.possible = frame.possible || uncertainCondition
+
+            try {
+                steps(frame, document.steps, "${prefix}do", depth)
+            } catch (failure: StepFailure) {
+                frame.error = failure.message
+                try {
+                    steps(frame, document.onError, "${prefix}on_error", depth)
+                } catch (_: StepFailure) {
+                    // The recovery failure is already recorded. Keep the original cause.
+                }
+                throw failure
+            }
+            if (context.dryRun && frame.mayFail && document.onError.isNotEmpty()) {
+                frame.error = null
+                speculate(frame) { steps(frame, document.onError, "${prefix}on_error", depth) }
+            }
+            return RunStatus.SUCCESS
+        }
+
+        private suspend fun conditionMatches(frame: Frame, condition: Condition): Boolean? {
+            currentCoroutineContext().ensureActive()
+            if (condition.typeId == "expr") return evaluate(frame, condition.parameters.getValue("cond") as String)
+            val params = resolved(frame, condition.typeId, Kind.CONDITION, condition.parameters)
+            if (condition.typeId == "var.equals") {
+                val name = params.getValue("name")
+                val expected = params.getValue("value")
+                if (name == UnknownValue || expected == UnknownValue) return null
+                if (!frame.vars.containsKey(name)) throw StepFailure("Undeclared variable '$name'")
+                val actual = frame.vars[name]
+                return if (actual == UnknownValue) null else valuesEqual(actual, expected)
+            }
+            return if (context.dryRun) null else conditionProbe.matches(condition.typeId, params)
+        }
+
+        private suspend fun steps(frame: Frame, items: List<Step>, path: String, depth: Int): Flow {
+            for ((index, item) in items.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (step(frame, item, "$path[$index]", depth) == Flow.STOP) return Flow.STOP
+            }
+            return Flow.NEXT
+        }
+
+        private suspend fun step(frame: Frame, item: Step, path: String, depth: Int): Flow {
+            val trace = Trace(path, item.typeId)
+            records += trace
+            val start = clock.monotonicMillis()
+            val options = when (item) {
+                is Step.Action -> item.options
+                is Step.Wait -> item.options
+                else -> StepOptions()
+            }
+            val retries = if (context.dryRun) 0 else options.retry?.max ?: 0
+            try {
+                while (true) {
+                    trace.attempts++
+                    try {
+                        val timeout = options.timeout
+                        val flow = if (timeout == null || context.dryRun) {
+                            execute(frame, item, trace, depth)
+                        } else {
+                            withTimeoutOrNull(durationMillis(timeout)!!) { execute(frame, item, trace, depth) }
+                                ?: throw StepFailure("Step timed out after $timeout")
+                        }
+                        currentCoroutineContext().ensureActive()
+                        options.saveAs?.let { name ->
+                            frame.outputs[name] = if (context.dryRun && frame.outputUnavailable) UnknownValue else trace.output
+                        }
+                        trace.status = when {
+                            !context.dryRun -> StepStatus.SUCCESS
+                            frame.possible -> StepStatus.POSSIBLE
+                            else -> StepStatus.WOULD_RUN
+                        }
+                        return flow
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                        currentCoroutineContext().ensureActive()
+                        val message = failure.message ?: "Step execution failed"
+                        trace.attemptErrors += message
+                        if (trace.attempts > retries) {
+                            trace.error = message
+                            trace.status = StepStatus.FAILED
+                            if (options.continueOnError) return Flow.NEXT
+                            throw StepFailure(message)
+                        }
+                    }
+                    val backoff = durationMillis(options.retry!!.backoff)!!
+                    if (backoff == 0L) yield() else delay(backoff)
+                }
+            } catch (cancelled: CancellationException) {
+                trace.status = StepStatus.CANCELLED
+                throw cancelled
+            } finally {
+                trace.elapsedMillis = (clock.monotonicMillis() - start).coerceAtLeast(0)
+            }
+        }
+
+        private suspend fun execute(frame: Frame, item: Step, trace: Trace, depth: Int): Flow {
+            frame.outputUnavailable = false
+            return when (item) {
+                is Step.Action -> {
+                    val params = resolved(frame, item.typeId, Kind.ACTION, item.parameters)
+                    trace.input = params
+                    trace.output = action(frame, item.typeId, params)
+                    Flow.NEXT
+                }
+                is Step.Wait -> {
+                    trace.input = resolved(frame, "wait", Kind.ACTION, mapOf("for" to item.duration))
+                    trace.output = action(frame, "wait", trace.input)
+                    Flow.NEXT
+                }
+                is Step.Stop -> Flow.STOP
+                is Step.If -> branch(frame, item, trace, depth)
+                is Step.Repeat -> repeat(frame, item, trace, depth)
+                is Step.Call -> {
+                    val args = snapshotFields(item.args.mapValues { (_, value) -> resolve(frame, value) })
+                    trace.input = mapOf("macro" to item.macro, "args" to args)
+                    if (depth >= MAX_CALL_DEPTH) throw StepFailure("Call depth exceeds $MAX_CALL_DEPTH")
+                    val target = macroLookup.find(item.macro) ?: throw StepFailure("Macro '${item.macro}' was not found")
+                    if (target.metadata.id != item.macro) throw StepFailure("Macro lookup returned the wrong ID")
+                    val status = runMacro(target, args, "${trace.path}.call.", depth + 1, frame.possible)
+                    trace.output = mapOf("status" to status.name.lowercase())
+                    if (context.dryRun && status != RunStatus.SKIPPED) frame.mayFail = true
+                    Flow.NEXT
+                }
+            }
+        }
+
+        private suspend fun action(frame: Frame, typeId: String, params: Map<String, Any?>): Map<String, Any?> =
+            when (typeId) {
+                "var.set" -> {
+                    val name = params.getValue("name")
+                    val value = params.getValue("value")
+                    if (name == UnknownValue) {
+                        frame.vars.replaceAll { _, _ -> UnknownValue }
+                        frame.mayFail = true
+                    } else {
+                        assign(frame, name as String, value)
+                    }
+                    mapOf("value" to value)
+                }
+                "log" -> mapOf("message" to params.getValue("message"))
+                "wait" -> {
+                    if (!context.dryRun) delay(durationMillis(params.getValue("for") as String)!!)
+                    emptyMap()
+                }
+                else -> {
+                    if (context.dryRun) {
+                        frame.outputUnavailable = true
+                        frame.mayFail = true
+                        emptyMap()
+                    } else {
+                        snapshotFields(actionHandler.execute(typeId, params))
+                    }
+                }
+            }
+
+        private suspend fun branch(frame: Frame, item: Step.If, trace: Trace, depth: Int): Flow {
+            trace.input = mapOf("cond" to item.cond)
+            val matches = evaluate(frame, item.cond)
+            trace.output = mapOf("matched" to (matches ?: UnknownValue))
+            return when (matches) {
+                true -> steps(frame, item.thenSteps, "${trace.path}.then", depth)
+                false -> steps(frame, item.elseSteps, "${trace.path}.else", depth)
+                null -> {
+                    val then = speculate(frame) { steps(frame, item.thenSteps, "${trace.path}.then", depth) }
+                    val orElse = speculate(frame) { steps(frame, item.elseSteps, "${trace.path}.else", depth) }
+                    merge(frame, then, orElse)
+                }
+            }
+        }
+
+        private suspend fun repeat(frame: Frame, item: Step.Repeat, trace: Trace, depth: Int): Flow {
+            val times = item.times
+            val condition = item.whileCondition
+            trace.input = if (times != null) mapOf("times" to times) else mapOf("while" to condition)
+            var iterations = 0
+            try {
+                while (times == null || iterations < times) {
+                    currentCoroutineContext().ensureActive()
+                    val matches = condition?.let { evaluate(frame, it) }
+                    if (matches == false) break
+                    if (iterations >= MAX_REPEAT) throw StepFailure("Repeat exceeds $MAX_REPEAT iterations")
+                    if (condition != null && matches == null) {
+                        val zero = frame.state()
+                        val body = speculate(frame) { steps(frame, item.steps, "${trace.path}.do", depth) }
+                        return merge(frame, zero, body)
+                    }
+                    iterations++
+                    if (steps(frame, item.steps, "${trace.path}.do", depth) == Flow.STOP) return Flow.STOP
+                }
+                return Flow.NEXT
+            } finally {
+                trace.output = mapOf("iterations" to iterations)
+            }
+        }
+
+        private suspend fun speculate(frame: Frame, body: suspend () -> Flow): FrameState? {
+            val originalState = frame.state()
+            val wasPossible = frame.possible
+            frame.possible = true
+            return try {
+                if (body() == Flow.NEXT) frame.state() else null
+            } catch (_: StepFailure) {
+                frame.mayFail = true
+                null
+            } finally {
+                frame.restore(originalState)
+                frame.possible = wasPossible
+            }
+        }
+
+        private fun merge(frame: Frame, first: FrameState?, second: FrameState?): Flow {
+            if (first == null && second == null) return Flow.STOP
+            if (first == null || second == null) {
+                frame.restore(first ?: second!!)
+                frame.possible = true
+            } else {
+                frame.restore(FrameState(join(first.vars, second.vars), join(first.outputs, second.outputs)))
+            }
+            return Flow.NEXT
+        }
+
+        private fun join(first: Map<String, Any?>, second: Map<String, Any?>): Map<String, Any?> =
+            (first.keys + second.keys).associateWith { name ->
+                if (first.containsKey(name) && second.containsKey(name) && valuesEqual(first[name], second[name])) {
+                    first[name]
+                } else {
+                    UnknownValue
+                }
+            }
+
+        private fun evaluate(frame: Frame, source: String): Boolean? = try {
+            Expressions.parse(source).evaluate { reference -> read(frame, reference) }
+        } catch (_: UnavailableValue) {
+            null
+        }
+
+        private fun resolve(frame: Frame, value: Any?): Any? = try {
+            Templates.resolve(value) { reference -> read(frame, reference) }
+        } catch (_: UnavailableValue) {
+            UnknownValue
+        }
+
+        private fun resolved(
+            frame: Frame,
+            typeId: String,
+            kind: Kind,
+            supplied: Map<String, Any?>,
+        ): Map<String, Any?> = snapshotFields(buildMap {
+            for (spec in Registry.find(typeId, kind)!!.parameters) {
+                if (!supplied.containsKey(spec.name) && spec.default == null) continue
+                val value = if (supplied.containsKey(spec.name)) resolve(frame, supplied[spec.name]) else spec.default
+                if (value != UnknownValue && !spec.type.accepts(value)) {
+                    throw StepFailure("Parameter '${spec.name}' must be ${spec.type.name.lowercase()}")
+                }
+                put(spec.name, value)
+            }
+        })
+
+        private fun assign(frame: Frame, name: String, value: Any?) {
+            val declaration = frame.doc.variables.firstOrNull { it.name == name }
+                ?: throw StepFailure("Undeclared variable '$name'")
+            val snapshot = snapshotValue(value)
+            if (declaration.secret) mask.add(snapshot)
+            if (snapshot != UnknownValue && variableType(declaration.type)?.accepts(snapshot) != true) {
+                throw StepFailure("Variable '$name' must be ${declaration.type}")
+            }
+            frame.vars[name] = snapshot
+        }
+
+        private fun read(frame: Frame, reference: String): Any? {
+            val parts = reference.split('.')
+            val root = parts.first()
+            var value: Any? = when (root) {
+                "vars" -> frame.vars
+                "trigger" -> triggerValues
+                "macro" -> mapOf(
+                    "id" to frame.doc.metadata.id, "name" to frame.doc.metadata.name,
+                    "version" to frame.doc.metadata.version, "description" to frame.doc.metadata.description,
+                    "enabled" to frame.doc.metadata.enabled,
+                )
+                "run" -> mapOf("id" to context.runId, "started_at" to started.toString())
+                "error" -> mapOf("message" to (frame.error ?: UnknownValue))
+                else -> if (frame.outputs.containsKey(root)) frame.outputs[root] else missing(reference)
+            }
+            for (key in parts.drop(1)) {
+                val map = value as? Map<*, *> ?: return missing(reference)
+                if (!map.containsKey(key)) return missing(reference)
+                value = map[key]
+            }
+            if (value == UnknownValue) return missing(reference)
+            return value
+        }
+
+        private fun missing(reference: String): Nothing {
+            if (context.dryRun) throw UnavailableValue()
+            throw StepFailure("Value for '$reference' is unavailable")
+        }
+    }
+
+    private enum class Flow { NEXT, STOP }
+    private class StepFailure(message: String) : RuntimeException(message)
+    private class UnavailableValue : RuntimeException()
+
+    private class Trace(val path: String, val typeId: String) {
+        var status = StepStatus.FAILED
+        var attempts = 0
+        var elapsedMillis = 0L
+        var input = emptyMap<String, Any?>()
+        var output = emptyMap<String, Any?>()
+        var error: String? = null
+        val attemptErrors = mutableListOf<String>()
+    }
+
+    private class Frame(val doc: MacroDoc, var possible: Boolean) {
+        val vars = mutableMapOf<String, Any?>()
+        val outputs = mutableMapOf<String, Any?>()
+        var error: String? = null
+        var mayFail = false
+        var outputUnavailable = false
+
+        fun state() = FrameState(vars.toMap(), outputs.toMap())
+
+        fun restore(state: FrameState) {
+            vars.clear()
+            vars.putAll(state.vars)
+            outputs.clear()
+            outputs.putAll(state.outputs)
+        }
+    }
+
+    private data class FrameState(val vars: Map<String, Any?>, val outputs: Map<String, Any?>)
+}
