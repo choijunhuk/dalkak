@@ -33,7 +33,8 @@ fun EmptyState(
     body: String,
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
-    onAction: () -> Unit = {},
+    onAction: (() -> Unit)? = null,
+    actionIcon: ImageVector? = DalkakIcons.Plus,
 ) {
     Column(
         modifier = modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 16.dp),
@@ -61,14 +62,17 @@ fun EmptyState(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        if (actionLabel != null) {
+        // 버튼은 라벨과 동작이 둘 다 있을 때만 그린다. 눌러도 아무 일 없는 버튼을 만들지 않는다.
+        if (actionLabel != null && onAction != null) {
             Button(
                 onClick = onAction,
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.padding(top = 8.dp).fillMaxWidth().heightIn(min = 48.dp),
             ) {
-                Icon(DalkakIcons.Plus, contentDescription = null, modifier = Modifier.size(20.dp))
-                Text(actionLabel, modifier = Modifier.padding(start = 8.dp))
+                if (actionIcon != null) {
+                    Icon(actionIcon, contentDescription = null, modifier = Modifier.padding(end = 8.dp).size(20.dp))
+                }
+                Text(actionLabel)
             }
         }
     }

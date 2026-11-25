@@ -43,7 +43,7 @@ fun Role.color(colors: DalkakExtraColors): Color = when (this) {
     Role.Do -> colors.roleDo
 }
 
-/** 왼쪽 4dp 색 막대 + 아이콘 + 라벨 + 문장 한 줄. 매크로 카드와 편집기에서 재사용한다. */
+/** 왼쪽 4dp 색 막대 + 아이콘 + 라벨 + 문장. 매크로 카드용이다. 편집기의 구역(막대가 구역 전체에 걸림)은 별도 컴포넌트로 만든다. */
 @Composable
 fun RoleLine(role: Role, text: String, modifier: Modifier = Modifier) {
     val color = role.color(LocalDalkakColors.current)
@@ -77,7 +77,7 @@ fun RoleLine(role: Role, text: String, modifier: Modifier = Modifier) {
         Text(
             text = text,
             style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(start = 8.dp),
+            modifier = Modifier.padding(start = 8.dp).weight(1f),
         )
     }
 }
