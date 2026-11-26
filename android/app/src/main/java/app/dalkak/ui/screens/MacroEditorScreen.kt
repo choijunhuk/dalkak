@@ -291,7 +291,10 @@ fun MacroEditorScreen(
                         enabled = !saving && savedId != null,
                         onClick = {
                             showMoreMenu = false
-                            scope.launch { saveDraft()?.document?.metadata?.id?.let(onDuplicate) }
+                            // Duplicate the saved file, not the text being edited: the id-lock
+                            // error tells the user to duplicate, so this must work while the
+                            // editor has validation errors.
+                            savedId?.let(onDuplicate)
                         },
                     )
                     DropdownMenuItem(

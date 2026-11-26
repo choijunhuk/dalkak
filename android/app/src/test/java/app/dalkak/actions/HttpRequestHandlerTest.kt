@@ -149,6 +149,21 @@ class HttpRequestHandlerTest {
     }
 
     @Test
+    fun charsetParameterNameIsCaseInsensitive() = runBlocking {
+        server.createContext("/mixed-case") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "text/plain; Charset=ISO-8859-1")
+            val bytes = byteArrayOf(0xe9.toByte())
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val response = handler.execute("http.request", mapOf("url" to url("/mixed-case")))
+
+        assertEquals("é", response["body"])
+    }
+
+    @Test
     fun capAppliesAfterResponseCharsetDecoding() = runBlocking {
         server.createContext("/latin1") { exchange ->
             exchange.responseHeaders.add("Content-Type", "text/plain; charset=ISO-8859-1")

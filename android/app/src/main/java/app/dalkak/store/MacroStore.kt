@@ -24,13 +24,17 @@ class MacroStore(private val directory: File) {
         ?.toList()
         ?: emptyList()
 
-    fun idsOnDisk(): Set<String> = directory.listFiles()
+    /**
+     * Ids of the macro files on disk, or null when the directory could not be read.
+     * Callers that delete by absence (orphan run records) must treat null as "unknown",
+     * not as "no macros": an I/O error must never look like an empty list.
+     */
+    fun idsOnDisk(): Set<String>? = directory.listFiles()
         ?.asSequence()
         ?.filter { it.isFile && it.name.endsWith(".yaml") }
         ?.map { it.name.removeSuffix(".yaml") }
         ?.filter { it.length <= 64 && ID.matches(it) }
         ?.toSet()
-        ?: emptySet()
 
     fun load(id: String): StoredMacro? = loadFile(file(id))
 

@@ -87,8 +87,17 @@ class MacroStoreTest {
             root.resolve("huge.yaml").writeText("x".repeat(256 * 1024 + 1))
             assertNull(store.load("huge"))
             assertEquals(3, store.list().size)
-            assertTrue("huge" in store.idsOnDisk())
-            assertTrue("broken" in store.idsOnDisk())
+            assertTrue("huge" in store.idsOnDisk()!!)
+            assertTrue("broken" in store.idsOnDisk()!!)
+
+            // A directory that cannot be listed is "unknown", never "no macros":
+            // orphan cleanup deletes run records for every id missing from this set.
+            val vanishing = root.resolve("vanishing")
+            val unreadable = MacroStore(vanishing)
+            assertEquals(emptySet<String>(), unreadable.idsOnDisk())
+            assertTrue(vanishing.deleteRecursively())
+            vanishing.writeText("no longer a directory")
+            assertNull(unreadable.idsOnDisk())
         } finally {
             root.deleteRecursively()
         }

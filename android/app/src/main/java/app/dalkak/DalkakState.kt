@@ -72,7 +72,8 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     val stored = macros.list()
                     val ids = stored.map { it.document.metadata.id }.toSet()
-                    runs.deleteOrphans(macros.idsOnDisk())
+                    // Skip the cleanup when the macro directory could not be read.
+                    macros.idsOnDisk()?.let(runs::deleteOrphans)
                     DalkakSnapshot(
                         loading = false,
                         macros = stored,

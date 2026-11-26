@@ -135,8 +135,11 @@ class HttpRequestHandler(
         val status = connection.responseCode
         val stream = if (status >= 400) connection.errorStream else connection.inputStream
         val (body, truncated) = stream?.use { input ->
-            val declaredCharset = connection.contentType?.substringAfter("charset=", "")
-                ?.substringBefore(';')?.trim()?.trim('"').orEmpty()
+            // Parameter names are case-insensitive (RFC 9110 section 8.3.1): "Charset=" is valid.
+            val declaredCharset = connection.contentType?.split(';')?.drop(1)
+                ?.map { it.trim() }
+                ?.firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+                ?.substringAfter('=')?.trim()?.trim('"').orEmpty()
             val charset = runCatching { Charset.forName(declaredCharset) }.getOrDefault(Charsets.UTF_8)
             input.reader(charset).use { reader ->
                 val decoded = StringBuilder()
