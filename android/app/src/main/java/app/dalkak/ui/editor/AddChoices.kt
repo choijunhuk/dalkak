@@ -1,5 +1,7 @@
 package app.dalkak.ui.editor
 
+import app.dalkak.actions.ANDROID_ACTION_IDS
+import app.dalkak.actions.ANDROID_CONDITION_IDS
 import app.dalkak.engine.model.Condition
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
@@ -9,6 +11,7 @@ import app.dalkak.engine.registry.Definition
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.ParameterType
 import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.run.BuiltIns
 import app.dalkak.ui.components.Role
 
 /** Where the add sheet was opened from. */
@@ -40,14 +43,12 @@ sealed interface AddChoice {
     data class Control(val step: ControlStep) : AddChoice { override val role get() = Role.Do }
 }
 
-// What the app can really do today. Registry entries outside these sets can still be added to a
-// macro, but nothing runs them yet. Keep in step with actions/AndroidActions.kt,
-// actions/AndroidConditions.kt and the built-ins in engine run/Executor.kt.
+// What the app can really do today: the engine's built-ins plus what the Android handlers run.
+// Those id sets live next to the handlers (actions/AndroidActions.kt, actions/AndroidConditions.kt)
+// and in the engine's BuiltIns; RunnableSetsTest checks they match the handlers' code.
 private val RUNNABLE_TRIGGERS = setOf("manual")
-private val RUNNABLE_CONDITIONS = setOf(
-    "battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week", "var.equals", "expr",
-)
-private val RUNNABLE_ACTIONS = setOf("notify", "http.request", "var.set", "log", "wait")
+private val RUNNABLE_CONDITIONS = ANDROID_CONDITION_IDS + BuiltIns.conditions
+private val RUNNABLE_ACTIONS = ANDROID_ACTION_IDS + BuiltIns.actions
 
 fun Definition.runsToday(): Boolean = id in when (kind) {
     Kind.TRIGGER -> RUNNABLE_TRIGGERS
@@ -55,9 +56,8 @@ fun Definition.runsToday(): Boolean = id in when (kind) {
     Kind.ACTION -> RUNNABLE_ACTIONS
 }
 
-/** The `full` flavor has the `.full` application id suffix; everything else is `play`. */
-fun buildVariantOf(packageName: String): BuildVariant =
-    if (packageName.endsWith(".full")) BuildVariant.FULL else BuildVariant.PLAY
+/** The flavor comes from the build (`BuildConfig.IS_FULL`), not from the package name. */
+fun buildVariantOf(isFull: Boolean): BuildVariant = if (isFull) BuildVariant.FULL else BuildVariant.PLAY
 
 /** Ids shown under "자주 쓰는 것" for each place the sheet can be opened from. */
 fun frequentIds(target: AddTarget): List<Pair<Kind, String>> = when (target) {

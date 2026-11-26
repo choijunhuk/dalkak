@@ -134,9 +134,18 @@ fun MacroDoc.rename(
     idLocked: Boolean,
     randomSuffix: () -> String,
 ): MacroDoc {
-    val id = if (idLocked) metadata.id else idFromName(name, existingIds - metadata.id, metadata.id, randomSuffix)
+    val id = if (idLocked || !followsName(metadata.id, metadata.name)) metadata.id else idFromName(name, existingIds - metadata.id, metadata.id, randomSuffix)
     return copy(metadata = metadata.copy(id = id, name = name, description = description?.takeIf { it.isNotBlank() }))
 }
+
+/**
+ * True when [id] is one the app made: `macro-...` or the name's own id with an optional `-2`, `-3`.
+ * An id the user typed in the code tab is not, and a rename leaves it alone.
+ */
+fun followsName(id: String, name: String): Boolean =
+    AUTO_ID.matches(id) || id.replace(Regex("-[0-9]+$"), "").let { it == nameSlug(name) || id == nameSlug(name) }
+
+private fun nameSlug(name: String) = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(MAX_ID - 4).trim('-')
 
 private val AUTO_ID = Regex("macro-[0-9a-f]+(?:-[0-9a-f]+)*")
 private const val MAX_ID = 64
@@ -148,7 +157,7 @@ private const val MAX_ID = 64
  * A taken id gets `-2`, `-3`, ... appended.
  */
 fun idFromName(name: String, existingIds: Set<String>, currentId: String, randomSuffix: () -> String): String {
-    val slug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(MAX_ID - 4).trim('-')
+    val slug = nameSlug(name)
     val base = when {
         slug.isNotEmpty() -> slug
         AUTO_ID.matches(currentId) && currentId.length <= MAX_ID -> currentId

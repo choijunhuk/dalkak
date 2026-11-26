@@ -11,6 +11,9 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.util.Locale
 
+/** Conditions [AndroidConditions] checks. The editor marks every other condition "아직 실행되지 않아요". */
+val ANDROID_CONDITION_IDS: Set<String> = setOf("battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week")
+
 class AndroidConditions(private val context: Context) : ConditionProbe {
     override suspend fun matches(typeId: String, parameters: Map<String, Any?>): Boolean = when (typeId) {
         "battery.above" -> batteryPercent() > (parameters.getValue("percent") as Number).toInt()

@@ -439,4 +439,15 @@ class YamlValueTest {
         assertEquals("\"hello\"", writer.writeValue("hello"))
         assertEquals("{}", writer.writeValue(emptyMap<String, Any?>()))
     }
+
+    @Test
+    fun explicitNullParameterSurvivesWriteAndParse() {
+        val text = "dalkak: 1\nid: nulls\nname: N\nversion: 1.0.0\nvars:\n  x: {type: string}\nwhen: [{manual: {}}]\n" +
+            "if:\n  - var.equals: {name: x, value: null}\ndo:\n  - log: {message: hi}\n"
+        val first = (parser.parse(text) as ParseResult.Success).document
+        assertEquals(true, first.conditions.single().parameters.containsKey("value"))
+        val second = (parser.parse(writer.write(first)) as ParseResult.Success).document
+        assertEquals(true, second.conditions.single().parameters.containsKey("value"))
+        assertEquals(null, second.conditions.single().parameters["value"])
+    }
 }

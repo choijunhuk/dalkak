@@ -1,31 +1,19 @@
 package app.dalkak.ui.editor
 
-/**
- * True when [text] has a YAML comment: a `#` at the start of a line or after a space or tab, outside
- * quoted text. Block editing rewrites the file in canonical form, which drops comments.
- * A `#` inside a `|` block scalar also counts, so the warning can appear once too often, never too rarely.
- */
-fun hasYamlComments(text: String): Boolean {
-    var single = false
-    var double = false
-    var index = 0
-    while (index < text.length) {
-        val c = text[index]
-        when {
-            double -> if (c == '\\') index++ else if (c == '"') double = false
-            single -> if (c == '\'') { if (text.getOrNull(index + 1) == '\'') index++ else single = false }
-            c == '"' && startsValue(text, index) -> double = true
-            c == '\'' && startsValue(text, index) -> single = true
-            c == '#' && (index == 0 || text[index - 1] == ' ' || text[index - 1] == '\t' || text[index - 1] == '\n') -> return true
-        }
-        index++
-    }
-    return false
-}
+import app.dalkak.engine.yaml.MacroParser
+import app.dalkak.engine.yaml.MacroWriter
+import app.dalkak.engine.yaml.ParseResult
 
-// A quote opens a quoted scalar only where a value can begin; an apostrophe inside plain text does not.
-private fun startsValue(text: String, index: Int): Boolean {
-    var before = index - 1
-    while (before >= 0 && (text[before] == ' ' || text[before] == '\t')) before--
-    return before < 0 || text[before] in ":-,[{\n?"
+/**
+ * True when rewriting [text] in canonical form may drop a YAML comment. Rather than guess where
+ * comments are, count `#`: if the text has any and the canonical rewrite has fewer, something
+ * that was a comment is gone. A `#` inside quotes survives the rewrite, so it does not count.
+ * It can warn when nothing is lost (never the other way round).
+ */
+fun commentsMayBeLost(text: String): Boolean {
+    val before = text.count { it == '#' }
+    if (before == 0) return false
+    val parsed = MacroParser().parse(text) as? ParseResult.Success ?: return true
+    val rewritten = try { MacroWriter().write(parsed.document) } catch (_: IllegalArgumentException) { return true }
+    return rewritten.count { it == '#' } < before
 }

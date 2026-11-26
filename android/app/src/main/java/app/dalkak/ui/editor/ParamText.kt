@@ -7,6 +7,7 @@ import app.dalkak.engine.model.Step
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.ParameterType
 import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.MacroWriter
 import app.dalkak.engine.yaml.ValueResult
@@ -19,11 +20,10 @@ sealed interface FieldValue {
     data class Invalid(@param:StringRes val message: Int) : FieldValue
 }
 
-private val EXACT_REFERENCE = Regex("^\\{\\{.*\\}\\}$", RegexOption.DOT_MATCHES_ALL)
 private val DURATION = Regex("([0-9]+)(ms|s|m|h)")
 
-/** A lone `{{...}}` is kept as text in number inputs, as the validator allows. */
-fun isReference(text: String): Boolean = EXACT_REFERENCE.matches(text.trim())
+/** A lone `{{name}}` is kept as text in number inputs. Same rule as the validator, so the two never disagree. */
+fun isReference(text: String): Boolean = MacroValidator.isExactReference(text.trim())
 
 /** Number, text, and YAML-fragment boxes. Lists, maps, and anything else use the fragment form. */
 fun parseField(type: ParameterType, text: String): FieldValue {
@@ -57,6 +57,47 @@ fun parseFragment(text: String): FieldValue {
         is ValueResult.Failure ->
             if (text.trimStart().startsWith("{{")) FieldValue.Value(text) else FieldValue.Invalid(R.string.field_invalid_yaml)
     }
+}
+
+/** A fragment box that must hold a map (call arguments, headers). Anything else is a field error. */
+fun parseMapFragment(text: String): FieldValue = when (val parsed = parseFragment(text)) {
+    is FieldValue.Value -> if (parsed.value is Map<*, *>) parsed else FieldValue.Invalid(R.string.field_invalid_map)
+    else -> parsed
+}
+
+/** Sets or clears one parameter from a box. An explicit `null` stays as a value; an empty box removes the key. */
+fun Map<String, Any?>.withField(name: String, value: FieldValue): Map<String, Any?> = when (value) {
+    FieldValue.Unset -> this - name
+    is FieldValue.Value -> this + (name to value.value)
+    is FieldValue.Invalid -> this
+}
+
+/** Per-row problem for the key-value list: an empty name next to a value, or a name used twice. Blank rows are ignored. */
+fun mapRowErrors(pairs: List<Pair<String, String>>): List<Int?> {
+    val counts = pairs.map { it.first.trim() }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+    return pairs.map { (key, value) ->
+        val name = key.trim()
+        when {
+            name.isEmpty() -> if (value.isNotEmpty()) R.string.field_map_key_empty else null
+            (counts[name] ?: 0) > 1 -> R.string.field_map_key_duplicate
+            else -> null
+        }
+    }
+}
+
+/** The key-value list as one value; any row problem makes the whole list invalid so nothing is dropped silently. */
+fun mapFromPairs(pairs: List<Pair<String, String>>): FieldValue {
+    mapRowErrors(pairs).firstNotNullOfOrNull { it }?.let { return FieldValue.Invalid(it) }
+    val map = pairs.filter { it.first.isNotBlank() }.associate { it.first.trim() to it.second }
+    return if (map.isEmpty()) FieldValue.Unset else FieldValue.Value(map)
+}
+
+/** Text a "변수 넣기" pick puts in a YAML fragment box: quoted, unless the cursor is already inside quotes. */
+fun fragmentRefInsert(text: String, start: Int, end: Int, template: String): String {
+    val before = text.getOrNull(start - 1)
+    val after = text.getOrNull(end)
+    val inQuotes = before != null && before == after && (before == '"' || before == '\'')
+    return if (inQuotes) template else "\"$template\""
 }
 
 /** Text for a fragment box. Plain words stay plain; anything YAML would read differently is quoted. */

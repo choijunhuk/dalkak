@@ -392,4 +392,14 @@ class MacroValidatorTest {
             MacroValidator.permissions(filtered),
         )
     }
+
+    @Test
+    fun exactReferenceMeansOneWholeReference() {
+        assertTrue(MacroValidator.isExactReference("{{vars.x}}"))
+        assertTrue(MacroValidator.isExactReference("{{ a.b }}"))
+        assertTrue(!MacroValidator.isExactReference("{{a}} x {{b}}"))
+        assertTrue(!MacroValidator.isExactReference("x {{a}}"))
+        assertTrue(!MacroValidator.isExactReference("{{}}"))
+        assertTrue(!MacroValidator.isExactReference("{{a b}}"))
+    }
 }

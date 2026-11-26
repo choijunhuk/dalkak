@@ -33,6 +33,12 @@ import kotlinx.coroutines.yield
 private const val MAX_RUN_STEPS = 100_000
 private const val RECORDS_PER_END = 1_000
 
+/** Ids the executor runs itself. Any other action or condition goes to the platform handlers. */
+object BuiltIns {
+    val actions: Set<String> = setOf("var.set", "log", "wait")
+    val conditions: Set<String> = setOf("expr", "var.equals")
+}
+
 class Executor(
     private val actionHandler: ActionHandler = ActionHandler { id, _ -> error("No handler for '$id'") },
     private val conditionProbe: ConditionProbe = ConditionProbe { id, _ -> error("No probe for '$id'") },

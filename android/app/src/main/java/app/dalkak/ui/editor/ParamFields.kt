@@ -56,6 +56,7 @@ fun TemplateTextField(
     mono: Boolean = false,
     masked: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text,
+    quoteRefs: Boolean = false,
 ) {
     var field by remember { mutableStateOf(TextFieldValue(text)) }
     Column(modifier.fillMaxWidth()) {
@@ -76,8 +77,9 @@ fun TemplateTextField(
         if (refs.isNotEmpty()) {
             RefMenu(refs) { template ->
                 val selection = field.selection
-                val next = field.text.replaceRange(selection.min, selection.max, template)
-                field = TextFieldValue(next, TextRange(selection.min + template.length))
+                val inserted = if (quoteRefs) fragmentRefInsert(field.text, selection.min, selection.max, template) else template
+                val next = field.text.replaceRange(selection.min, selection.max, inserted)
+                field = TextFieldValue(next, TextRange(selection.min + inserted.length))
                 onTextChange(next)
             }
         }
@@ -271,17 +273,15 @@ fun MapField(
     if (!plain) {
         var invalid by remember { mutableStateOf<Int?>(null) }
         TemplateTextField(label, fragmentText(value), {
-            val parsed = parseFragment(it)
+            val parsed = parseMapFragment(it)
             invalid = (parsed as? FieldValue.Invalid)?.message
             onValue(parsed)
-        }, mono = true, minLines = 3, supporting = supporting, error = error ?: invalid?.let { stringResource(it) })
+        }, refs = refs, quoteRefs = true, mono = true, minLines = 3, supporting = supporting, error = error ?: invalid?.let { stringResource(it) })
         return
     }
     val pairs = remember { mutableStateListOf<Pair<String, String>>().apply { value?.forEach { (k, v) -> add(k to (v as String)) } } }
-    fun emit() {
-        val map = pairs.filter { it.first.isNotBlank() }.toMap()
-        onValue(if (map.isEmpty()) FieldValue.Unset else FieldValue.Value(map))
-    }
+    fun emit() = onValue(mapFromPairs(pairs))
+    val rowErrors = mapRowErrors(pairs)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         pairs.forEachIndexed { index, pair ->
@@ -291,6 +291,8 @@ fun MapField(
                         value = pair.first,
                         onValueChange = { pairs[index] = it to pair.second; emit() },
                         label = { Text(stringResource(R.string.field_map_key)) },
+                        isError = rowErrors.getOrNull(index) != null,
+                        supportingText = rowErrors.getOrNull(index)?.let { id -> { Text(stringResource(id)) } },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )

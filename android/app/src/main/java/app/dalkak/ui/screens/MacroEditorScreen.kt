@@ -52,7 +52,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -69,12 +68,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
-import app.dalkak.engine.yaml.MacroWriter
 import app.dalkak.ui.editor.BlockEditor
 import app.dalkak.ui.editor.JumpRequest
 import app.dalkak.ui.editor.MacroRef
+import app.dalkak.BuildConfig
+import app.dalkak.ui.editor.BlockEditResult
+import app.dalkak.ui.editor.applyBlockEdit
 import app.dalkak.ui.editor.buildVariantOf
-import app.dalkak.ui.editor.hasYamlComments
+import app.dalkak.ui.editor.commentsMayBeLost
 import app.dalkak.ui.editor.ownerKey
 import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.validate.MacroValidator
@@ -169,12 +170,13 @@ fun MacroEditorScreen(
     var parsed by remember { mutableStateOf(initialChecked.parsed) }
     var validating by remember { mutableStateOf(false) }
     var commentsAcknowledged by rememberSaveable { mutableStateOf(false) }
-    var pendingEdit by remember { mutableStateOf<Pair<MacroDoc, () -> Unit>?>(null) }
+    var pendingEdit by remember { mutableStateOf<Pair<(MacroDoc) -> MacroDoc?, () -> Unit>?>(null) }
+    var addPrompted by rememberSaveable { mutableStateOf(false) }
     var previousText by remember { mutableStateOf<String?>(null) }
     var confirmDuplicate by remember { mutableStateOf(false) }
     var jump by remember { mutableStateOf<JumpRequest?>(null) }
     var jumpCount by remember { mutableIntStateOf(0) }
-    val variant = buildVariantOf(LocalContext.current.packageName)
+    val variant = buildVariantOf(BuildConfig.IS_FULL)
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var savedFeedback by remember { mutableStateOf(false) }
@@ -244,12 +246,15 @@ fun MacroEditorScreen(
     }
 
     // Block edits rewrite the text in canonical form, so the code tab and the block tab see one text.
-    fun commitBlockEdit(next: MacroDoc, after: () -> Unit) {
-        val text = try {
-            MacroWriter().write(next)
-        } catch (failure: IllegalArgumentException) {
-            saveError = failure.message ?: saveFailedText
-            return
+    // The edit is applied to the text as it is now, not to the last parse, which can lag a code edit.
+    fun commitBlockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit) {
+        val text = when (val result = applyBlockEdit(editor.text, change)) {
+            is BlockEditResult.Applied -> result.text
+            is BlockEditResult.Rejected -> {
+                saveError = result.message ?: saveFailedText
+                recheck(editor.text)
+                return
+            }
         }
         previousText = editor.text
         editor = TextFieldValue(text)
@@ -259,9 +264,9 @@ fun MacroEditorScreen(
         after()
     }
 
-    fun blockEdit(next: MacroDoc, after: () -> Unit) {
-        if (!commentsAcknowledged && hasYamlComments(editor.text)) pendingEdit = next to after
-        else commitBlockEdit(next, after)
+    fun blockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit) {
+        if (!commentsAcknowledged && commentsMayBeLost(editor.text)) pendingEdit = change to after
+        else commitBlockEdit(change, after)
     }
 
     fun undoBlockEdit() {
@@ -389,6 +394,8 @@ fun MacroEditorScreen(
                                 if (!code) {
                                     focusManager.clearFocus()
                                     keyboard?.hide()
+                                    // Blocks must show what the code tab holds right now, not the last delayed check.
+                                    recheck(editor.text)
                                 }
                                 isCode = code
                             },
@@ -448,7 +455,8 @@ fun MacroEditorScreen(
                     idLocked = savedId != null,
                     otherMacros = knownMacros,
                     variant = variant,
-                    openAddWhenEmpty = savedId == null,
+                    openAddWhenEmpty = savedId == null && !addPrompted,
+                    onAutoOpened = { addPrompted = true },
                     jump = jump,
                     onEdit = ::blockEdit,
                     onUndo = ::undoBlockEdit,

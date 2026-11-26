@@ -13,6 +13,9 @@ import app.dalkak.engine.spi.ActionHandler
 
 private const val CHANNEL_ID = "macro_notifications"
 
+/** Actions [AndroidActions] runs. The editor marks every other action "아직 실행되지 않아요". */
+val ANDROID_ACTION_IDS: Set<String> = setOf("notify", "http.request")
+
 class AndroidActions(private val context: Context) : ActionHandler {
     private val http = HttpRequestHandler(
         context.getString(R.string.http_invalid_url),

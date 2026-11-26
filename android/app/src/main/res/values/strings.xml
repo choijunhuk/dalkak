@@ -202,6 +202,7 @@
     <string name="meta_description">설명</string>
     <string name="meta_edit">이름과 설명 고치기</string>
     <string name="meta_id_auto">id: %1$s · 저장하기 전에는 이름에 맞춰 바뀌고, 저장하면 고정돼요</string>
+    <string name="meta_id_custom">id: %1$s · 직접 정한 id라 이름을 바꿔도 그대로 둬요</string>
     <string name="meta_id_locked">id: %1$s · 저장된 매크로의 id는 바꿀 수 없어요</string>
 
     <string name="variables_title">변수</string>
@@ -275,6 +276,16 @@
     <string name="field_invalid_number">숫자를 입력해 주세요.</string>
     <string name="field_invalid_duration">15s, 5m처럼 숫자와 단위(ms, s, m, h)로 써 주세요.</string>
     <string name="field_invalid_boolean">true 또는 false로 써 주세요.</string>
+    <string name="field_invalid_map">이름과 값이 짝인 목록(예: 이름: 값)으로 써 주세요.</string>
+    <string name="field_map_key_empty">이름을 입력해 주세요. 이름이 비어 있으면 값이 버려져요.</string>
+    <string name="field_map_key_duplicate">같은 이름이 두 번 있어요. 하나만 남겨 주세요.</string>
+    <string name="variable_name_duplicate">같은 이름의 변수가 이미 있어요.</string>
+    <string name="variable_remove_used_title">쓰고 있는 변수예요</string>
+    <string name="variable_remove_used_body">%1$s 변수를 %2$d곳에서 쓰고 있어요. 지우면 그 자리는 오류로 표시돼요.</string>
+    <string name="sheet_discard_title">입력을 버릴까요?</string>
+    <string name="sheet_discard_body">입력한 내용에 고칠 곳이 있어 적용할 수 없어요. 계속 고치거나 입력을 버릴 수 있어요.</string>
+    <string name="sheet_continue">계속 편집</string>
+    <string name="sheet_discard">버리기</string>
     <string name="field_invalid_yaml">YAML 형식을 확인해 주세요. 글자만 넣으려면 따옴표로 감싸 보세요.</string>
     <string name="hint_range">%1$d~%2$d 사이</string>
     <string name="hint_min">%1$d 이상</string>

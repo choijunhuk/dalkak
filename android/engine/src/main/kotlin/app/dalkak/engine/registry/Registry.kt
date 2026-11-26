@@ -88,10 +88,14 @@ data class Definition(
     /** Values are inserted once so user data containing braces stays literal. */
     fun describe(parameters: Map<String, Any?>): String = PLACEHOLDER.replace(sentenceTemplate) { match ->
         val name = match.groupValues[1]
-        val value = parameters[name] ?: this.parameters.firstOrNull { it.name == name }?.default
+        val spec = this.parameters.firstOrNull { it.name == name }
+        val value = parameters[name] ?: spec?.default
         when {
             name == "enabled" && value is Boolean -> if (value) "켜기" else "끄기"
-            else -> value?.toString() ?: "설정한"
+            value != null -> value.toString()
+            name == "enabled" -> "(켜기/끄기)"
+            // No value yet: show what goes here in parentheses so the sentence still reads, e.g. "(요청 URL)에 HTTP 요청".
+            else -> "(${(spec?.description ?: name).substringBefore('(').trim()})"
         }
     }
 
@@ -161,7 +165,7 @@ object Registry {
         Definition(
             "webhook", Kind.TRIGGER, "웹훅", "웹훅 요청을 받으면", setOf("웹훅", "서버", "webhook", "http"),
             permissions = setOf("android.permission.INTERNET"), risk = Risk.MEDIUM,
-            osNote = "M4 서버 중계가 준비되어야 사용할 수 있습니다.",
+            osNote = "서버 중계가 준비되어야 사용할 수 있습니다.",
         ),
         Definition(
             "sms.received", Kind.TRIGGER, "문자 수신", "문자를 받으면", setOf("문자", "수신", "sms", "message"),
@@ -253,7 +257,7 @@ object Registry {
         ),
         Definition(
             "ringer.set", Kind.ACTION, "벨소리 모드 설정", "벨소리 모드를 {mode}로 설정", setOf("벨소리", "무음", "진동", "ringer", "silent"),
-            listOf(p("mode", ParameterType.STRING, "normal, vibrate 또는 silent", true, allowedValues = setOf("normal", "vibrate", "silent"))),
+            listOf(p("mode", ParameterType.STRING, "벨소리 모드", true, allowedValues = setOf("normal", "vibrate", "silent"))),
             permissions = setOf("android.permission.MODIFY_AUDIO_SETTINGS"),
             osNote = "방해 금지 모드와 관련된 변경은 별도 접근 허용이 필요할 수 있습니다.",
         ),

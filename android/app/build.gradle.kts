@@ -18,11 +18,19 @@ android {
 
     flavorDimensions += "dist"
     productFlavors {
-        create("play") { dimension = "dist" }
+        create("play") {
+            dimension = "dist"
+            buildConfigField("boolean", "IS_FULL", "false")
+        }
         create("full") {
             dimension = "dist"
             applicationIdSuffix = ".full"
+            buildConfigField("boolean", "IS_FULL", "true")
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

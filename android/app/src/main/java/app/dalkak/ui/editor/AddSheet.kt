@@ -71,6 +71,9 @@ fun AddSheet(
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    val openedAt = remember { android.os.SystemClock.elapsedRealtime() }
+    // The tap that opened this sheet can land on an item under the finger; ignore picks for a moment.
+    val pick: (AddChoice) -> Unit = { choice -> if (acceptsPick(openedAt, android.os.SystemClock.elapsedRealtime())) onPick(choice) }
     val titles = ControlStep.entries.associateWith { controlTitle(it) }
     val results = remember(query, target, variant) { searchChoices(query, target, variant) { titles.getValue(it) } }
     val shown = if (query.isBlank()) results.filter { it.role == target.role } else results
@@ -107,7 +110,7 @@ fun AddSheet(
                         modifier = Modifier.semantics { heading() })
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         frequentChoices(target, variant).forEach { choice ->
-                            AssistChip(onClick = { onPick(choice) }, label = { Text(choice.title()) })
+                            AssistChip(onClick = { pick(choice) }, label = { Text(choice.title()) })
                         }
                     }
                     Text(stringResource(R.string.add_all_in_section, sectionName), style = MaterialTheme.typography.labelMedium,
@@ -117,7 +120,7 @@ fun AddSheet(
                         modifier = Modifier.semantics { heading() })
                     if (shown.isEmpty()) Text(stringResource(R.string.add_no_results), style = MaterialTheme.typography.bodyLarge)
                 }
-                Column { shown.forEach { choice -> ChoiceRow(choice) { onPick(choice) } } }
+                Column { shown.forEach { choice -> ChoiceRow(choice) { pick(choice) } } }
             }
         }
     }

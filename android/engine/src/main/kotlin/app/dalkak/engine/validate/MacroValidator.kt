@@ -40,6 +40,9 @@ object MacroValidator {
     private val exactReference = Regex("^\\{\\{[\\t\\n\\u000B\\f\\r\\u001C-\\u001F \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_][A-Za-z0-9_.]*[\\t\\n\\u000B\\f\\r\\u001C-\\u001F \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*\\}\\}$")
     private val builtinRoots = setOf("vars", "trigger", "run", "macro", "error")
 
+    /** True when the whole text is one `{{name}}` reference. The block editor uses the same rule as the validator. */
+    fun isExactReference(value: String): Boolean = exactReference.matches(value)
+
     fun validate(text: String): List<ValidationIssue> = when (val parsed = MacroParser().parse(text)) {
         is ParseResult.Success -> validate(parsed.document)
         is ParseResult.Failure -> parsed.errors.map { ValidationIssue(Severity.ERROR, it.path, it.position, it.message) }
@@ -333,7 +336,7 @@ object MacroValidator {
             }
         }
 
-        private fun isExactReference(value: String) = exactReference.matches(value)
+        private fun isExactReference(value: String) = MacroValidator.isExactReference(value)
 
         private fun hasTemplate(value: Any?): Boolean = when (value) {
             is String -> "{{" in value

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,24 +54,51 @@ import app.dalkak.ui.components.Role
 import app.dalkak.ui.components.color
 import app.dalkak.ui.icons.DalkakIcons
 import app.dalkak.ui.theme.LocalDalkakColors
+import kotlinx.coroutines.launch
 
 private val HTTP_METHODS = listOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
-/** Bottom sheet with a role-colored bar, a scrolling body, and apply / delete buttons. */
+/**
+ * Bottom sheet with a role-colored bar, a scrolling body, and cancel / apply / delete buttons.
+ * Closing it any other way (back, outside tap, swipe) keeps the input: [changed] and valid
+ * ([applyEnabled]) applies it, [changed] but not valid asks, unchanged just closes. [onDismiss]
+ * closes without applying.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SheetFrame(
     title: String,
     role: Role?,
+    changed: Boolean,
     onDismiss: () -> Unit,
     onApply: () -> Unit,
     applyEnabled: Boolean = true,
     onDelete: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var asking by remember { mutableStateOf(false) }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false; scope.launch { sheetState.show() } },
+            title = { Text(stringResource(R.string.sheet_discard_title)) },
+            text = { Text(stringResource(R.string.sheet_discard_body)) },
+            confirmButton = { TextButton(onClick = { asking = false; onDismiss() }) { Text(stringResource(R.string.sheet_discard)) } },
+            dismissButton = {
+                TextButton(onClick = { asking = false; scope.launch { sheetState.show() } }) { Text(stringResource(R.string.sheet_continue)) }
+            },
+        )
+    }
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        onDismissRequest = {
+            when (closeAction(changed, applyEnabled)) {
+                CloseAction.Close -> onDismiss()
+                CloseAction.Apply -> onApply()
+                CloseAction.Ask -> asking = true
+            }
+        },
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
         Column(Modifier.fillMaxWidth().imePadding()) {
@@ -103,6 +132,7 @@ fun SheetFrame(
                     }
                 }
                 Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.editor_cancel)) }
                 Button(onClick = onApply, enabled = applyEnabled, modifier = Modifier.heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium) {
                     Text(stringResource(R.string.sheet_done))
                 }
@@ -153,7 +183,7 @@ fun DefinitionSheet(
     var params by remember { mutableStateOf(initialParams) }
     var options by remember { mutableStateOf(initialOptions) }
     val invalid = remember { mutableStateMapOf<String, Int>() }
-    val issues = remember(params, options) { validate(params, options).filter { ownerKey(it.path) == path } }
+    val issues = remember(params, options) { validate(params, options).filter { ownerKey(it.path) == path }.map { it.forBlocks(path, definition) } }
     val names = definition.parameters.map { it.name }.toSet()
     val optionNames = setOf("timeout", "retry", "save_as", "continue_on_error")
     val general = issues.filter { fieldOf(path, it.path).let { field -> field == null || (field !in names && field !in optionNames) } }
@@ -161,6 +191,7 @@ fun DefinitionSheet(
     SheetFrame(
         title = definition.title,
         role = role,
+        changed = params != initialParams || options != initialOptions || invalid.isNotEmpty(),
         onDismiss = onDismiss,
         onApply = { onApply(params, options) },
         applyEnabled = invalid.isEmpty(),
@@ -174,14 +205,12 @@ fun DefinitionSheet(
             ParamField(
                 spec = spec,
                 initial = initialParams[spec.name],
+                hasInitial = initialParams.containsKey(spec.name),
                 refs = refs,
                 fieldIssues = issues.filter { fieldOf(path, it.path) == spec.name },
                 onValue = { value ->
-                    when (value) {
-                        FieldValue.Unset -> { params = params.withParam(spec.name, null); invalid.remove(spec.name) }
-                        is FieldValue.Value -> { params = params.withParam(spec.name, value.value); invalid.remove(spec.name) }
-                        is FieldValue.Invalid -> invalid[spec.name] = value.message
-                    }
+                    if (value is FieldValue.Invalid) invalid[spec.name] = value.message
+                    else { params = params.withField(spec.name, value); invalid.remove(spec.name) }
                 },
                 invalidMessage = invalid[spec.name]?.let { stringResource(it) },
             )
@@ -209,6 +238,7 @@ fun NotRunningNote() {
 private fun ParamField(
     spec: ParameterSpec,
     initial: Any?,
+    hasInitial: Boolean,
     refs: List<RefChoice>,
     fieldIssues: List<ValidationIssue>,
     onValue: (FieldValue) -> Unit,
@@ -256,7 +286,9 @@ private fun ParamField(
             spec.type == ParameterType.INTEGER || spec.type == ParameterType.NUMBER ->
                 TemplateTextField(label, plainText(initial), { onValue(parseField(spec.type, it)) }, refs = refs,
                     supporting = hint, error = invalidMessage, keyboardType = KeyboardType.Number)
-            else -> TemplateTextField(label, fragmentText(initial), { onValue(parseFragment(it)) }, refs = refs,
+            // An explicit `null` in the file shows as "null"; an empty box means the key is left out.
+            else -> TemplateTextField(label, if (hasInitial && initial == null) "null" else fragmentText(initial),
+                { onValue(parseFragment(it)) }, refs = refs, quoteRefs = true,
                 mono = true, minLines = 3, supporting = hint ?: stringResource(R.string.field_yaml_hint), error = invalidMessage)
         }
         IssueLines(fieldIssues)
@@ -376,7 +408,7 @@ fun IfSheet(
 ) {
     var cond by remember { mutableStateOf(initialCond) }
     val issues = remember(cond) { validate(cond).filter { ownerKey(it.path) == path } }
-    SheetFrame(stringResource(R.string.control_if), Role.Do, onDismiss, { onApply(cond) }, onDelete = onDelete) {
+    SheetFrame(stringResource(R.string.control_if), Role.Do, cond != initialCond, onDismiss, { onApply(cond) }, onDelete = onDelete) {
         TemplateTextField(
             stringResource(R.string.control_if_cond), cond, { cond = it }, refs = refs, mono = true,
             supporting = stringResource(R.string.control_cond_hint),
@@ -406,7 +438,8 @@ fun RepeatSheet(
     val draftWhile = if (byCount) null else whileText
     val issues = remember(draftTimes, draftWhile) { validate(draftTimes, draftWhile).filter { ownerKey(it.path) == path } }
     SheetFrame(
-        stringResource(R.string.control_repeat), Role.Do, onDismiss, { onApply(draftTimes, draftWhile) },
+        stringResource(R.string.control_repeat), Role.Do,
+        countInvalid || draftTimes != initialTimes || draftWhile != initialWhile, onDismiss, { onApply(draftTimes, draftWhile) },
         applyEnabled = !countInvalid && (draftTimes != null || draftWhile != null), onDelete = onDelete,
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -448,7 +481,8 @@ fun CallSheet(
     var argsInvalid by remember { mutableStateOf<Int?>(null) }
     val issues = remember(macro, args) { validate(macro, args).filter { ownerKey(it.path) == path } }
     SheetFrame(
-        stringResource(R.string.control_call), Role.Do, onDismiss, { onApply(macro, args) },
+        stringResource(R.string.control_call), Role.Do, macro != initialMacro || args != initialArgs || argsInvalid != null,
+        onDismiss, { onApply(macro, args) },
         applyEnabled = argsInvalid == null, onDelete = onDelete,
     ) {
         if (others.isNotEmpty()) {
@@ -470,8 +504,9 @@ fun CallSheet(
                 when (value) {
                     FieldValue.Unset -> { args = emptyMap(); argsInvalid = null }
                     is FieldValue.Value -> {
-                        args = (value.value as Map<*, *>).entries.associate { it.key.toString() to it.value }
-                        argsInvalid = null
+                        val map = value.value as? Map<*, *>
+                        if (map == null) argsInvalid = R.string.field_invalid_map
+                        else { args = map.entries.associate { it.key.toString() to it.value }; argsInvalid = null }
                     }
                     is FieldValue.Invalid -> argsInvalid = value.message
                 }

@@ -134,15 +134,4 @@ class FieldSupportTest {
         assertNull(fieldOf("do[0]", "do[0]"))
         assertNull(fieldOf("do[1]", "do[10].x"))
     }
-
-    @Test
-    fun commentsAreFoundOutsideQuotesOnly() {
-        assertFalse(hasYamlComments("id: a\nname: \"x # y\"\nurl: http://x/#frag\nnote: 'it''s # not'\n"))
-        assertFalse(hasYamlComments("when:\n  - manual: {}\nmsg: it's fine\n"))
-        assertTrue(hasYamlComments("# top\nid: a"))
-        assertTrue(hasYamlComments("id: a # trailing"))
-        assertTrue(hasYamlComments("name: \"x\" # after quote"))
-        assertTrue(hasYamlComments("list: [a, b] #c"))
-        assertFalse(hasYamlComments(""))
-    }
 }

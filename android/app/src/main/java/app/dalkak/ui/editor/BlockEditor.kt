@@ -42,7 +42,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role as SemanticRole
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
@@ -75,7 +78,8 @@ private sealed interface Sheet {
     data object Meta : Sheet
 }
 
-private data class Notice(val text: String, val undo: Boolean = false)
+/** [stamp] makes each notice a new value, so the 6 second timer restarts even for the same text. */
+private data class Notice(val text: String, val undo: Boolean = false, val stamp: Int = 0)
 
 private class RowAction(val label: Int, val enabled: Boolean = true, val onClick: () -> Unit)
 
@@ -95,8 +99,9 @@ private class BlockScope(
 
 /**
  * The block tab: name, three sections, "실패 시", and variables. Every change is a new [MacroDoc]
- * handed to [onEdit]; the screen writes it back to the YAML text. [onEdit] calls its second argument
- * once the change is in, which can be after the user confirms the comment warning.
+ * handed to [onEdit] as a function of the document; the screen applies it to the text as it is at
+ * that moment and writes it back. [onEdit] calls its second argument once the change is in, which
+ * can be after the user confirms the comment warning.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -107,28 +112,34 @@ fun BlockEditor(
     otherMacros: List<MacroRef>,
     variant: BuildVariant,
     openAddWhenEmpty: Boolean,
+    onAutoOpened: () -> Unit,
     jump: JumpRequest?,
-    onEdit: (MacroDoc, () -> Unit) -> Unit,
+    onEdit: ((MacroDoc) -> MacroDoc?, () -> Unit) -> Unit,
     onUndo: () -> Unit,
 ) {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
     var notice by remember { mutableStateOf<Notice?>(null) }
     var ownJump by remember { mutableStateOf<JumpRequest?>(null) }
     var jumpCount by remember { mutableIntStateOf(0) }
+    var noticeCount by remember { mutableIntStateOf(0) }
     val requesters = remember { mutableMapOf<String, BringIntoViewRequester>() }
-    val byOwner = remember(issues) { issues.byOwner() }
+    val byOwner = remember(issues, document) { issues.forBlocks(document).byOwner() }
     val resources = LocalResources.current
     val existingIds = remember(otherMacros) { otherMacros.map { it.id }.toSet() }
 
     fun jumpTo(key: String) { ownJump = JumpRequest(key, ++jumpCount) }
-    fun edit(next: MacroDoc?, after: () -> Unit = {}) {
-        if (next == null) return
+    fun notify(text: String, undo: Boolean = false) { notice = Notice(text, undo, ++noticeCount) }
+    fun edit(after: () -> Unit = {}, change: (MacroDoc) -> MacroDoc?) {
         notice = null
-        onEdit(next, after)
+        onEdit(change, after)
     }
 
+    // Once per new macro: the screen remembers it, so switching tabs or turning the phone does not reopen it.
     LaunchedEffect(Unit) {
-        if (openAddWhenEmpty && document.triggers.isEmpty()) sheet = Sheet.Add(AddTarget.Triggers)
+        if (openAddWhenEmpty && document.triggers.isEmpty()) {
+            onAutoOpened()
+            sheet = Sheet.Add(AddTarget.Triggers)
+        }
     }
     LaunchedEffect(notice) {
         if (notice != null) { delay(6_000); notice = null }
@@ -146,11 +157,10 @@ fun BlockEditor(
         onOpen = { sheet = Sheet.Edit(it) },
         onAdd = { sheet = Sheet.Add(it) },
         onMove = { ref, delta ->
-            edit(document.moveStep(ref, delta)) { jumpTo(StepRef(ref.list, ref.index + delta).path) }
+            edit({ jumpTo(StepRef(ref.list, ref.index + delta).path) }) { it.moveStep(ref, delta) }
         },
         onDelete = { id ->
-            val removed = document.remove(id)
-            edit(removed) { notice = Notice(resources.getString(R.string.editor_item_deleted), undo = true) }
+            edit({ notify(resources.getString(R.string.editor_item_deleted), undo = true) }) { it.remove(id) }
         },
     )
 
@@ -212,27 +222,30 @@ fun BlockEditor(
             }
             AddSheet(target, sectionName, variant, onDismiss = { sheet = null }, onPick = { choice ->
                 val stepList = (target as? AddTarget.Steps)?.list ?: StepList(Root.DO)
-                val outcome = document.add(choice, stepList)
+                var outcome: AddOutcome? = null
                 sheet = null
-                if (outcome != null) edit(outcome.doc) {
-                    jumpTo(outcome.id.path)
-                    if (outcome.role != target.role) {
-                        notice = Notice(resources.getString(R.string.editor_added_to, choice.titleText(resources), resources.getString(outcome.role.label)))
+                edit({
+                    outcome?.let { added ->
+                        jumpTo(added.id.path)
+                        if (added.role != target.role) {
+                            notify(resources.getString(R.string.editor_added_to, choice.titleText(resources), resources.getString(added.role.label)))
+                        }
+                        if (choice.hasSettings()) sheet = Sheet.Edit(added.id)
                     }
-                    if (choice.hasSettings()) sheet = Sheet.Edit(outcome.id)
-                }
+                }) { doc -> doc.add(choice, stepList)?.also { outcome = it }?.doc }
             })
         }
         is Sheet.Edit -> ItemEditor(
             document, current.id, otherMacros,
-            onApply = { next -> sheet = null; edit(next) },
+            onApply = { change -> sheet = null; edit(change = change) },
             onDelete = { sheet = null; scope.onDelete(current.id) },
             onDismiss = { sheet = null },
         )
         Sheet.Variables -> VariablesSheet(
             initial = document.variables,
+            uses = document::countVariableUses,
             validate = { MacroValidator.validate(document.withVariables(it)) },
-            onApply = { sheet = null; edit(document.withVariables(it)) },
+            onApply = { decls, renames -> sheet = null; edit { it.withVariables(decls).renameVariableRefs(renames) } },
             onDismiss = { sheet = null },
         )
         Sheet.Meta -> MetaSheet(
@@ -240,10 +253,11 @@ fun BlockEditor(
             initialDescription = document.metadata.description.orEmpty(),
             currentId = document.metadata.id,
             idLocked = idLocked,
+            idCustom = !followsName(document.metadata.id, document.metadata.name),
             previewId = { idFromName(it, existingIds, document.metadata.id) { newIdSuffix() } },
             onApply = { name, description ->
                 sheet = null
-                edit(document.rename(name, description, existingIds, idLocked) { newIdSuffix() })
+                edit { it.rename(name, description, existingIds, idLocked) { newIdSuffix() } }
             },
             onDismiss = { sheet = null },
         )
@@ -274,7 +288,7 @@ private fun ItemEditor(
     document: MacroDoc,
     id: ItemId,
     others: List<MacroRef>,
-    onApply: (MacroDoc?) -> Unit,
+    onApply: ((MacroDoc) -> MacroDoc?) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -284,7 +298,7 @@ private fun ItemEditor(
                 DefinitionSheet(
                     definition, Role.When, id.path, trigger.parameters, null, availableRefs(document, null),
                     validate = { params, _ -> document.replaceTrigger(id.index, trigger.copy(parameters = params))?.let(MacroValidator::validate).orEmpty() },
-                    onApply = { params, _ -> onApply(document.replaceTrigger(id.index, trigger.copy(parameters = params))) },
+                    onApply = { params, _ -> onApply { d -> d.triggers.getOrNull(id.index)?.let { d.replaceTrigger(id.index, it.copy(parameters = params)) } } },
                     onDelete = onDelete, onDismiss = onDismiss,
                 )
             }
@@ -294,7 +308,7 @@ private fun ItemEditor(
                 DefinitionSheet(
                     definition, Role.If, id.path, condition.parameters, null, availableRefs(document, null),
                     validate = { params, _ -> document.replaceCondition(id.index, condition.copy(parameters = params))?.let(MacroValidator::validate).orEmpty() },
-                    onApply = { params, _ -> onApply(document.replaceCondition(id.index, condition.copy(parameters = params))) },
+                    onApply = { params, _ -> onApply { d -> d.conditions.getOrNull(id.index)?.let { d.replaceCondition(id.index, it.copy(parameters = params)) } } },
                     onDelete = onDelete, onDismiss = onDismiss,
                 )
             }
@@ -308,22 +322,22 @@ private fun ItemEditor(
                     DefinitionSheet(
                         definition, Role.Do, id.path, step.parameters, step.options, refs,
                         validate = { params, options -> validated(step.copy(parameters = params, options = options ?: step.options)) },
-                        onApply = { params, options -> onApply(document.replaceStep(ref, step.copy(parameters = params, options = options ?: step.options))) },
+                        onApply = { params, options -> onApply { d -> (d.stepAt(ref) as? Step.Action)?.let { d.replaceStep(ref, it.copy(parameters = params, options = options ?: it.options)) } } },
                         onDelete = onDelete, onDismiss = onDismiss,
                     )
                 }
                 is Step.If -> IfSheet(step.cond, id.path, refs,
                     validate = { validated(step.copy(cond = it)) },
-                    onApply = { onApply(document.replaceStep(ref, step.copy(cond = it))) },
+                    onApply = { cond -> onApply { d -> (d.stepAt(ref) as? Step.If)?.let { d.replaceStep(ref, it.copy(cond = cond)) } } },
                     onDelete = onDelete, onDismiss = onDismiss)
                 is Step.Repeat -> RepeatSheet(step.times, step.whileCondition, id.path, refs,
                     validate = { times, cond -> validated(step.copy(times = times, whileCondition = cond)) },
-                    onApply = { times, cond -> onApply(document.replaceStep(ref, step.copy(times = times, whileCondition = cond))) },
+                    onApply = { times, cond -> onApply { d -> (d.stepAt(ref) as? Step.Repeat)?.let { d.replaceStep(ref, it.copy(times = times, whileCondition = cond)) } } },
                     onDelete = onDelete, onDismiss = onDismiss)
                 is Step.Call -> CallSheet(step.macro, step.args, id.path,
                     others.filter { it.id != document.metadata.id }, refs,
                     validate = { macro, args -> validated(step.copy(macro = macro, args = args)) },
-                    onApply = { macro, args -> onApply(document.replaceStep(ref, step.copy(macro = macro, args = args))) },
+                    onApply = { macro, args -> onApply { d -> (d.stepAt(ref) as? Step.Call)?.let { d.replaceStep(ref, it.copy(macro = macro, args = args)) } } },
                     onDelete = onDelete, onDismiss = onDismiss)
                 else -> Unit
             }
@@ -336,7 +350,7 @@ private fun NoticeCard(notice: Notice, onUndo: () -> Unit) {
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(notice.text, modifier = Modifier.weight(1f).padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onPrimaryContainer)
@@ -356,7 +370,7 @@ private fun MetaCard(scope: BlockScope, idLocked: Boolean, onOpen: () -> Unit) {
         modifier = Modifier.fillMaxWidth().bringIntoViewRequester(scope.requester("meta")),
     ) {
         Column(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.meta_edit), onClick = onOpen).padding(16.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.meta_edit), role = SemanticRole.Button, onClick = onOpen).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(metadata.name.ifBlank { stringResource(R.string.meta_name_empty) }, style = MaterialTheme.typography.titleMedium)
@@ -381,7 +395,7 @@ private fun VariablesCard(scope: BlockScope, onOpen: () -> Unit) {
         modifier = Modifier.fillMaxWidth().bringIntoViewRequester(scope.requester("vars")),
     ) {
         Column(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.variables_edit), onClick = onOpen).padding(16.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = stringResource(R.string.variables_edit), role = SemanticRole.Button, onClick = onOpen).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

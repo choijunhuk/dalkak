@@ -97,8 +97,8 @@ class AddChoicesTest {
     }
 
     @Test
-    fun variantComesFromThePackageSuffix() {
-        assertEquals(BuildVariant.PLAY, buildVariantOf("app.dalkak"))
-        assertEquals(BuildVariant.FULL, buildVariantOf("app.dalkak.full"))
+    fun variantComesFromTheBuildFlag() {
+        assertEquals(BuildVariant.PLAY, buildVariantOf(false))
+        assertEquals(BuildVariant.FULL, buildVariantOf(true))
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -42,17 +43,19 @@ private class VarDraft(val key: Int, name: String, type: String, defaultText: St
     var secret by mutableStateOf(secret)
 
     fun parsedDefault(): FieldValue = parseVariableDefault(type, defaultText)
-    fun toDecl(): VarDecl = VarDecl(name, type, (parsedDefault() as? FieldValue.Value)?.value, secret && type == "string")
+    fun toDecl(): VarDecl = VarDecl(name.trim(), type, (parsedDefault() as? FieldValue.Value)?.value, secret && type == "string")
 }
 
 /** Names, types, defaults, and the secret flag of the macro's variables. */
 @Composable
 fun VariablesSheet(
     initial: List<VarDecl>,
+    uses: (String) -> Int,
     validate: (List<VarDecl>) -> List<ValidationIssue>,
-    onApply: (List<VarDecl>) -> Unit,
+    onApply: (List<VarDecl>, Map<String, String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var asking by remember { mutableStateOf<VarDraft?>(null) }
     var nextKey by remember { mutableIntStateOf(initial.size) }
     val drafts = remember {
         mutableStateListOf<VarDraft>().apply {
@@ -63,12 +66,24 @@ fun VariablesSheet(
     }
     val decls = drafts.map { it.toDecl() }
     val issues = remember(decls) { validate(decls) }
-    val blocked = drafts.any { it.name.isBlank() || it.parsedDefault() is FieldValue.Invalid }
+    val duplicates = duplicateNames(drafts.map { it.name })
+    val blocked = drafts.any { it.name.isBlank() || it.parsedDefault() is FieldValue.Invalid } || duplicates.isNotEmpty()
+    asking?.let { draft ->
+        val name = initial.getOrNull(draft.key)?.name ?: draft.name
+        AlertDialog(
+            onDismissRequest = { asking = null },
+            title = { Text(stringResource(R.string.variable_remove_used_title)) },
+            text = { Text(stringResource(R.string.variable_remove_used_body, name, uses(name))) },
+            confirmButton = { TextButton(onClick = { drafts.remove(draft); asking = null }) { Text(stringResource(R.string.editor_delete)) } },
+            dismissButton = { TextButton(onClick = { asking = null }) { Text(stringResource(R.string.editor_cancel)) } },
+        )
+    }
     SheetFrame(
         title = stringResource(R.string.variables_title),
         role = null,
+        changed = decls != initial || blocked,
         onDismiss = onDismiss,
-        onApply = { onApply(decls) },
+        onApply = { onApply(decls, variableRenames(initial, drafts.map { it.key.takeIf { k -> k < initial.size } to it.name })) },
         applyEnabled = !blocked,
     ) {
         Text(stringResource(R.string.variables_intro), style = MaterialTheme.typography.bodySmall,
@@ -88,13 +103,20 @@ fun VariablesSheet(
                             value = draft.name,
                             onValueChange = { draft.name = it },
                             label = { Text(stringResource(R.string.variable_name)) },
-                            isError = draft.name.isBlank(),
-                            supportingText = if (draft.name.isBlank()) ({ Text(stringResource(R.string.variable_name_required)) }) else null,
+                            isError = draft.name.isBlank() || draft.name.trim() in duplicates,
+                            supportingText = when {
+                                draft.name.isBlank() -> ({ Text(stringResource(R.string.variable_name_required)) })
+                                draft.name.trim() in duplicates -> ({ Text(stringResource(R.string.variable_name_duplicate)) })
+                                else -> null
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
                         val remove = stringResource(R.string.variable_remove, draft.name)
-                        IconButton(onClick = { drafts.removeAt(index) }, modifier = Modifier.semantics { contentDescription = remove }) {
+                        IconButton(onClick = {
+                            val original = initial.getOrNull(draft.key)?.name
+                            if (original != null && uses(original) > 0) asking = draft else drafts.removeAt(index)
+                        }, modifier = Modifier.semantics { contentDescription = remove }) {
                             Icon(DalkakIcons.Failure, contentDescription = null)
                         }
                     }
@@ -160,6 +182,7 @@ fun MetaSheet(
     initialDescription: String,
     currentId: String,
     idLocked: Boolean,
+    idCustom: Boolean,
     previewId: (String) -> String,
     onApply: (String, String) -> Unit,
     onDismiss: () -> Unit,
@@ -169,6 +192,7 @@ fun MetaSheet(
     SheetFrame(
         title = stringResource(R.string.meta_title),
         role = null,
+        changed = name.trim() != initialName || description != initialDescription,
         onDismiss = onDismiss,
         onApply = { onApply(name.trim(), description) },
         applyEnabled = name.isNotBlank(),
@@ -177,7 +201,11 @@ fun MetaSheet(
             error = if (name.isBlank()) stringResource(R.string.meta_name_required) else null)
         TemplateTextField(stringResource(R.string.meta_description), description, { description = it }, minLines = 2)
         Text(
-            stringResource(if (idLocked) R.string.meta_id_locked else R.string.meta_id_auto, if (idLocked) currentId else previewId(name.trim())),
+            when {
+                idLocked -> stringResource(R.string.meta_id_locked, currentId)
+                idCustom -> stringResource(R.string.meta_id_custom, currentId)
+                else -> stringResource(R.string.meta_id_auto, previewId(name.trim()))
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
