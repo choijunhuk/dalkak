@@ -46,6 +46,7 @@ import app.dalkak.DalkakState
 import app.dalkak.R
 import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.store.RunSummary
+import app.dalkak.ui.editor.MacroRef
 import app.dalkak.store.StoredRun
 import app.dalkak.ui.screens.HomeScreen
 import app.dalkak.ui.screens.MacroEditorScreen
@@ -139,7 +140,7 @@ fun DalkakApp(state: DalkakState) {
                     if (snapshot.loading) Loading()
                     else MacrosScreen(
                         snapshot = snapshot,
-                        onCreate = { create(MacroTemplate.Starter) },
+                        onCreate = { create(MacroTemplate.Blank) },
                         onEdit = { nav.navigate("editor/$it") },
                         onEnabled = state::setEnabled,
                         onHistory = { nav.navigate("history/$it") },
@@ -187,6 +188,7 @@ fun DalkakApp(state: DalkakState) {
                                 },
                                 onDelete = { state.delete(it); back() },
                                 onHistory = { nav.navigate("history/$it") },
+                                knownMacros = snapshot.macros.map { MacroRef(it.document.metadata.id, it.document.metadata.name) },
                             )
                         }
                     }

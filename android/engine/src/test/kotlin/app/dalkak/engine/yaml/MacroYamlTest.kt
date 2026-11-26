@@ -409,3 +409,34 @@ class MacroYamlTest {
         assertFailsWith<UnsupportedOperationException> { (call.args as MutableMap<String, Any?>).clear() }
     }
 }
+
+class YamlValueTest {
+    private val parser = MacroParser()
+    private val writer = MacroWriter()
+
+    @Test
+    fun parsesScalarsMapsAndLists() {
+        assertEquals(ValueResult.Success("hello"), parser.parseValue("hello"))
+        assertEquals(ValueResult.Success(5L), parser.parseValue("5"))
+        assertEquals(ValueResult.Success(true), parser.parseValue("true"))
+        assertEquals(ValueResult.Success(mapOf("a" to 1L, "b" to listOf("x", null))), parser.parseValue("{a: 1, b: [x, null]}"))
+        assertEquals(ValueResult.Success(mapOf("a" to 1L)), parser.parseValue("a: 1\n"))
+    }
+
+    @Test
+    fun rejectsEmptyMultipleAndMalformedValues() {
+        assertIs<ValueResult.Failure>(parser.parseValue(""))
+        assertIs<ValueResult.Failure>(parser.parseValue("a\n---\nb"))
+        assertIs<ValueResult.Failure>(parser.parseValue("{a: 1"))
+        assertIs<ValueResult.Failure>(parser.parseValue("{{vars.x}}"))
+        assertIs<ValueResult.Failure>(parser.parseValue("!!binary abc"))
+    }
+
+    @Test
+    fun writtenValueParsesBackToTheSameValue() {
+        val value = mapOf("text" to "a: b", "list" to listOf(1L, true, null, "it's", "{{vars.x}}"), "n" to mapOf("k" to 2.5))
+        assertEquals(ValueResult.Success(value), parser.parseValue(writer.writeValue(value)))
+        assertEquals("\"hello\"", writer.writeValue("hello"))
+        assertEquals("{}", writer.writeValue(emptyMap<String, Any?>()))
+    }
+}

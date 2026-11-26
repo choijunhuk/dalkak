@@ -16,6 +16,12 @@ sealed interface ParseResult {
     data class Failure(val errors: List<ParseError>) : ParseResult
 }
 
+/** Result of parsing a single YAML value (the block editor's raw-value input). */
+sealed interface ValueResult {
+    data class Success(val value: Any?) : ValueResult
+    data class Failure(val message: String) : ValueResult
+}
+
 data class ParseError(val position: SourcePosition, val message: String, val path: String = "") {
     val line: Int get() = position.line
     val column: Int get() = position.column
@@ -43,6 +49,21 @@ class MacroParser {
         }
     }
 
+    /** Parses one YAML value fragment with the same node rules and limits as a macro document. */
+    fun parseValue(text: String): ValueResult {
+        val inputBytes = if (text.length > MAX_DOCUMENT_BYTES) Int.MAX_VALUE else text.toByteArray(Charsets.UTF_8).size
+        if (inputBytes > MAX_DOCUMENT_BYTES) return ValueResult.Failure("값이 256 KB 제한을 넘었습니다")
+        return try {
+            Reader(inputBytes).parseValue(text)
+        } catch (e: MarkedYamlEngineException) {
+            ValueResult.Failure("YAML 문법을 확인하세요: ${e.problem ?: e.message}")
+        } catch (e: RuntimeException) {
+            ValueResult.Failure("YAML을 읽을 수 없습니다: ${e.message ?: "형식을 확인하세요"}")
+        } catch (_: StackOverflowError) {
+            ValueResult.Failure("YAML 중첩이 너무 깊습니다")
+        }
+    }
+
     private class Reader(inputBytes: Int) {
         private val errors = mutableListOf<ParseError>()
         private val positions = linkedMapOf<String, SourcePosition>()
@@ -56,6 +77,15 @@ class MacroParser {
             .setCodePointLimit(MAX_DOCUMENT_BYTES)
             .setUseMarks(true)
             .build()
+
+        fun parseValue(text: String): ValueResult {
+            val documents = Compose(settings).composeAllFromString(text).iterator()
+            if (!documents.hasNext()) return ValueResult.Failure("값이 비어 있습니다")
+            val root = documents.next()
+            if (documents.hasNext()) return ValueResult.Failure("값은 하나만 넣을 수 있습니다")
+            val value = value(root, "")
+            return errors.firstOrNull()?.let { ValueResult.Failure(it.message) } ?: ValueResult.Success(value)
+        }
 
         fun parse(text: String, checkRoundTrip: Boolean = true): ParseResult {
             val documents = Compose(settings).composeAllFromString(text).iterator()
