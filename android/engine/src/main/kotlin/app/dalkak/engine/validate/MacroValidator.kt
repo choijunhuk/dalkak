@@ -37,7 +37,7 @@ data class ValidationIssue(
 object MacroValidator {
     private val idPattern = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
     private val namePattern = Regex("[A-Za-z_][A-Za-z0-9_]*")
-    private val exactReference = Regex("^\\{\\{\\s*[A-Za-z_][A-Za-z0-9_.]*\\s*}}$")
+    private val exactReference = Regex("^\\{\\{\\s*[A-Za-z_][A-Za-z0-9_.]*\\s*\\}\\}$")
     private val builtinRoots = setOf("vars", "trigger", "run", "macro", "error")
 
     fun validate(text: String): List<ValidationIssue> = when (val parsed = MacroParser().parse(text)) {

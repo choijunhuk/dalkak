@@ -1,0 +1,53 @@
+package app.dalkak.actions
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import app.dalkak.R
+import app.dalkak.engine.spi.ActionFailure
+import app.dalkak.engine.spi.ActionHandler
+
+private const val CHANNEL_ID = "macro_notifications"
+
+class AndroidActions(private val context: Context) : ActionHandler {
+    private val http = HttpRequestHandler(
+        context.getString(R.string.http_invalid_url),
+        context.getString(R.string.http_request_failed),
+        context.getString(R.string.http_method_body_unsupported),
+        context.getString(R.string.http_connection_failed),
+    )
+
+    override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> = when (typeId) {
+        "notify" -> notify(parameters)
+        "http.request" -> http.execute(typeId, parameters)
+        else -> throw ActionFailure(context.getString(R.string.action_unavailable, typeId))
+    }
+
+    private fun notify(parameters: Map<String, Any?>): Map<String, Any?> {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            throw ActionFailure(context.getString(R.string.notification_permission_denied))
+        }
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, context.getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        val notification = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(parameters.getValue("title") as String)
+            .setContentText(parameters.getValue("text") as String)
+            .setAutoCancel(true)
+            .build()
+        try {
+            manager.notify((System.nanoTime() and 0x7fffffff).toInt(), notification)
+        } catch (_: SecurityException) {
+            throw ActionFailure(context.getString(R.string.notification_permission_denied))
+        }
+        return emptyMap()
+    }
+}

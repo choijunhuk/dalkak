@@ -82,6 +82,15 @@ class MacroValidatorTest {
     }
 
     @Test
+    fun exactTemplatePassesTypedParameterValidation() {
+        val condition = Condition("battery.above", mapOf("percent" to "{{ vars.limit }}"))
+        val doc = document(conditions = listOf(condition), variables = listOf(VarDecl("limit", "integer", 50L)))
+        assertTrue(MacroValidator.validate(doc).isEmpty())
+        val mixed = doc.copy(conditions = listOf(condition.copy(parameters = mapOf("percent" to "{{ vars.limit }} extra"))))
+        assertTrue(MacroValidator.validate(mixed).any { it.path == "if[0].percent" && it.severity == Severity.ERROR })
+    }
+
+    @Test
     fun futureAndUndeclaredReferencesAreReported() {
         val issues = MacroValidator.validate(document(steps = listOf(
             Step.Action("log", mapOf("message" to "{{later.id}} {{vars.absent}}")),

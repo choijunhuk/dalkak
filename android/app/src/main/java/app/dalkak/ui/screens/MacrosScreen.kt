@@ -1,61 +1,214 @@
 package app.dalkak.ui.screens
 
+import androidx.annotation.StringRes
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import app.dalkak.DalkakSnapshot
 import app.dalkak.R
+import app.dalkak.engine.model.MacroDoc
+import app.dalkak.engine.registry.Kind
+import app.dalkak.engine.run.RunRecord
+import app.dalkak.engine.run.RunStatus
 import app.dalkak.ui.components.EmptyState
+import app.dalkak.ui.components.Role
+import app.dalkak.ui.components.RoleLine
+import app.dalkak.ui.components.RunLine
 import app.dalkak.ui.components.ScreenTitle
+import app.dalkak.ui.components.describeMacroPart
+import app.dalkak.ui.components.describeStep
 import app.dalkak.ui.icons.DalkakIcons
 
-/** FAB(56dp) + 아래 16dp + 위 16dp. 목록 맨 아래가 FAB에 가리지 않게 한다. */
-private val FabClearance = 88.dp
+private enum class MacroFilter(@param:StringRes val label: Int) {
+    All(R.string.filter_all),
+    On(R.string.filter_on),
+    Off(R.string.filter_off),
+    Failed(R.string.filter_failed),
+}
 
-/** 빈 목록 상태 (docs/DESIGN.md 6.2, 7). */
 @Composable
-fun MacrosScreen(modifier: Modifier = Modifier) {
+fun MacrosScreen(
+    snapshot: DalkakSnapshot,
+    onCreate: () -> Unit,
+    onEdit: (String) -> Unit,
+    onEnabled: (String, Boolean) -> Unit,
+    onHistory: (String) -> Unit,
+) {
+    var filter by rememberSaveable { mutableStateOf(MacroFilter.All) }
+    val latest = remember(snapshot.records) { snapshot.records.groupBy { it.macroId }.mapValues { it.value.first() } }
+    val visible = snapshot.macros.filter { macro ->
+        val metadata = macro.document.metadata
+        when (filter) {
+            MacroFilter.All -> true
+            MacroFilter.On -> metadata.enabled
+            MacroFilter.Off -> !metadata.enabled
+            MacroFilter.Failed -> latest[metadata.id]?.status == RunStatus.FAILED
+        }
+    }
+
     Scaffold(
-        modifier = modifier,
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0),
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {}, // 편집기 연결은 다음 작업
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Icon(DalkakIcons.Plus, contentDescription = stringResource(R.string.add_macro), modifier = Modifier.size(24.dp))
+            if (snapshot.macros.isNotEmpty()) {
+                FloatingActionButton(
+                    onClick = onCreate,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp),
+                ) {
+                    Icon(DalkakIcons.Plus, stringResource(R.string.add_macro), Modifier.size(24.dp))
+                }
             }
         },
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = FabClearance),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                bottom = if (snapshot.macros.isEmpty()) 24.dp else 88.dp,
+            ),
         ) {
             item { ScreenTitle(stringResource(R.string.tab_macros)) }
-            item {
-                EmptyState(
-                    icon = DalkakIcons.List,
-                    title = stringResource(R.string.empty_macros_title),
-                    body = stringResource(R.string.empty_macros_body),
-                    actionLabel = stringResource(R.string.create_first_macro),
-                    onAction = {}, // 편집기 연결은 다음 작업
-                )
+            if (snapshot.macros.isEmpty()) {
+                item {
+                    EmptyState(
+                        icon = DalkakIcons.List,
+                        title = stringResource(R.string.empty_macros_title),
+                        body = stringResource(R.string.empty_macros_body),
+                        actionLabel = stringResource(R.string.create_first_macro),
+                        onAction = onCreate,
+                    )
+                }
+            } else {
+                item {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MacroFilter.entries.forEach { choice ->
+                            Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                                FilterChip(
+                                    selected = choice == filter,
+                                    onClick = { filter = choice },
+                                    label = { Text(stringResource(choice.label)) },
+                                    shape = MaterialTheme.shapes.small,
+                                    border = if (choice == filter) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (visible.isEmpty()) item {
+                    Text(
+                        stringResource(R.string.filter_empty),
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                items(visible, key = { it.document.metadata.id }) { macro ->
+                    val id = macro.document.metadata.id
+                    MacroCard(macro.document, latest[id], { onEdit(id) }, { onEnabled(id, it) }, { onHistory(id) })
+                }
             }
         }
     }
+}
+
+@Composable
+private fun MacroCard(
+    macro: MacroDoc,
+    latest: RunRecord?,
+    onEdit: () -> Unit,
+    onEnabled: (Boolean) -> Unit,
+    onHistory: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = MaterialTheme.shapes.large,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().clickable(onClick = onEdit).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(macro.metadata.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                val label = stringResource(R.string.macro_enabled_label, macro.metadata.name)
+                Switch(
+                    checked = macro.metadata.enabled,
+                    onCheckedChange = onEnabled,
+                    modifier = Modifier.padding(start = 12.dp).semantics { contentDescription = label },
+                )
+            }
+            val trigger = macro.triggers.firstOrNull()
+            val condition = macro.conditions.firstOrNull()
+            val step = macro.steps.firstOrNull()
+            val context = LocalContext.current
+            RoleLine(Role.When, firstSentence(trigger?.let { describeMacroPart(Kind.TRIGGER, it.typeId, it.parameters) }, macro.triggers.size))
+            RoleLine(Role.If, firstSentence(condition?.let { describeMacroPart(Kind.CONDITION, it.typeId, it.parameters) }, macro.conditions.size))
+            RoleLine(Role.Do, firstSentence(step?.let { describeStep(context, it) }, macro.steps.size))
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        val row = Modifier.fillMaxWidth().clickable(onClick = onHistory).heightIn(min = 48.dp).padding(16.dp, 12.dp)
+        if (latest == null) {
+            Text(
+                stringResource(R.string.macro_no_runs),
+                modifier = row,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            RunLine(latest, modifier = row)
+        }
+    }
+}
+
+@Composable
+private fun firstSentence(sentence: String?, size: Int): String = when {
+    sentence == null -> stringResource(R.string.macro_no_items)
+    size > 1 -> stringResource(R.string.macro_more_items, sentence, size - 1)
+    else -> sentence
 }
