@@ -841,6 +841,49 @@ class ExecutorTest {
         assertContains(result.steps.single().errorMessage.orEmpty(), "vars.token")
     }
 
+    @Test
+    fun builtInIdsNeverReachThePlatformHandlers() = runTest {
+        val document = macro("""
+            vars:
+              x: {type: string, default: a}
+            if:
+              - expr: {cond: "1 == 1"}
+              - var.equals: {name: x, value: a}
+            do:
+              - var.set: {name: x, value: b}
+              - log: {message: hi}
+              - wait: {for: 1ms}
+        """, "builtin-only")
+        val executor = Executor(
+            ActionHandler { id, _ -> error("handler called for $id") },
+            ConditionProbe { id, _ -> error("probe called for $id") },
+        )
+        assertEquals(RunStatus.SUCCESS, executor.run(document, RunContext(event)).status)
+        assertEquals(setOf("var.set", "log", "wait"), BuiltIns.actions)
+        assertEquals(setOf("expr", "var.equals"), BuiltIns.conditions)
+    }
+
+    @Test
+    fun idsOutsideBuiltInsGoToThePlatformHandlers() = runTest {
+        val seenActions = mutableListOf<String>()
+        val seenConditions = mutableListOf<String>()
+        val document = macro("""
+            if:
+              - power.is_charging: {}
+            do:
+              - notify: {title: t, text: x}
+              - log: {message: hi}
+        """, "platform")
+        val executor = Executor(
+            ActionHandler { id, _ -> seenActions += id; emptyMap() },
+            ConditionProbe { id, _ -> seenConditions += id; true },
+        )
+        assertEquals(RunStatus.SUCCESS, executor.run(document, RunContext(event)).status)
+        assertEquals(listOf("notify"), seenActions)
+        assertEquals(listOf("power.is_charging"), seenConditions)
+        assertEquals(emptySet(), seenActions.toSet() intersect BuiltIns.actions)
+    }
+
     private fun macro(body: String, id: String = "test-macro"): MacroDoc =
         parse("dalkak: 1\nid: $id\nname: Test\nversion: 1.0.0\nwhen: [{manual: {}}]\n" + body.trimIndent())
 

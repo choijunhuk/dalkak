@@ -75,7 +75,7 @@ class RegistryTest {
     fun descriptionsUseConfiguredValuesOnce() {
         val notification = assertNotNull(Registry.find("notification.received", Kind.TRIGGER))
         assertEquals("신한 앱 알림을 받으면", notification.describe(mapOf("app" to "신한")))
-        assertEquals("설정한 앱 알림을 받으면", notification.describe(emptyMap()))
+        assertEquals("(알림을 보낸 앱 패키지) 앱 알림을 받으면", notification.describe(emptyMap()))
         assertEquals("{{vars.token}} 앱 알림을 받으면", notification.describe(mapOf("app" to "{{vars.token}}")))
     }
 
@@ -89,5 +89,48 @@ class RegistryTest {
         val flashlight = assertNotNull(Registry.find("flashlight.set", Kind.ACTION))
         assertEquals("손전등 켜기", flashlight.describe(mapOf("enabled" to true)))
         assertEquals("손전등 끄기", flashlight.describe(mapOf("enabled" to false)))
+    }
+
+    @Test
+    fun anExplicitEmptyStringReadsLikeNoValue() {
+        val log = assertNotNull(Registry.find("log", Kind.ACTION))
+        assertEquals("기록 남기기: \"(남길 메시지)\"", log.describe(mapOf("message" to "")))
+        assertEquals("기록 남기기: \"(남길 메시지)\"", log.describe(emptyMap()))
+        assertEquals("기록 남기기: \"hi\"", log.describe(mapOf("message" to "hi")))
+        assertEquals("(요청 URL)에 HTTP 요청", assertNotNull(Registry.find("http.request", Kind.ACTION)).describe(mapOf("url" to "")))
+    }
+
+    @Test
+    fun blankValuesReadAsParenthesizedParameterNames() {
+        assertEquals("(요청 URL)에 HTTP 요청", assertNotNull(Registry.find("http.request", Kind.ACTION)).describe(emptyMap()))
+        assertEquals("배터리가 (기준 배터리 잔량)%가 되면", assertNotNull(Registry.find("battery.level", Kind.TRIGGER)).describe(emptyMap()))
+        assertEquals("손전등 (켜기/끄기)", assertNotNull(Registry.find("flashlight.set", Kind.ACTION)).describe(emptyMap()))
+        assertEquals("(대기 시간) 기다리기", assertNotNull(Registry.find("wait", Kind.ACTION)).describe(emptyMap()))
+        assertEquals("벨소리 모드를 (벨소리 모드)로 설정", assertNotNull(Registry.find("ringer.set", Kind.ACTION)).describe(emptyMap()))
+    }
+
+    @Test
+    fun everyTemplateRendersNaturallyWithBlankValues() {
+        Registry.definitions.forEach { definition ->
+            val text = definition.describe(emptyMap())
+            assertFalse("설정한" in text, "${definition.id}: $text")
+            assertFalse("{" in text || "()" in text, "${definition.id}: $text")
+            // Every blank placeholder shows as "(...)", so a particle never attaches to a missing word.
+            val placeholders = Regex("\\{([a-z_]+)\\}").findAll(definition.sentenceTemplate).map { it.groupValues[1] }
+            placeholders.forEach { name ->
+                val spec = definition.parameters.firstOrNull { it.name == name }
+                if (spec?.default == null) assertTrue("(" in text && ")" in text, "${definition.id}: $text")
+            }
+        }
+    }
+
+    @Test
+    fun userVisibleTextHasNoMilestoneNames() {
+        val milestone = Regex("\\bM[0-6]\\b")
+        Registry.definitions.forEach { definition ->
+            val visible = listOfNotNull(definition.title, definition.sentenceTemplate, definition.osNote) +
+                definition.parameters.map { it.description }
+            visible.forEach { assertFalse(milestone.containsMatchIn(it), "${definition.id}: $it") }
+        }
     }
 }

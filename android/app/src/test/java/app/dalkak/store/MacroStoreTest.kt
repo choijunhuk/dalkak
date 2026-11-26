@@ -11,6 +11,20 @@ import org.junit.Test
 
 class MacroStoreTest {
     @Test
+    fun savingANewMacroWithATakenIdFailsAndKeepsTheOldFile() {
+        val root = Files.createTempDirectory("macro-store-taken").toFile()
+        try {
+            val store = MacroStore(root)
+            val original = yaml("taken", "원래 매크로")
+            store.save(original)
+            assertThrows(IllegalArgumentException::class.java) { store.save(yaml("taken", "덮어쓰기 시도"), null) }
+            assertEquals(original, root.resolve("taken.yaml").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun saveLoadAtomicReplaceDeleteAndDuplicate() {
         val root = Files.createTempDirectory("macro-store").toFile()
         try {

@@ -3,7 +3,6 @@ package app.dalkak.ui.screens
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
@@ -12,10 +11,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,8 +27,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -43,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,7 +52,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -73,19 +68,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
+import app.dalkak.ui.editor.BlockEditor
+import app.dalkak.ui.editor.JumpRequest
+import app.dalkak.ui.editor.MacroRef
+import app.dalkak.BuildConfig
+import app.dalkak.ui.editor.BlockEditResult
+import app.dalkak.ui.editor.RejectReason
+import app.dalkak.ui.editor.applyBlockEdit
+import app.dalkak.ui.editor.buildVariantOf
+import app.dalkak.ui.editor.commentsMayBeLost
+import app.dalkak.ui.editor.ownerKey
 import app.dalkak.engine.model.SourcePosition
-import app.dalkak.engine.model.Step
-import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.validate.Severity
 import app.dalkak.engine.validate.ValidationIssue
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.ParseResult
 import app.dalkak.store.StoredMacro
-import app.dalkak.ui.components.Role
-import app.dalkak.ui.components.color
-import app.dalkak.ui.components.describeMacroPart
-import app.dalkak.ui.components.describeStep
 import app.dalkak.ui.icons.DalkakIcons
 import app.dalkak.ui.theme.LocalDalkakColors
 import kotlinx.coroutines.delay
@@ -93,6 +92,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class PendingEdit(
+    val change: (MacroDoc) -> MacroDoc?,
+    val after: () -> Unit,
+    val rejected: (RejectReason) -> Unit,
+)
 
 internal data class CheckedYaml(val parsed: ParseResult, val issues: List<ValidationIssue>)
 
@@ -146,6 +151,7 @@ fun MacroEditorScreen(
     onDuplicate: (String) -> Unit,
     onDelete: (String) -> Unit,
     onHistory: (String) -> Unit,
+    knownMacros: List<MacroRef> = emptyList(),
 ) {
     val saveFailedText = stringResource(R.string.editor_save_failed)
     val resources = LocalResources.current
@@ -158,17 +164,26 @@ fun MacroEditorScreen(
     val blockScroll = rememberScrollState()
     val focus = remember { FocusRequester() }
     var lineTops by remember { mutableStateOf(emptyList<Float>()) }
-    val initialChecked = remember(initialYaml, initialId) { inspectYaml(initialYaml, initialId) }
     var editor by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(initialYaml))
     }
     var savedYaml by rememberSaveable { mutableStateOf(initialYaml) }
     var savedId by rememberSaveable { mutableStateOf(initialId) }
-    var isCode by rememberSaveable { mutableStateOf(initialId == null) }
+    val initialChecked = remember(initialYaml, initialId) { inspectYaml(editor.text, initialId) }
+    // A text that does not parse has no blocks to show, so start on the code tab.
+    var isCode by rememberSaveable { mutableStateOf(initialChecked.parsed !is ParseResult.Success) }
     val scroll = if (isCode) codeScroll else blockScroll
     var issues by remember { mutableStateOf(initialChecked.issues) }
     var parsed by remember { mutableStateOf(initialChecked.parsed) }
-    var validating by remember { mutableStateOf(editor.text != initialYaml) }
+    var validating by remember { mutableStateOf(false) }
+    var commentsAcknowledged by rememberSaveable { mutableStateOf(false) }
+    var pendingEdit by remember { mutableStateOf<PendingEdit?>(null) }
+    var addPrompted by rememberSaveable { mutableStateOf(false) }
+    var previousText by remember { mutableStateOf<String?>(null) }
+    var confirmDuplicate by remember { mutableStateOf(false) }
+    var jump by remember { mutableStateOf<JumpRequest?>(null) }
+    var jumpCount by remember { mutableIntStateOf(0) }
+    val variant = buildVariantOf(BuildConfig.IS_FULL)
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var savedFeedback by remember { mutableStateOf(false) }
@@ -188,7 +203,6 @@ fun MacroEditorScreen(
     }
 
     LaunchedEffect(editor.text, savedId) {
-        if (editor.text != savedYaml) isCode = true
         delay(280)
         if (!validating) return@LaunchedEffect
         val checked = checkYaml(editor.text, savedId)
@@ -208,7 +222,7 @@ fun MacroEditorScreen(
             parsed = checked.parsed
             validating = false
             if (checked.issues.any { it.severity == Severity.ERROR }) {
-                isCode = true
+                if (checked.parsed !is ParseResult.Success) isCode = true
                 return null
             }
             return onSave(text, previousId).also { stored ->
@@ -229,6 +243,61 @@ fun MacroEditorScreen(
         } finally {
             saving = false
         }
+    }
+
+    fun recheck(text: String) {
+        val checked = inspectYaml(text, savedId)
+        parsed = checked.parsed
+        issues = checked.issues
+        validating = false
+    }
+
+    // Block edits rewrite the text in canonical form, so the code tab and the block tab see one text.
+    // The edit is applied to the text as it is now, not to the last parse, which can lag a code edit.
+    // An edit that is not applied leaves the text as it is; the block editor tells the user why.
+    fun commitBlockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit, rejected: (RejectReason) -> Unit) {
+        val text = when (val result = applyBlockEdit(editor.text, change)) {
+            is BlockEditResult.Applied -> result.text
+            is BlockEditResult.Rejected -> {
+                recheck(editor.text)
+                rejected(result.reason)
+                return
+            }
+        }
+        previousText = editor.text
+        editor = TextFieldValue(text)
+        saveError = null
+        savedFeedback = false
+        recheck(text)
+        after()
+    }
+
+    fun blockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit, rejected: (RejectReason) -> Unit) {
+        if (!commentsAcknowledged && commentsMayBeLost(editor.text)) pendingEdit = PendingEdit(change, after, rejected)
+        else commitBlockEdit(change, after, rejected)
+    }
+
+    fun undoBlockEdit() {
+        val text = previousText ?: return
+        previousText = null
+        editor = TextFieldValue(text)
+        recheck(text)
+    }
+
+    fun goToLine(issue: ValidationIssue) {
+        val lineStart = editor.text.lineSequence().take(issue.line - 1).sumOf { it.length + 1 }
+        editor = editor.copy(selection = TextRange(lineStart.coerceIn(0, editor.text.length)))
+        if (isCode) focus.requestFocus() else isCode = true
+        scope.launch {
+            delay(60)
+            codeScroll.animateScrollTo(lineTops.getOrElse(issue.line - 1) { 0f }.toInt())
+        }
+    }
+
+    fun goToFirstError() {
+        val first = issues.firstOrNull { it.severity == Severity.ERROR } ?: return
+        if (isCode || parsed !is ParseResult.Success) goToLine(first)
+        else jump = JumpRequest(ownerKey(first.path), ++jumpCount)
     }
 
     fun goBack() {
@@ -293,8 +362,8 @@ fun MacroEditorScreen(
                             showMoreMenu = false
                             // Duplicate the saved file, not the text being edited: the id-lock
                             // error tells the user to duplicate, so this must work while the
-                            // editor has validation errors.
-                            savedId?.let(onDuplicate)
+                            // editor has validation errors. Unsaved edits are not in the copy.
+                            if (editor.text != savedYaml) confirmDuplicate = true else savedId?.let(onDuplicate)
                         },
                     )
                     DropdownMenuItem(
@@ -333,6 +402,8 @@ fun MacroEditorScreen(
                                 if (!code) {
                                     focusManager.clearFocus()
                                     keyboard?.hide()
+                                    // Blocks must show what the code tab holds right now, not the last delayed check.
+                                    recheck(editor.text)
                                 }
                                 isCode = code
                             },
@@ -357,6 +428,8 @@ fun MacroEditorScreen(
                 CodeEditor(editor, issues.filter { it.severity == Severity.ERROR }.map { it.line }.toSet(), saving, onValueChange = {
                     editor = it
                     validating = true
+                    commentsAcknowledged = false
+                    previousText = null
                     saveError = null
                     savedFeedback = false
                 }, focus = focus, onLineTops = { if (lineTops != it) lineTops = it })
@@ -365,12 +438,7 @@ fun MacroEditorScreen(
                     val issueMessage = editorIssueMessage(issue.message, resources::getString)
                     val label = stringResource(R.string.editor_line_issue, issue.line, issueMessage.replace("retry.max", retryLabel))
                     val error = issue.severity == Severity.ERROR
-                    TextButton(onClick = {
-                        val lineStart = editor.text.lineSequence().take(issue.line - 1).sumOf { it.length + 1 }
-                        editor = editor.copy(selection = TextRange(lineStart.coerceIn(0, editor.text.length)))
-                        focus.requestFocus()
-                        scope.launch { scroll.animateScrollTo(lineTops.getOrElse(issue.line - 1) { 0f }.toInt()) }
-                    }) {
+                    TextButton(onClick = { goToLine(issue) }) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(
                                 if (error) DalkakIcons.Failure else DalkakIcons.Minus,
@@ -389,8 +457,18 @@ fun MacroEditorScreen(
                 Text(stringResource(R.string.editor_parse_failed), style = MaterialTheme.typography.bodyLarge)
                 TextButton(onClick = { isCode = true }) { Text(stringResource(R.string.editor_code)) }
             } else {
-                BlockEditor(document)
-                Text(stringResource(R.string.editor_edit_in_code), style = MaterialTheme.typography.bodyMedium)
+                BlockEditor(
+                    document = document,
+                    issues = issues,
+                    idLocked = savedId != null,
+                    otherMacros = knownMacros,
+                    variant = variant,
+                    openAddWhenEmpty = savedId == null && !addPrompted,
+                    onAutoOpened = { addPrompted = true },
+                    jump = jump,
+                    onEdit = ::blockEdit,
+                    onUndo = ::undoBlockEdit,
+                )
             }
             if (saveError != null) {
                 Text(saveError.orEmpty(), color = MaterialTheme.colorScheme.onSurface)
@@ -407,14 +485,21 @@ fun MacroEditorScreen(
             ) {
                 if (savedFeedback) Text(stringResource(R.string.editor_saved), style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.weight(1f))
+                val errorLabel = stringResource(R.string.editor_error_count, errorCount)
+                val goToError = stringResource(R.string.editor_go_to_error)
                 Button(
-                    onClick = { scope.launch { saveDraft() } },
-                    enabled = !saving && !validating && errorCount == 0,
+                    onClick = { if (errorCount > 0) goToFirstError() else scope.launch { saveDraft() } },
+                    enabled = !saving && !validating,
                     shape = MaterialTheme.shapes.medium,
                     colors = ButtonDefaults.buttonColors(disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).semantics {
+                        if (errorCount > 0) contentDescription = "$errorLabel, $goToError"
+                    },
                 ) {
-                    Text(if (errorCount > 0) stringResource(R.string.editor_error_count, errorCount) else stringResource(R.string.editor_save))
+                    if (errorCount > 0) {
+                        Icon(DalkakIcons.Failure, contentDescription = null, modifier = Modifier.padding(end = 6.dp))
+                        Text(errorLabel)
+                    } else Text(stringResource(R.string.editor_save))
                 }
             }
         }
@@ -429,6 +514,34 @@ fun MacroEditorScreen(
             dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text(stringResource(R.string.editor_cancel)) } },
         )
     }
+    pendingEdit?.let { (next, after, rejected) ->
+        AlertDialog(
+            onDismissRequest = { pendingEdit = null; rejected(RejectReason.CommentsDeclined) },
+            title = { Text(stringResource(R.string.editor_comments_title)) },
+            text = { Text(stringResource(R.string.editor_comments_body)) },
+            confirmButton = {
+                TextButton(onClick = { pendingEdit = null; commentsAcknowledged = true; commitBlockEdit(next, after, rejected) }) {
+                    Text(stringResource(R.string.editor_comments_continue))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingEdit = null; rejected(RejectReason.CommentsDeclined) }) { Text(stringResource(R.string.editor_cancel)) }
+            },
+        )
+    }
+    if (confirmDuplicate) {
+        AlertDialog(
+            onDismissRequest = { confirmDuplicate = false },
+            title = { Text(stringResource(R.string.editor_duplicate_dirty_title)) },
+            text = { Text(stringResource(R.string.editor_duplicate_dirty_body)) },
+            confirmButton = {
+                TextButton(onClick = { confirmDuplicate = false; savedId?.let(onDuplicate) }) {
+                    Text(stringResource(R.string.editor_duplicate_dirty_confirm))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDuplicate = false }) { Text(stringResource(R.string.editor_cancel)) } },
+        )
+    }
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -437,142 +550,5 @@ fun MacroEditorScreen(
             confirmButton = { TextButton(onClick = { confirmDelete = false; savedId?.let(onDelete) }) { Text(stringResource(R.string.editor_delete)) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.editor_cancel)) } },
         )
-    }
-}
-
-@Composable
-private fun CodeEditor(
-    value: TextFieldValue,
-    errorLines: Set<Int>,
-    readOnly: Boolean,
-    onValueChange: (TextFieldValue) -> Unit,
-    focus: FocusRequester,
-    onLineTops: (List<Float>) -> Unit,
-) {
-    val density = LocalDensity.current
-    val codeStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 22.sp)
-    val lineStarts = remember(value.text) {
-        buildList {
-            add(0)
-            value.text.forEachIndexed { index, character -> if (character == '\n') add(index + 1) }
-        }
-    }
-    var baselines by remember { mutableStateOf(emptyList<Float>()) }
-    var layoutHeight by remember { mutableStateOf(0) }
-    val gutterColor = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
-    val errorColor = MaterialTheme.colorScheme.error.toArgb()
-    val gutterHeight = maxOf(360.dp, with(density) { layoutHeight.toDp() })
-    Row(
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp))
-            .padding(12.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Canvas(Modifier.width(44.dp).height(gutterHeight)) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textAlign = Paint.Align.RIGHT
-                typeface = Typeface.MONOSPACE
-                textSize = with(density) { 14.sp.toPx() }
-            }
-            baselines.forEachIndexed { index, baseline ->
-                paint.color = gutterColor
-                drawContext.canvas.nativeCanvas.drawText((index + 1).toString(), size.width - 12.dp.toPx(), baseline, paint)
-                if (index + 1 in errorLines) {
-                    paint.color = errorColor
-                    drawContext.canvas.nativeCanvas.drawCircle(size.width - 5.dp.toPx(), baseline - 5.dp.toPx(), 2.dp.toPx(), paint)
-                }
-            }
-        }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            readOnly = readOnly,
-            textStyle = codeStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = Modifier.weight(1f).heightIn(min = 360.dp).focusRequester(focus),
-            onTextLayout = { result ->
-                val visualLines = lineStarts.map { result.getLineForOffset(it) }
-                val newBaselines = visualLines.map(result::getLineBaseline)
-                if (baselines != newBaselines) baselines = newBaselines
-                val newTops = visualLines.map(result::getLineTop)
-                onLineTops(newTops)
-                if (layoutHeight != result.size.height) layoutHeight = result.size.height
-            },
-        )
-    }
-}
-
-@Composable
-private fun BlockEditor(document: MacroDoc) {
-    RoleSection(Role.When) {
-        if (document.triggers.isEmpty()) Text(stringResource(R.string.editor_empty_section))
-        document.triggers.forEach { Text(describeMacroPart(Kind.TRIGGER, it.typeId, it.parameters)) }
-    }
-    RoleSection(Role.If) {
-        if (document.conditions.isEmpty()) Text(stringResource(R.string.editor_empty_section))
-        document.conditions.forEach { Text(describeMacroPart(Kind.CONDITION, it.typeId, it.parameters)) }
-    }
-    RoleSection(Role.Do) {
-        if (document.steps.isEmpty()) Text(stringResource(R.string.editor_empty_section))
-        StepLines(document.steps)
-        if (document.onError.isNotEmpty()) {
-            Text(stringResource(R.string.editor_on_error), style = MaterialTheme.typography.labelLarge)
-            StepLines(document.onError, depth = 1)
-        }
-    }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(stringResource(R.string.editor_variables_count, document.variables.size), style = MaterialTheme.typography.bodySmall)
-        Text(document.metadata.version, style = MaterialTheme.typography.bodySmall)
-    }
-}
-
-@Composable
-private fun RoleSection(role: Role, content: @Composable () -> Unit) {
-    val color = role.color(LocalDalkakColors.current)
-    Card(
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-            Box(
-                Modifier.padding(start = 1.dp, top = 16.dp, bottom = 16.dp)
-                    .width(4.dp).fillMaxHeight().background(color),
-            )
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(role.icon, contentDescription = null, tint = color)
-                    Text(stringResource(role.label), style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = 8.dp))
-                }
-                content()
-            }
-        }
-    }
-}
-
-@Composable
-private fun StepLines(steps: List<Step>, depth: Int = 0) {
-    val context = LocalContext.current
-    steps.forEach { step ->
-        Text(describeStep(context, step), modifier = Modifier.padding(start = (depth * 16).dp))
-        val retry = (step as? Step.Action)?.options?.retry
-        if (retry != null) {
-            Text(
-                stringResource(R.string.editor_retry_count, retry.max),
-                modifier = Modifier.padding(start = ((depth + 1) * 16).dp),
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        when (step) {
-            is Step.If -> {
-                StepLines(step.thenSteps, depth + 1)
-                if (step.elseSteps.isNotEmpty()) {
-                    Text(stringResource(R.string.editor_else), modifier = Modifier.padding(start = (depth * 16).dp))
-                    StepLines(step.elseSteps, depth + 1)
-                }
-            }
-            is Step.Repeat -> StepLines(step.steps, depth + 1)
-            else -> Unit
-        }
     }
 }

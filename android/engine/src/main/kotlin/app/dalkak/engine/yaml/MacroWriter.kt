@@ -8,6 +8,9 @@ class MacroWriter {
         variables = document.variables.map { if (it.secret) it.copy(default = null) else it },
     ))
 
+    /** One value in single-line flow form, e.g. `{a: 1}`. Round-trips through `MacroParser.parseValue`. */
+    fun writeValue(value: Any?): String = LimitedOutput().apply { scalar(value) }.toString()
+
     fun write(document: MacroDoc): String {
         return LimitedOutput().apply {
             val metadata = document.metadata

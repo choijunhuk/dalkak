@@ -409,3 +409,68 @@ class MacroYamlTest {
         assertFailsWith<UnsupportedOperationException> { (call.args as MutableMap<String, Any?>).clear() }
     }
 }
+
+class YamlValueTest {
+    private val parser = MacroParser()
+    private val writer = MacroWriter()
+
+    @Test
+    fun parsesScalarsMapsAndLists() {
+        assertEquals(ValueResult.Success("hello"), parser.parseValue("hello"))
+        assertEquals(ValueResult.Success(5L), parser.parseValue("5"))
+        assertEquals(ValueResult.Success(true), parser.parseValue("true"))
+        assertEquals(ValueResult.Success(mapOf("a" to 1L, "b" to listOf("x", null))), parser.parseValue("{a: 1, b: [x, null]}"))
+        assertEquals(ValueResult.Success(mapOf("a" to 1L)), parser.parseValue("a: 1\n"))
+    }
+
+    @Test
+    fun rejectsEmptyMultipleAndMalformedValues() {
+        assertIs<ValueResult.Failure>(parser.parseValue(""))
+        assertIs<ValueResult.Failure>(parser.parseValue("a\n---\nb"))
+        assertIs<ValueResult.Failure>(parser.parseValue("{a: 1"))
+        assertIs<ValueResult.Failure>(parser.parseValue("{{vars.x}}"))
+        assertIs<ValueResult.Failure>(parser.parseValue("!!binary abc"))
+    }
+
+    @Test
+    fun writtenValueParsesBackToTheSameValue() {
+        val value = mapOf("text" to "a: b", "list" to listOf(1L, true, null, "it's", "{{vars.x}}"), "n" to mapOf("k" to 2.5))
+        assertEquals(ValueResult.Success(value), parser.parseValue(writer.writeValue(value)))
+        assertEquals("\"hello\"", writer.writeValue("hello"))
+        assertEquals("{}", writer.writeValue(emptyMap<String, Any?>()))
+    }
+
+    @Test
+    fun explicitNullParameterSurvivesWriteAndParse() {
+        val text = "dalkak: 1\nid: nulls\nname: N\nversion: 1.0.0\nvars:\n  x: {type: string}\nwhen: [{manual: {}}]\n" +
+            "if:\n  - var.equals: {name: x, value: null}\ndo:\n  - log: {message: hi}\n"
+        val first = (parser.parse(text) as ParseResult.Success).document
+        assertEquals(true, first.conditions.single().parameters.containsKey("value"))
+        val second = (parser.parse(writer.write(first)) as ParseResult.Success).document
+        assertEquals(true, second.conditions.single().parameters.containsKey("value"))
+        assertEquals(null, second.conditions.single().parameters["value"])
+    }
+
+    @Test
+    fun aFragmentThatCannotBeWrittenBackIsRejectedLikeADocument() {
+        // 150,000 literal tabs are 150 KB as typed but 300 KB once each is written as \t.
+        val text = "\"" + "\t".repeat(150_000) + "\""
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(text))
+        assertFailsWith<IllegalArgumentException> { MacroWriter().writeValue("\t".repeat(150_000)) }
+        val small = "\"" + "\t".repeat(100) + "\""
+        assertEquals("\t".repeat(100), assertIs<ValueResult.Success>(MacroParser().parseValue(small)).value)
+    }
+
+    @Test
+    fun aFragmentWhoseCanonicalFormHitsTheParserLimitsIsRejected() {
+        // The 1,500 character comment makes the text big, so its position budget is big; the 566 byte canonical form is not.
+        val key = "0".repeat(200)
+        val zeros = List(120) { 0L }
+        val canonical = writer.writeValue(mapOf(key to zeros))
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(canonical))
+        val text = "# " + "c".repeat(1500) + "\n{$key: [" + zeros.joinToString(", ") + "]}"
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(text))
+        // The same value without the long comment, and a small one, are unaffected.
+        assertIs<ValueResult.Success>(MacroParser().parseValue("{k: [0, 1]}"))
+    }
+}
