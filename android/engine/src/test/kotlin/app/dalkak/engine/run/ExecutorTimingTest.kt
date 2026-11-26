@@ -134,6 +134,28 @@ class ExecutorTimingTest {
     }
 
     @Test
+    fun httpTransportGetsThePerAttemptTimeoutInMilliseconds() = runTest {
+        val timeouts = mutableListOf<Any?>()
+        val executor = Executor(ActionHandler { _, parameters ->
+            timeouts.add(parameters["timeout"])
+            if (timeouts.size == 1) error("temporary")
+            emptyMap()
+        }, clock = clock(), summarizeActionInput = { _, parameters, options ->
+            parameters + ("requestedTimeout" to options.timeout)
+        })
+        val parameters = mapOf("url" to "https://example.invalid/")
+        val record = executor.run(document(listOf(
+            Step.Action("http.request", parameters, StepOptions(timeout = "2s", retry = RetryPolicy(1))),
+            Step.Action("http.request", parameters),
+        )), event)
+
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(listOf<Any?>(2_000L, 2_000L, null), timeouts)
+        assertEquals(listOf("2s", null), record.steps.map { it.input["requestedTimeout"] })
+        assertTrue(record.steps.none { "timeout" in it.input })
+    }
+
+    @Test
     fun lateHandlerReturnFailsAndKeepsPreviousSaveAsValue() = runTest {
         var elapsed = 0L
         var calls = 0

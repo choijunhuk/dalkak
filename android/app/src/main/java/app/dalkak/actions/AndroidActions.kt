@@ -19,6 +19,7 @@ class AndroidActions(private val context: Context) : ActionHandler {
         context.getString(R.string.http_request_failed),
         context.getString(R.string.http_method_body_unsupported),
         context.getString(R.string.http_connection_failed),
+        context.getString(R.string.http_timeout),
     )
 
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> = when (typeId) {

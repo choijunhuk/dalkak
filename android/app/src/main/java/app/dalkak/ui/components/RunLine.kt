@@ -14,14 +14,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
-import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
+import app.dalkak.store.RunSummary
 import app.dalkak.ui.icons.DalkakIcons
 import app.dalkak.ui.theme.LocalDalkakColors
 
 @Composable
-internal fun RunLine(record: RunRecord, modifier: Modifier = Modifier, title: String? = null) {
-    val summary = record.summary()
+internal fun RunLine(summary: RunSummary, modifier: Modifier = Modifier, title: String? = null) {
     val colors = LocalDalkakColors.current
     val (icon, tint) = when (summary.status) {
         RunStatus.SUCCESS -> DalkakIcons.Check to colors.success
@@ -35,7 +34,7 @@ internal fun RunLine(record: RunRecord, modifier: Modifier = Modifier, title: St
             val status = runStatusText(summary.status)
             Text(
                 stringResource(
-                    if (record.dryRun) R.string.run_line_dry else R.string.run_line,
+                    if (summary.dryRun) R.string.run_line_dry else R.string.run_line,
                     status,
                     relativeRunTimeText(summary.endedAt),
                 ),

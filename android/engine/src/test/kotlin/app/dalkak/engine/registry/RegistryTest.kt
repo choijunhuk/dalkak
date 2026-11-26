@@ -78,4 +78,16 @@ class RegistryTest {
         assertEquals("설정한 앱 알림을 받으면", notification.describe(emptyMap()))
         assertEquals("{{vars.token}} 앱 알림을 받으면", notification.describe(mapOf("app" to "{{vars.token}}")))
     }
+
+    @Test
+    fun logDescriptionQuotesActualMessageNaturally() {
+        val log = assertNotNull(Registry.find("log", Kind.ACTION))
+        assertEquals("기록 남기기: \"Never run\"", log.describe(mapOf("message" to "Never run")))
+        assertEquals("2s 기다리기", assertNotNull(Registry.find("wait", Kind.ACTION)).describe(mapOf("for" to "2s")))
+        assertEquals("500ms 동안 진동", assertNotNull(Registry.find("vibrate", Kind.ACTION)).describe(emptyMap()))
+        assertEquals("\"안녕하세요\" 읽기", assertNotNull(Registry.find("tts.speak", Kind.ACTION)).describe(mapOf("text" to "안녕하세요")))
+        val flashlight = assertNotNull(Registry.find("flashlight.set", Kind.ACTION))
+        assertEquals("손전등 켜기", flashlight.describe(mapOf("enabled" to true)))
+        assertEquals("손전등 끄기", flashlight.describe(mapOf("enabled" to false)))
+    }
 }

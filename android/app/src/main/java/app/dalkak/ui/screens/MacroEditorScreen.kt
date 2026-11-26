@@ -36,6 +36,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +57,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role as SemanticRole
@@ -69,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
+import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.validate.MacroValidator
@@ -89,12 +94,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private data class CheckedYaml(val parsed: ParseResult, val issues: List<ValidationIssue>)
+internal data class CheckedYaml(val parsed: ParseResult, val issues: List<ValidationIssue>)
 
-private fun inspectYaml(text: String): CheckedYaml {
+internal fun inspectYaml(text: String, savedId: String? = null): CheckedYaml {
     val parsed = MacroParser().parse(text)
     val issues = when (parsed) {
-        is ParseResult.Success -> MacroValidator.validate(parsed.document)
+        is ParseResult.Success -> MacroValidator.validate(parsed.document) + listOfNotNull(
+            if (savedId != null && parsed.document.metadata.id != savedId) {
+                ValidationIssue(
+                    Severity.ERROR,
+                    "id",
+                    parsed.document.positions["id"] ?: SourcePosition(),
+                    "저장된 매크로의 id는 바꿀 수 없어요. 복제를 사용해 주세요.",
+                )
+            } else null,
+        )
         is ParseResult.Failure -> parsed.errors.map {
             ValidationIssue(Severity.ERROR, it.path, it.position, it.message)
         }
@@ -102,7 +116,25 @@ private fun inspectYaml(text: String): CheckedYaml {
     return CheckedYaml(parsed, issues)
 }
 
-private suspend fun checkYaml(text: String): CheckedYaml = withContext(Dispatchers.Default) { inspectYaml(text) }
+internal fun editorIssueMessage(message: String, translate: (Int) -> String): String {
+    val leadIn = "YAML 문법을 확인하세요: "
+    if (!message.startsWith(leadIn)) return message
+    val problem = message.removePrefix(leadIn).lowercase()
+    val translation = when {
+        "expected ',' or ']'" in problem -> R.string.editor_yaml_flow_list
+        "expected ',' or '}'" in problem -> R.string.editor_yaml_flow_map
+        "could not find expected ':'" in problem -> R.string.editor_yaml_missing_colon
+        "mapping values are not allowed here" in problem -> R.string.editor_yaml_mapping_value
+        "expected <block end>" in problem -> R.string.editor_yaml_indentation
+        "unexpected end of stream" in problem -> R.string.editor_yaml_unclosed
+        "expected the node content" in problem -> R.string.editor_yaml_missing_value
+        else -> return message
+    }
+    return leadIn + translate(translation)
+}
+
+private suspend fun checkYaml(text: String, savedId: String?): CheckedYaml =
+    withContext(Dispatchers.Default) { inspectYaml(text, savedId) }
 
 @Composable
 fun MacroEditorScreen(
@@ -110,25 +142,30 @@ fun MacroEditorScreen(
     initialId: String?,
     onBack: () -> Unit,
     onSave: suspend (String, String?) -> StoredMacro?,
-    onRun: (MacroDoc, Boolean) -> Unit,
+    onRun: (StoredMacro, Boolean) -> Unit,
     onDuplicate: (String) -> Unit,
     onDelete: (String) -> Unit,
     onHistory: (String) -> Unit,
 ) {
     val saveFailedText = stringResource(R.string.editor_save_failed)
+    val resources = LocalResources.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val backDescription = stringResource(R.string.editor_back)
     val moreDescription = stringResource(R.string.editor_more)
     val scope = rememberCoroutineScope()
-    val scroll = rememberScrollState()
+    val codeScroll = rememberScrollState()
+    val blockScroll = rememberScrollState()
     val focus = remember { FocusRequester() }
     var lineTops by remember { mutableStateOf(emptyList<Float>()) }
-    val initialChecked = remember(initialYaml) { inspectYaml(initialYaml) }
-    var editor by rememberSaveable(initialId, stateSaver = TextFieldValue.Saver) {
+    val initialChecked = remember(initialYaml, initialId) { inspectYaml(initialYaml, initialId) }
+    var editor by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(initialYaml))
     }
-    var savedYaml by rememberSaveable(initialId) { mutableStateOf(initialYaml) }
-    var savedId by rememberSaveable(initialId) { mutableStateOf(initialId) }
-    var isCode by rememberSaveable(initialId) { mutableStateOf(initialId == null) }
+    var savedYaml by rememberSaveable { mutableStateOf(initialYaml) }
+    var savedId by rememberSaveable { mutableStateOf(initialId) }
+    var isCode by rememberSaveable { mutableStateOf(initialId == null) }
+    val scroll = if (isCode) codeScroll else blockScroll
     var issues by remember { mutableStateOf(initialChecked.issues) }
     var parsed by remember { mutableStateOf(initialChecked.parsed) }
     var validating by remember { mutableStateOf(editor.text != initialYaml) }
@@ -140,11 +177,21 @@ fun MacroEditorScreen(
     var showRunMenu by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(editor.text) {
-        if (editor.text != initialYaml) isCode = true
+    LaunchedEffect(initialId, initialYaml) {
+        if (savedId != initialId || savedYaml != initialYaml) {
+            val unchanged = editor.text == savedYaml
+            savedYaml = initialYaml
+            savedId = initialId
+            if (unchanged) editor = TextFieldValue(initialYaml)
+            validating = true
+        }
+    }
+
+    LaunchedEffect(editor.text, savedId) {
+        if (editor.text != savedYaml) isCode = true
         delay(280)
         if (!validating) return@LaunchedEffect
-        val checked = checkYaml(editor.text)
+        val checked = checkYaml(editor.text, savedId)
         parsed = checked.parsed
         issues = checked.issues
         validating = false
@@ -156,7 +203,7 @@ fun MacroEditorScreen(
         val text = editor.text
         val previousId = savedId
         try {
-            val checked = checkYaml(text)
+            val checked = checkYaml(text, previousId)
             issues = checked.issues
             parsed = checked.parsed
             validating = false
@@ -219,7 +266,7 @@ fun MacroEditorScreen(
                         enabled = !saving,
                         onClick = {
                             showRunMenu = false
-                            scope.launch { saveDraft()?.let { onRun(it.document, false) } }
+                            scope.launch { saveDraft()?.let { onRun(it, false) } }
                         },
                     )
                     DropdownMenuItem(
@@ -227,7 +274,7 @@ fun MacroEditorScreen(
                         enabled = !saving,
                         onClick = {
                             showRunMenu = false
-                            scope.launch { saveDraft()?.let { onRun(it.document, true) } }
+                            scope.launch { saveDraft()?.let { onRun(it, true) } }
                         },
                     )
                 }
@@ -279,7 +326,13 @@ fun MacroEditorScreen(
                             .background(
                                 if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                             )
-                            .selectable(selected = selected, role = SemanticRole.Tab) { isCode = code },
+                            .selectable(selected = selected, role = SemanticRole.Tab) {
+                                if (!code) {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                }
+                                isCode = code
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -293,7 +346,8 @@ fun MacroEditorScreen(
         }
 
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = 16.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (isCode) {
@@ -305,7 +359,8 @@ fun MacroEditorScreen(
                 }, focus = focus, onLineTops = { if (lineTops != it) lineTops = it })
                 issues.forEach { issue ->
                     val retryLabel = stringResource(R.string.editor_retry_label)
-                    val label = stringResource(R.string.editor_line_issue, issue.line, issue.message.replace("retry.max", retryLabel))
+                    val issueMessage = editorIssueMessage(issue.message, resources::getString)
+                    val label = stringResource(R.string.editor_line_issue, issue.line, issueMessage.replace("retry.max", retryLabel))
                     val error = issue.severity == Severity.ERROR
                     TextButton(onClick = {
                         val lineStart = editor.text.lineSequence().take(issue.line - 1).sumOf { it.length + 1 }
@@ -340,21 +395,24 @@ fun MacroEditorScreen(
             Spacer(Modifier.height(8.dp))
         }
 
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (savedFeedback) Text(stringResource(R.string.editor_saved), style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.weight(1f))
-            Button(
-                onClick = { scope.launch { saveDraft() } },
-                enabled = !saving && !validating && errorCount == 0,
-                shape = MaterialTheme.shapes.medium,
-                colors = ButtonDefaults.buttonColors(disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                modifier = Modifier.heightIn(min = 48.dp),
+        Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(if (errorCount > 0) stringResource(R.string.editor_error_count, errorCount) else stringResource(R.string.editor_save))
+                if (savedFeedback) Text(stringResource(R.string.editor_saved), style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.weight(1f))
+                Button(
+                    onClick = { scope.launch { saveDraft() } },
+                    enabled = !saving && !validating && errorCount == 0,
+                    shape = MaterialTheme.shapes.medium,
+                    colors = ButtonDefaults.buttonColors(disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (errorCount > 0) stringResource(R.string.editor_error_count, errorCount) else stringResource(R.string.editor_save))
+                }
             }
         }
     }
@@ -474,7 +532,10 @@ private fun RoleSection(role: Role, content: @Composable () -> Unit) {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-            Box(Modifier.width(4.dp).fillMaxHeight().background(color))
+            Box(
+                Modifier.padding(start = 1.dp, top = 16.dp, bottom = 16.dp)
+                    .width(4.dp).fillMaxHeight().background(color),
+            )
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(role.icon, contentDescription = null, tint = color)

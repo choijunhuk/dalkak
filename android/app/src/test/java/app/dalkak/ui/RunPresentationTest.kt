@@ -7,16 +7,20 @@ import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.StepRecord
 import app.dalkak.engine.run.StepStatus
+import app.dalkak.macroYamlHash
+import app.dalkak.store.JsonRunStore
+import app.dalkak.store.StoredMacro
 import app.dalkak.ui.components.presentedSteps
-import app.dalkak.ui.components.runsToday
 import app.dalkak.ui.components.summary
-import app.dalkak.ui.components.unseenFailures
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class RunPresentationTest {
+    @get:Rule val temporary = TemporaryFolder()
     private val start = Instant.parse("2026-11-26T00:00:00Z")
 
     @Test
@@ -38,20 +42,25 @@ class RunPresentationTest {
             record("success", start.plusSeconds(2), RunStatus.SUCCESS),
             record("after", start.plusSeconds(86_400), RunStatus.SUCCESS),
         )
-        assertEquals(3, runsToday(records, start, start.plusSeconds(86_400)))
-        assertEquals(listOf("unread", "before"), unseenFailures(records, setOf("read")).map { it.id })
+        val runs = JsonRunStore(temporary.root)
+        records.forEach { runs.save(it, null) }
+        assertEquals(3, runs.countStartedBetween("demo", start, start.plusSeconds(86_400)))
+        assertEquals(listOf("unread", "before"), runs.listUnreviewedFailures(setOf("demo"), setOf("read")).map { it.id })
     }
 
     @Test
-    fun missingStepsAreShownOnlyForMatchingCompleteMacroVersion() {
+    fun missingStepsAreShownOnlyForMatchingYamlAndCompleteTrace() {
         val macro = MacroDoc(MacroMetadata("demo", "Demo", "1.0.0"),
             steps = listOf(Step.Action("log", mapOf("message" to "first")),
                 Step.Action("log", mapOf("message" to "second"))))
         val run = record("one", start, RunStatus.FAILED,
             steps = listOf(StepRecord("do[0]", "log", StepStatus.FAILED, 1, 1)))
-        assertEquals(listOf(false, true), presentedSteps(run, macro).map { it.record == null })
-        assertEquals(1, presentedSteps(run.copy(macroVersion = "2.0.0"), macro).size)
-        assertEquals(1, presentedSteps(run.copy(droppedStepCount = 1), macro).size)
+        val current = StoredMacro("exact YAML including comments", macro)
+        val hash = macroYamlHash(current.yaml)
+        assertEquals(listOf(false, true), presentedSteps(run, current, hash).map { it.record == null })
+        assertEquals(1, presentedSteps(run, current.copy(yaml = "old YAML with the same version"), hash).size)
+        assertEquals(1, presentedSteps(run, current, null).size)
+        assertEquals(1, presentedSteps(run.copy(droppedStepCount = 1), current, hash).size)
     }
 
     private fun record(

@@ -11,10 +11,12 @@ import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.TriggerEvent
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -71,7 +73,7 @@ class HttpRequestHandlerTest {
     }
 
     @Test
-    fun responseEchoesCannotRevealRequestCredentialsOrBody() = runBlocking {
+    fun responseEchoesAreReturnedExactlyAsSent() = runBlocking {
         server.createContext("/echo") { exchange ->
             val authorization = exchange.requestHeaders.getFirst("Authorization")
             val requestBody = exchange.requestBody.bufferedReader().use { it.readText() }
@@ -89,10 +91,31 @@ class HttpRequestHandlerTest {
             "body" to mapOf("token" to "body-secret"),
         ))
 
-        assertFalse(response.toString().contains("secret-token"))
-        assertFalse(response.toString().contains("body-secret"))
-        assertFalse(response.toString().contains("Authorization"))
-        assertTrue(response["body"].toString().contains("***"))
+        assertEquals("Authorization: Bearer secret-token {\"token\":\"body-secret\"}", response["body"])
+        val replyHeaders = response["headers"] as Map<*, *>
+        assertEquals("Bearer secret-token", (replyHeaders.entries.first { it.key.toString().equals("Authorization", true) }.value as List<*>).first())
+        assertEquals("Bearer secret-token", (replyHeaders.entries.first { it.key.toString().equals("X-Echo", true) }.value as List<*>).first())
+    }
+
+    @Test
+    fun ordinaryResponseValuesAreNotRedactedByRequestLiterals() = runBlocking {
+        server.createContext("/literal") { exchange ->
+            exchange.requestBody.close()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            val bytes = "{\"ok\":true,\"id\":123}".toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val response = handler.execute("http.request", mapOf(
+            "method" to "POST", "url" to url("/literal"),
+            "headers" to mapOf("X-Debug" to "1", "Content-Type" to "application/json"),
+            "body" to mapOf("enabled" to true),
+        ))
+
+        assertEquals("{\"ok\":true,\"id\":123}", response["body"])
+        assertTrue((response["headers"] as Map<*, *>).keys.any { it.toString().equals("Content-Type", true) })
     }
 
     @Test
@@ -107,6 +130,58 @@ class HttpRequestHandlerTest {
         val response = handler.execute("http.request", mapOf("url" to url("/large")))
 
         assertEquals(64 * 1024, (response["body"] as String).toByteArray().size)
+        assertEquals(true, response["truncated"])
+    }
+
+    @Test
+    fun decodedUnicodeResponseStopsOnCharacterBoundary() = runBlocking {
+        server.createContext("/unicode") { exchange ->
+            val bytes = "가".repeat(24_000).toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val response = handler.execute("http.request", mapOf("url" to url("/unicode")))
+
+        assertEquals("가".repeat((64 * 1024) / 3), response["body"])
+        assertEquals(true, response["truncated"])
+    }
+
+    @Test
+    fun capAppliesAfterResponseCharsetDecoding() = runBlocking {
+        server.createContext("/latin1") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "text/plain; charset=ISO-8859-1")
+            val bytes = ByteArray(40_000) { 0xe9.toByte() }
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val response = handler.execute("http.request", mapOf("url" to url("/latin1")))
+
+        assertEquals("é".repeat((64 * 1024) / 2), response["body"])
+        assertEquals(true, response["truncated"])
+    }
+
+    @Test
+    fun listBodyUsesJsonAndHttpErrorStatusIsAResult() = runBlocking {
+        val received = AtomicReference<String>()
+        server.createContext("/list") { exchange ->
+            received.set(exchange.requestBody.bufferedReader().use { it.readText() })
+            val bytes = "failed".toByteArray()
+            exchange.sendResponseHeaders(422, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val response = handler.execute("http.request", mapOf(
+            "method" to "POST", "url" to url("/list"), "body" to listOf(1, "two"),
+        ))
+
+        assertEquals("[1,\"two\"]", received.get())
+        assertEquals(422, response["status"])
+        assertEquals("failed", response["body"])
     }
 
     @Test
@@ -136,21 +211,112 @@ class HttpRequestHandlerTest {
     @Test
     fun cancellingCallStopsWaitingForServer() = runBlocking {
         val started = CountDownLatch(1)
-        server.createContext("/wait") { exchange ->
-            started.countDown()
-            Thread.sleep(5_000)
-            exchange.sendResponseHeaders(200, 0)
+        val closed = CountDownLatch(1)
+        server.start()
+        ServerSocket(0).use { listener ->
+            listener.soTimeout = 3_000
+            val serving = executor.submit {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 3_000
+                    val input = socket.getInputStream().bufferedReader()
+                    while (input.readLine().isNotEmpty()) Unit
+                    socket.getOutputStream().write(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nx".toByteArray(),
+                    )
+                    socket.getOutputStream().flush()
+                    started.countDown()
+                    if (input.read() == -1) closed.countDown()
+                }
+            }
+            val request = async(Dispatchers.Default) {
+                handler.execute("http.request", mapOf("url" to "http://127.0.0.1:${listener.localPort}/wait"))
+            }
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            request.cancel()
+
+            withTimeout(3_000) { request.join() }
+            assertTrue(request.isCancelled)
+            assertTrue("server must observe the transport close", closed.await(3, TimeUnit.SECONDS))
+            serving.get(3, TimeUnit.SECONDS)
+        }
+        Unit
+    }
+
+    @Test
+    fun alreadyCancelledCallNeverConnects() = runBlocking {
+        val received = CountDownLatch(1)
+        val serializing = CountDownLatch(1)
+        val resumeSerialization = CountDownLatch(1)
+        server.createContext("/never") { exchange ->
+            received.countDown()
             exchange.close()
         }
         server.start()
-        val request = async(Dispatchers.Default) {
-            handler.execute("http.request", mapOf("url" to url("/wait")))
+        val slowBody = object {
+            override fun toString(): String {
+                serializing.countDown()
+                resumeSerialization.await()
+                return "test body"
+            }
         }
-        assertTrue(started.await(3, TimeUnit.SECONDS))
-        request.cancel()
+        val request = async(Dispatchers.Default) {
+            handler.execute("http.request", mapOf("method" to "POST", "url" to url("/never"), "body" to slowBody))
+        }
 
+        assertTrue(serializing.await(3, TimeUnit.SECONDS))
+        request.cancel()
+        resumeSerialization.countDown()
         withTimeout(3_000) { request.join() }
-        assertTrue(request.isCancelled)
+        assertFalse("cancelled call reached server", received.await(500, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun timedOutRetryWaitsForPreviousTransportToClose() = runBlocking {
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val closed = CountDownLatch(2)
+        server.start()
+        ServerSocket(0).use { listener ->
+            listener.soTimeout = 5_000
+            val serving = executor.submit {
+                repeat(2) {
+                    val socket = listener.accept()
+                    executor.submit {
+                        socket.use {
+                            it.soTimeout = 3_000
+                            val input = it.getInputStream().bufferedReader()
+                            while (input.readLine().isNotEmpty()) Unit
+                            val count = active.incrementAndGet()
+                            maxActive.accumulateAndGet(count) { previous, current -> maxOf(previous, current) }
+                            try {
+                                it.getOutputStream().write(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nx".toByteArray(),
+                                )
+                                it.getOutputStream().flush()
+                                if (input.read() == -1) closed.countDown()
+                            } finally {
+                                active.decrementAndGet()
+                            }
+                        }
+                    }
+                }
+            }
+            val document = MacroDoc(
+                MacroMetadata("http-retry", "HTTP retry", "1.0.0"),
+                triggers = listOf(Trigger("manual")),
+                steps = listOf(Step.Action("http.request", mapOf("url" to "http://127.0.0.1:${listener.localPort}/retry"),
+                    StepOptions(timeout = "500ms", retry = app.dalkak.engine.model.RetryPolicy(1, "0ms")))),
+            )
+
+            val record = Executor(actionHandler = handler).run(document, RunContext(TriggerEvent("manual")))
+
+            assertEquals(RunStatus.FAILED, record.status)
+            assertEquals(2, record.steps.single().attempts)
+            assertTrue("both transports must close", closed.await(3, TimeUnit.SECONDS))
+            assertEquals("retry overlap", 1, maxActive.get())
+            serving.get(3, TimeUnit.SECONDS)
+        }
+        Unit
     }
 
     @Test

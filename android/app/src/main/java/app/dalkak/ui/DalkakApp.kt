@@ -22,8 +22,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,7 +45,8 @@ import androidx.navigation.navArgument
 import app.dalkak.DalkakState
 import app.dalkak.R
 import app.dalkak.engine.run.TriggerEvent
-import app.dalkak.engine.run.RunStatus
+import app.dalkak.store.RunSummary
+import app.dalkak.store.StoredRun
 import app.dalkak.ui.screens.HomeScreen
 import app.dalkak.ui.screens.MacroEditorScreen
 import app.dalkak.ui.screens.MacrosScreen
@@ -54,7 +59,8 @@ import kotlinx.coroutines.launch
 
 private const val EDITOR = "editor/{id}?template={template}"
 private const val HISTORY = "history/{id}"
-private const val RUN = "run/{id}"
+private const val RUN = "run/{macroId}/{id}"
+private const val HISTORY_PAGE_SIZE = 20
 
 @Composable
 fun DalkakApp(state: DalkakState) {
@@ -67,7 +73,7 @@ fun DalkakApp(state: DalkakState) {
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            state.resumeRunsAfterPermission()
+            state.notificationPermissionResult()
         }
 
         LaunchedEffect(state, resources) {
@@ -76,17 +82,17 @@ fun DalkakApp(state: DalkakState) {
 
         if (Build.VERSION.SDK_INT >= 33 && snapshot.explainNotifications) {
             AlertDialog(
-                onDismissRequest = state::resumeRunsAfterPermission,
+                onDismissRequest = state::deferNotificationPermission,
                 title = { Text(stringResource(R.string.notification_channel_name)) },
                 text = { Text(stringResource(R.string.notification_permission_explanation)) },
                 confirmButton = {
                     TextButton(onClick = {
-                        state.dismissNotificationExplanation()
+                        state.startNotificationPermissionPrompt()
                         askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }) { Text(stringResource(R.string.notification_permission_continue)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = state::resumeRunsAfterPermission) {
+                    TextButton(onClick = state::deferNotificationPermission) {
                         Text(stringResource(R.string.notification_permission_decline))
                     }
                 },
@@ -97,6 +103,7 @@ fun DalkakApp(state: DalkakState) {
             nav.navigate("editor/${newMacroId()}?template=${template.name}")
         }
         val back: () -> Unit = { nav.popBackStack() }
+        val openRun: (RunSummary) -> Unit = { nav.navigate("run/${it.macroId}/${it.id}") }
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
@@ -123,7 +130,10 @@ fun DalkakApp(state: DalkakState) {
             NavHost(nav, startDestination = Tab.Home.route, modifier = Modifier.padding(padding)) {
                 composable(Tab.Home.route) {
                     if (snapshot.loading) Loading()
-                    else HomeScreen(snapshot, create) { nav.navigate("run/${it.id}") }
+                    else {
+                        LaunchedEffect(Unit) { state.refreshTodayCounts() }
+                        HomeScreen(snapshot, create, openRun)
+                    }
                 }
                 composable(Tab.Macros.route) {
                     if (snapshot.loading) Loading()
@@ -149,12 +159,14 @@ fun DalkakApp(state: DalkakState) {
                         Loading()
                     } else {
                         val id = requireNotNull(entry.arguments?.getString("id"))
-                        val savedId = entry.savedStateHandle.get<String>("savedId")
-                        val template = entry.arguments?.getString("template")?.let(MacroTemplate::valueOf)
-                        val initial = remember(entry) {
-                            snapshot.macros.firstOrNull { it.document.metadata.id == (savedId ?: id) }
+                        val savedId = snapshot.savedEditorIds[entry.id] ?: entry.savedStateHandle.get<String>("savedId")
+                        LaunchedEffect(savedId) {
+                            if (savedId != null) entry.savedStateHandle["savedId"] = savedId
                         }
-                        val initialYaml = initial?.yaml ?: remember(entry) { template?.yaml(context, id) }
+                        val template = entry.arguments?.getString("template")?.let(MacroTemplate::valueOf)
+                        val initial = snapshot.macros.firstOrNull { it.document.metadata.id == (savedId ?: id) }
+                        val templateYaml = remember(entry) { template?.yaml(context, id) }
+                        val initialYaml = initial?.yaml ?: templateYaml
                         if (initialYaml == null) {
                             MissingFile(back)
                         } else {
@@ -162,11 +174,7 @@ fun DalkakApp(state: DalkakState) {
                                 initialYaml = initialYaml,
                                 initialId = initial?.document?.metadata?.id,
                                 onBack = back,
-                                onSave = { yaml, previousId ->
-                                    state.save(yaml, previousId)?.also {
-                                        entry.savedStateHandle["savedId"] = it.document.metadata.id
-                                    }
-                                },
+                                onSave = { yaml, previousId -> state.save(entry.id, yaml, previousId) },
                                 onRun = { macro, dry -> state.requestRun(macro, dry) },
                                 onDuplicate = { sourceId ->
                                     val source = snapshot.macros.firstOrNull { it.document.metadata.id == sourceId }
@@ -184,28 +192,49 @@ fun DalkakApp(state: DalkakState) {
                     }
                 }
                 composable(HISTORY) { entry ->
-                    val id = entry.arguments?.getString("id")
+                    val id = requireNotNull(entry.arguments?.getString("id"))
                     val name = snapshot.macros.firstOrNull { it.document.metadata.id == id }?.document?.metadata?.name
                     if (snapshot.loading) Loading()
-                    else RunHistoryScreen(
-                        name = name ?: id.orEmpty(),
-                        records = snapshot.records.filter { it.macroId == id },
-                        onBack = back,
-                        onOpen = { nav.navigate("run/${it.id}") },
-                    )
+                    else if (name == null) MissingFile(back)
+                    else {
+                        val newestId = snapshot.records.firstOrNull { it.macroId == id }?.id
+                        var offset by remember(id, newestId) { mutableIntStateOf(0) }
+                        var records by remember(id, newestId) { mutableStateOf<List<RunSummary>?>(null) }
+                        var nextOffset by remember(id, newestId) { mutableStateOf<Int?>(null) }
+                        LaunchedEffect(id, newestId, offset) {
+                            val page = state.history(id, offset, HISTORY_PAGE_SIZE)
+                            records = records.orEmpty() + page.records
+                            nextOffset = page.nextOffset
+                        }
+                        if (records == null) Loading()
+                        else RunHistoryScreen(
+                            name = name,
+                            records = records.orEmpty(),
+                            canLoadMore = nextOffset != null,
+                            onLoadMore = {
+                                nextOffset?.let { offset = it }
+                                nextOffset = null
+                            },
+                            onBack = back,
+                            onOpen = openRun,
+                        )
+                    }
                 }
                 composable(RUN) { entry ->
-                    val id = entry.arguments?.getString("id")
-                    val record = snapshot.records.firstOrNull { it.id == id }
-                    if (snapshot.loading) Loading()
-                    else if (record == null) MissingFile(back)
+                    val id = requireNotNull(entry.arguments?.getString("id"))
+                    val macroId = requireNotNull(entry.arguments?.getString("macroId"))
+                    val loaded by produceState<Pair<Boolean, StoredRun?>>(false to null, macroId, id) {
+                        value = true to state.loadRun(macroId, id)
+                    }
+                    val stored = loaded.second
+                    if (snapshot.loading || !loaded.first) Loading()
+                    else if (stored == null) MissingFile(back)
                     else {
-                        val macro = snapshot.macros.firstOrNull { it.document.metadata.id == record.macroId }?.document
-                        LaunchedEffect(record.id) {
-                            if (record.status == RunStatus.FAILED) state.markReviewed(record)
-                        }
+                        val record = stored.record
+                        val macro = snapshot.macros.firstOrNull { it.document.metadata.id == macroId }
+                        LaunchedEffect(record.id) { state.markReviewed(record) }
                         RunDetailScreen(
-                            record = record,
+                            stored = stored,
                             macro = macro,
                             onBack = back,
                             onRerun = { previous ->

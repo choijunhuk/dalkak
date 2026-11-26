@@ -38,6 +38,8 @@ class Executor(
     private val conditionProbe: ConditionProbe = ConditionProbe { id, _ -> error("No probe for '$id'") },
     private val clock: Clock = Clock.SYSTEM,
     private val macroLookup: MacroLookup = MacroLookup { null },
+    private val summarizeActionInput: (String, Map<String, Any?>, StepOptions) -> Map<String, Any?> =
+        { _, parameters, _ -> parameters },
 ) {
     /**
      * The completion callback also sees cancelled records when a cancelled coroutine's caller
@@ -235,8 +237,10 @@ class Executor(
             return when (item) {
                 is Step.Action -> {
                     val params = resolved(frame, item.typeId, Kind.ACTION, item.parameters)
-                    trace.input = params
-                    trace.output = action(frame, item.typeId, params)
+                    trace.input = snapshotFields(summarizeActionInput(item.typeId, params, item.options))
+                    val timeout = if (item.typeId == "http.request") item.options.timeout?.let(::durationMillis) else null
+                    val actionParams = if (timeout == null) params else params + ("timeout" to timeout)
+                    trace.output = action(frame, item.typeId, actionParams)
                     Flow.NEXT
                 }
                 is Step.Stop -> Flow.STOP

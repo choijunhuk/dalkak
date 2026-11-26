@@ -1,5 +1,6 @@
 package app.dalkak.store
 
+import app.dalkak.withoutHttpRequestPayloads
 import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.StepRecord
@@ -9,66 +10,265 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+import java.util.Locale
+import java.util.logging.Logger
 
 interface RunStore {
-    fun save(record: RunRecord)
-    fun list(macroId: String? = null): List<RunRecord>
+    fun save(record: RunRecord, yamlHash: String?)
+    fun listSummaries(macroId: String, limit: Int = 10): List<RunSummary>
+    fun history(macroId: String, offset: Int, limit: Int): RunPage
+    fun load(macroId: String, runId: String): StoredRun?
+    fun countStartedBetween(macroId: String, start: Instant, end: Instant): Int
+    fun deleteMacro(macroId: String)
 }
 
-class JsonRunStore(private val directory: File) : RunStore {
+private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
+
+data class StoredRun(val record: RunRecord, val yamlHash: String?)
+data class RunPage(val records: List<RunSummary>, val nextOffset: Int?)
+
+data class RunSummary(
+    val id: String,
+    val macroId: String,
+    val macroVersion: String,
+    val triggerType: String,
+    val startedAt: Instant,
+    val endedAt: Instant,
+    val status: RunStatus,
+    val dryRun: Boolean,
+    val failureReason: String?,
+    val yamlHash: String?,
+)
+
+class JsonRunStore(
+    private val directory: File,
+    private val pruneDelete: (File) -> Boolean = File::delete,
+) : RunStore {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("실행 기록 폴더를 만들 수 없습니다.")
+        directory.listFiles()?.filter(File::isDirectory)?.forEach(::reconcile)
     }
 
     @Synchronized
-    override fun save(record: RunRecord) {
+    fun save(record: RunRecord) = save(record, null)
+
+    @Synchronized
+    override fun save(record: RunRecord, yamlHash: String?) {
         val folder = folder(record.macroId)
         require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
-        atomicWrite(File(folder, "${record.id}.json"), RunRecordJson.encode(record))
-        folder.listFiles { file -> file.isFile && file.extension == "json" }
-            ?.mapNotNull { file -> read(file)?.let { it to file } }
-            ?.sortedWith(compareByDescending<Pair<RunRecord, File>> { it.first.startedAt }.thenByDescending { it.first.id })
-            ?.drop(200)
-            ?.forEach { (_, file) -> check(file.delete()) { "오래된 실행 기록을 지울 수 없습니다." } }
+        val file = File(folder, fileName(record))
+        atomicWrite(file, RunRecordJson.encode(record, yamlHash))
+        try {
+            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash)))
+        } catch (failure: IOException) {
+            if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
+            throw failure
+        }
+        prune(folder)
     }
 
     @Synchronized
-    override fun list(macroId: String?): List<RunRecord> {
-        val folders = if (macroId == null) {
-            directory.listFiles()?.filter(File::isDirectory).orEmpty()
-        } else {
-            listOf(folder(macroId))
-        }
-        return folders.asSequence()
-            .flatMap { folder -> folder.listFiles { file -> file.isFile && file.extension == "json" }?.asSequence() ?: emptySequence() }
-            .mapNotNull(::read)
+    fun list(macroId: String? = null): List<RunRecord> {
+        val folders = if (macroId == null) directory.listFiles()?.filter(File::isDirectory).orEmpty() else listOf(folder(macroId))
+        return folders.asSequence().flatMap { retainedFiles(it).asSequence() }
+            .mapNotNull { file -> read(file)?.record }
             .sortedWith(compareByDescending<RunRecord> { it.startedAt }.thenByDescending { it.id })
             .toList()
     }
 
+    @Synchronized
+    override fun listSummaries(macroId: String, limit: Int): List<RunSummary> = history(macroId, 0, limit).records
+
+    @Synchronized
+    override fun history(macroId: String, offset: Int, limit: Int): RunPage {
+        require(offset >= 0 && limit > 0)
+        val folder = folder(macroId)
+        val files = retainedFiles(folder).asReversed().drop(offset)
+        return RunPage(
+            files.take(limit).mapNotNull { readSummary(summaryFile(it)) },
+            (offset + limit).takeIf { files.size > limit },
+        )
+    }
+
+    @Synchronized
+    override fun load(macroId: String, runId: String): StoredRun? {
+        require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }
+        return retainedFiles(folder(macroId)).firstOrNull { FILE_NAME.matchEntire(it.name)?.groupValues?.get(4) == runId }?.let(::read)
+    }
+
+    @Synchronized
+    override fun countStartedBetween(macroId: String, start: Instant, end: Instant): Int {
+        val startMillis = start.toEpochMilli()
+        val endMillis = end.toEpochMilli()
+        return retainedFiles(folder(macroId)).count { file ->
+            val millis = file.name.substringBefore('.').toLongOrNull()
+            millis != null && millis >= startMillis && millis < endMillis && summaryFile(file).isFile
+        }
+    }
+
+    @Synchronized
+    fun listUnreviewedFailures(macroIds: Set<String>, reviewedIds: Set<String>): List<RunSummary> =
+        macroIds.asSequence().flatMap { id ->
+            retainedFiles(folder(id)).asReversed().asSequence()
+                .filter { file -> FILE_NAME.matchEntire(file.name)?.groupValues?.get(3) == "F" }
+                .filter { file -> FILE_NAME.matchEntire(file.name)?.groupValues?.get(4) !in reviewedIds }
+                .take(10).mapNotNull { readSummary(summaryFile(it)) }
+        }.filter { it.status == RunStatus.FAILED && it.id !in reviewedIds }
+            .sortedWith(compareByDescending<RunSummary> { it.endedAt }.thenByDescending { it.id })
+            .toList()
+
+    @Synchronized
+    override fun deleteMacro(macroId: String) {
+        val folder = folder(macroId)
+        if (!folder.exists()) return
+        folder.listFiles()?.forEach { file ->
+            if (!file.delete()) throw IOException("실행 기록을 지울 수 없습니다.")
+        }
+        if (!folder.delete()) throw IOException("실행 기록 폴더를 지울 수 없습니다.")
+    }
+
+    @Synchronized
+    fun deleteOrphans(liveMacroIds: Set<String>) {
+        directory.listFiles()?.filter(File::isDirectory)?.forEach { folder ->
+            if (folder.name !in liveMacroIds && folder.name.length <= 64 && MACRO_ID.matches(folder.name)) {
+                try { deleteMacro(folder.name) } catch (failure: IOException) {
+                    LOGGER.warning("삭제된 매크로의 실행 기록 정리에 실패했습니다: ${folder.name}: ${failure.message}")
+                }
+            }
+        }
+    }
+
     private fun folder(id: String): File {
-        require(MACRO_ID.matches(id)) { "올바른 매크로 id가 아닙니다." }
+        require(id.length <= 64 && MACRO_ID.matches(id)) { "올바른 매크로 id가 아닙니다." }
         return File(directory, id)
     }
 
-    private fun read(file: File): RunRecord? = try {
-        RunRecordJson.decode(file.readText(Charsets.UTF_8)).takeIf { file.name == "${it.id}.json" }
+    private fun reconcile(folder: File) {
+        folder.listFiles { file -> file.isFile && file.extension == "json" && !file.name.endsWith(".summary.json") }
+            ?.forEach { file ->
+                try {
+                    if (!FILE_NAME.matches(file.name)) {
+                        val stored = read(file) ?: return@forEach
+                        if (file.name != "${stored.record.id}.json") return@forEach
+                        val safe = stored.record.withoutHttpRequestPayloads()
+                        val migrated = File(folder, fileName(safe))
+                        atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
+                        atomicWrite(migrated, RunRecordJson.encode(safe, stored.yamlHash))
+                        atomicWrite(summaryFile(migrated), summaryJson(summary(safe, stored.yamlHash)))
+                        if (!file.delete()) LOGGER.warning("기존 실행 기록 정리에 실패했습니다: ${file.name}")
+                    } else if (!summaryFile(file).isFile) {
+                        read(file)?.let { stored ->
+                            val safe = stored.record.withoutHttpRequestPayloads()
+                            atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
+                            atomicWrite(summaryFile(file), summaryJson(summary(safe, stored.yamlHash)))
+                        }
+                    }
+                } catch (failure: IOException) {
+                    LOGGER.warning("실행 기록 복구를 다음 시작에 다시 시도합니다: ${file.name}: ${failure.message}")
+                }
+            }
+        prune(folder)
+    }
+
+    private fun prune(folder: File) {
+        recordFiles(folder).asReversed().drop(200).forEach { file ->
+            if (pruneDelete(file)) {
+                if (!pruneDelete(summaryFile(file)) && summaryFile(file).exists())
+                    LOGGER.warning("오래된 실행 기록 요약을 지울 수 없습니다: ${file.name}")
+            } else LOGGER.warning("오래된 실행 기록을 지울 수 없습니다: ${file.name}")
+        }
+        folder.listFiles { file -> file.isFile && file.name.endsWith(".summary.json") }?.forEach { sidecar ->
+            val record = File(folder, sidecar.name.removeSuffix(".summary.json") + ".json")
+            if (FILE_NAME.matches(record.name) && !record.exists() && !pruneDelete(sidecar))
+                LOGGER.warning("남은 실행 기록 요약을 지울 수 없습니다: ${sidecar.name}")
+        }
+    }
+
+    private fun recordFiles(folder: File): List<File> = folder.listFiles { file ->
+        file.isFile && FILE_NAME.matches(file.name)
+    }?.sortedBy { it.name } ?: emptyList()
+
+    private fun retainedFiles(folder: File): List<File> = recordFiles(folder).takeLast(200)
+
+    private fun fileName(record: RunRecord): String = fileName(record.startedAt, record.status, record.id)
+
+    private fun fileName(startedAt: Instant, status: RunStatus, id: String): String =
+        String.format(Locale.US, "%019d.%06d-%s-%s.json", startedAt.toEpochMilli(),
+            startedAt.nano % 1_000_000,
+            when (status) {
+                RunStatus.SUCCESS -> 'S'
+                RunStatus.FAILED -> 'F'
+                RunStatus.SKIPPED -> 'K'
+                RunStatus.CANCELLED -> 'C'
+            }, id)
+
+    private fun summaryFile(file: File) = File(file.parentFile, file.name.removeSuffix(".json") + ".summary.json")
+
+    private fun summary(record: RunRecord, yamlHash: String?) = RunSummary(
+        record.id, record.macroId, record.macroVersion, record.triggerType,
+        record.startedAt, record.endedAt, record.status, record.dryRun,
+        if (record.status == RunStatus.FAILED) record.errorMessage
+            ?: record.steps.lastOrNull { it.errorMessage != null }?.errorMessage
+            ?: record.steps.lastOrNull { it.attemptErrors.isNotEmpty() }?.attemptErrors?.lastOrNull()
+        else null,
+        yamlHash,
+    )
+
+    private fun summaryJson(summary: RunSummary) = JSONObject().apply {
+        put("id", summary.id)
+        put("macroId", summary.macroId)
+        put("macroVersion", summary.macroVersion)
+        put("triggerType", summary.triggerType)
+        put("startedAt", summary.startedAt.toString())
+        put("endedAt", summary.endedAt.toString())
+        put("status", summary.status.name.lowercase())
+        put("dryRun", summary.dryRun)
+        put("failureReason", summary.failureReason ?: JSONObject.NULL)
+        put("yamlHash", summary.yamlHash ?: JSONObject.NULL)
+    }.toString()
+
+    private fun readSummary(file: File): RunSummary? = try {
+        val json = JSONObject(file.readText(Charsets.UTF_8))
+        val summary = RunSummary(
+            json.getString("id"), json.getString("macroId"), json.getString("macroVersion"),
+            json.getString("triggerType"), Instant.parse(json.getString("startedAt")),
+            Instant.parse(json.getString("endedAt")), RunStatus.valueOf(json.getString("status").uppercase()),
+            json.getBoolean("dryRun"), json.nullableString("failureReason"), json.nullableString("yamlHash"),
+        )
+        summary.takeIf {
+            it.macroId == file.parentFile?.name &&
+                file.name == summaryFile(File(file.parentFile, fileName(it.startedAt, it.status, it.id))).name
+        }
     } catch (_: Exception) {
         null
     }
 
+    private fun read(file: File): StoredRun? = try {
+        RunRecordJson.decodeStored(file.readText(Charsets.UTF_8)).takeIf {
+            it.record.macroId == file.parentFile?.name &&
+                (file.name == "${it.record.id}.json" || file.name == fileName(it.record))
+        }
+    } catch (_: Exception) { null }
+
     private companion object {
+        val LOGGER: Logger = Logger.getLogger(JsonRunStore::class.java.name)
         val MACRO_ID = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
         val RUN_ID = Regex("[A-Za-z0-9-]+")
+        val FILE_NAME = Regex("([0-9]{19})\\.([0-9]{6})-([SFCK])-([A-Za-z0-9-]+)\\.json")
     }
 }
 
 object RunRecordJson {
-    fun encode(record: RunRecord): String = encodeRecord(record, preserveNumberTypes = true)
+    fun encode(record: RunRecord, yamlHash: String? = null): String =
+        encodeRecord(record, preserveNumberTypes = true, yamlHash = yamlHash)
 
-    fun forClipboard(record: RunRecord): String = encodeRecord(record, preserveNumberTypes = false)
+    fun forClipboard(record: RunRecord, yamlHash: String? = null): String =
+        encodeRecord(record, preserveNumberTypes = false, yamlHash = yamlHash)
 
-    private fun encodeRecord(record: RunRecord, preserveNumberTypes: Boolean): String = JSONObject().apply {
+    fun forClipboardIfSmall(record: RunRecord, yamlHash: String? = null, maxBytes: Int = 256 * 1024): String? =
+        forClipboard(record, yamlHash).takeIf { it.toByteArray(Charsets.UTF_8).size <= maxBytes }
+
+    private fun encodeRecord(record: RunRecord, preserveNumberTypes: Boolean, yamlHash: String?): String = JSONObject().apply {
         put("id", record.id)
         put("macroId", record.macroId)
         put("macroVersion", record.macroVersion)
@@ -79,6 +279,7 @@ object RunRecordJson {
         put("dryRun", record.dryRun)
         put("errorMessage", record.errorMessage ?: JSONObject.NULL)
         put("droppedStepCount", record.droppedStepCount)
+        if (yamlHash != null) put("yamlHash", yamlHash)
         put("steps", JSONArray().apply {
             record.steps.forEach { step ->
                 put(JSONObject().apply {
@@ -96,9 +297,11 @@ object RunRecordJson {
         })
     }.toString()
 
-    fun decode(json: String): RunRecord = JSONObject(json).let { value ->
+    fun decode(json: String): RunRecord = decodeStored(json).record
+
+    fun decodeStored(json: String): StoredRun = JSONObject(json).let { value ->
         val steps = value.getJSONArray("steps")
-        RunRecord(
+        val record = RunRecord(
             id = value.getString("id"),
             macroId = value.getString("macroId"),
             macroVersion = value.getString("macroVersion"),
@@ -125,11 +328,10 @@ object RunRecordJson {
             errorMessage = value.nullableString("errorMessage"),
             droppedStepCount = value.getInt("droppedStepCount"),
         )
+        StoredRun(record, value.nullableString("yamlHash"))
     }
 
     fun fields(values: Map<String, Any?>): String = jsonMap(values, preserveNumberTypes = false).toString(2)
-
-    private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
 
     private fun jsonMap(values: Map<String, Any?>, preserveNumberTypes: Boolean = true): JSONObject = JSONObject().apply {
         values.forEach { (key, value) -> put(key, jsonValue(value, preserveNumberTypes)) }

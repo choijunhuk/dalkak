@@ -26,17 +26,33 @@ class MacroStoreTest {
             assertEquals(changed, root.resolve("sample.yaml").readText())
 
             val renamed = yaml("renamed", "바뀐 이름")
-            store.save(renamed, "sample")
-            assertNull(store.load("sample"))
-            assertEquals(renamed, store.load("renamed")?.yaml)
+            assertThrows(IllegalArgumentException::class.java) { store.save(renamed, "sample") }
+            assertEquals(changed, store.load("sample")?.yaml)
+            assertNull(store.load("renamed"))
 
-            val copy = store.duplicate("renamed", "sample-copy", "복제한 이름")
+            val copy = store.duplicate("sample", "sample-copy", "복제한 이름")
             assertEquals("sample-copy", copy.document.metadata.id)
             assertEquals("복제한 이름", copy.document.metadata.name)
             assertEquals(2, store.list().size)
             assertThrows(IllegalArgumentException::class.java) { store.save(yaml("sample-copy", "충돌")) }
             assertTrue(store.delete("sample-copy"))
             assertNull(store.load("sample-copy"))
+            assertFalse(root.listFiles().orEmpty().any { it.extension == "tmp" })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsDirectoryTraversalEmptyAndCaseVariantIds() {
+        val root = Files.createTempDirectory("macro-store").toFile()
+        try {
+            val store = MacroStore(root)
+            store.save(yaml("sample", "기존 매크로"))
+            for (id in listOf("../x", "a/b", "", "SAMPLE")) {
+                assertThrows(IllegalArgumentException::class.java) { store.save(yaml(id, "잘못된 id")) }
+            }
+            assertEquals(listOf("sample.yaml"), root.listFiles().orEmpty().map { it.name })
         } finally {
             root.deleteRecursively()
         }
@@ -71,6 +87,8 @@ class MacroStoreTest {
             root.resolve("huge.yaml").writeText("x".repeat(256 * 1024 + 1))
             assertNull(store.load("huge"))
             assertEquals(3, store.list().size)
+            assertTrue("huge" in store.idsOnDisk())
+            assertTrue("broken" in store.idsOnDisk())
         } finally {
             root.deleteRecursively()
         }

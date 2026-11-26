@@ -24,6 +24,14 @@ class MacroStore(private val directory: File) {
         ?.toList()
         ?: emptyList()
 
+    fun idsOnDisk(): Set<String> = directory.listFiles()
+        ?.asSequence()
+        ?.filter { it.isFile && it.name.endsWith(".yaml") }
+        ?.map { it.name.removeSuffix(".yaml") }
+        ?.filter { it.length <= 64 && ID.matches(it) }
+        ?.toSet()
+        ?: emptySet()
+
     fun load(id: String): StoredMacro? = loadFile(file(id))
 
     @Synchronized
@@ -36,17 +44,11 @@ class MacroStore(private val directory: File) {
         val id = parsed.document.metadata.id
         val target = file(id)
         if (previousId != null) {
+            require(previousId == id) { "저장된 매크로의 id는 바꿀 수 없습니다. 복제를 사용하세요." }
             require(load(previousId) != null) { "기존 매크로를 찾을 수 없습니다." }
         }
         require(!target.exists() || previousId == id) { "같은 id의 매크로가 이미 있습니다." }
         atomicWrite(target, yaml)
-        if (previousId != null && previousId != id) {
-            if (!file(previousId).delete()) {
-                val failure = IOException("기존 매크로 파일을 지울 수 없습니다.")
-                if (!target.delete()) failure.addSuppressed(IOException("새 매크로 파일을 되돌릴 수 없습니다."))
-                throw failure
-            }
-        }
         return StoredMacro(yaml, parsed.document)
     }
 

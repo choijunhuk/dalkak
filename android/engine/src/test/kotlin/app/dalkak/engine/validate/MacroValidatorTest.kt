@@ -39,6 +39,64 @@ class MacroValidatorTest {
     }
 
     @Test
+    fun macroIdLongerThanSixtyFourCharactersIsRejected() {
+        val valid = "a".repeat(64)
+        assertTrue(MacroValidator.validate(document(id = valid)).isEmpty())
+        val issue = MacroValidator.validate(document(id = valid + "a")).single()
+        assertEquals("id", issue.path)
+        assertEquals(Severity.ERROR, issue.severity)
+        assertEquals("do[0].macro", MacroValidator.validate(document(steps = listOf(Step.Call(valid + "a")))).single().path)
+    }
+
+    @Test
+    fun credentialLiteralsWarnOnlyWhenASecretVariableIsAbsent() {
+        val doc = document(
+            variables = listOf(VarDecl("token", "string", "long-secret", secret = true), VarDecl("plain", "string", "visible")),
+            steps = listOf(
+                Step.Action("http.request", mapOf("url" to "https://example.com/?api_key=literal", "headers" to mapOf("Authorization" to "Bearer plain"))),
+                Step.Action("http.request", mapOf("url" to "https://example.com/?access_token={{vars.plain}}", "headers" to mapOf("Cookie" to "{{vars.plain}}"))),
+                Step.Action("http.request", mapOf("url" to "https://example.com/?access_token={{vars.token}}", "headers" to mapOf("X-Auth-Token" to "Bearer {{vars.token}}"))),
+                Step.Action("http.request", mapOf("url" to "https://example.com/#section?api_key=not-a-query")),
+            ),
+        )
+        val issues = MacroValidator.validate(doc)
+        assertEquals(setOf("do[0].url", "do[0].headers.Authorization", "do[1].url", "do[1].headers.Cookie"), issues.map { it.path }.toSet())
+        assertTrue(issues.all { it.severity == Severity.WARNING && "secret: true" in it.message })
+        assertTrue(issues.none { "literal" in it.message || "plain" in it.message })
+    }
+
+    @Test
+    fun credentialNameVariantsAreRecognizedCaseInsensitively() {
+        val headers = listOf("authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "X-SECRET-Value", "Password-Hint")
+            .associateWith { "credential" }
+        val doc = document(steps = listOf(Step.Action("http.request", mapOf(
+            "url" to "https://example.com/?pa%73sword=credential&safe=visible",
+            "headers" to headers + ("X-Trace" to "visible"),
+        ))))
+        val paths = MacroValidator.validate(doc).map { it.path }.toSet()
+        assertEquals(headers.keys.map { "do[0].headers.$it" }.toSet() + "do[0].url", paths)
+    }
+
+    @Test
+    fun nonBreakingSpaceUsesTheSameTemplateWhitespaceRule() {
+        val doc = document(
+            variables = listOf(VarDecl("limit", "integer", 50L)),
+            conditions = listOf(Condition("battery.above", mapOf("percent" to "{{\u00a0vars.limit\u00a0}}"))),
+        )
+        assertTrue(MacroValidator.validate(doc).isEmpty())
+    }
+
+    @Test
+    fun unsupportedHttpMethodFailsValidation() {
+        val doc = document(steps = listOf(
+            Step.Action("http.request", mapOf("method" to "REPORT", "url" to "https://example.com")),
+            Step.Action("http.request", mapOf("method" to "POST", "url" to "https://example.com")),
+            Step.Action("http.request", mapOf("method" to "PATCH", "url" to "https://example.com")),
+        ))
+        assertEquals(listOf("do[0].method"), MacroValidator.validate(doc).map { it.path })
+    }
+
+    @Test
     fun unknownTypesMissingAndWrongParametersAreReportedAtTheirPaths() {
         val issues = MacroValidator.validate(document(
             triggers = listOf(Trigger("unknown.trigger")),

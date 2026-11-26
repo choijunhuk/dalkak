@@ -10,6 +10,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class RunStoreTest {
@@ -63,7 +65,149 @@ class RunStoreTest {
             assertEquals(200, all.size)
             assertEquals("run-200", all.first().id)
             assertFalse(all.any { it.id == "run-0" })
-            assertEquals(200, root.resolve("sample").listFiles { file -> file.extension == "json" }?.size)
+            assertEquals(200, root.resolve("sample").listFiles { file ->
+                file.extension == "json" && !file.name.endsWith(".summary.json")
+            }?.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun summariesArePagedAndFullStepsLoadOnlyOnDemand() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            repeat(13) { second ->
+                store.save(record("run-$second", second).copy(
+                    steps = listOf(StepRecord("do[0]", "log", StepStatus.SUCCESS, 1, 1)),
+                ), "hash-$second")
+            }
+            assertEquals((12 downTo 3).map { "run-$it" }, store.listSummaries("sample").map { it.id })
+            val older = store.history("sample", 10, 10)
+            assertEquals((2 downTo 0).map { "run-$it" }, older.records.map { it.id })
+            assertNull(older.nextOffset)
+            assertEquals("hash-12", store.load("sample", "run-12")?.yamlHash)
+            assertEquals(1, store.load("sample", "run-12")?.record?.steps?.size)
+            assertEquals(5, store.countStartedBetween("sample", Instant.ofEpochSecond(8), Instant.ofEpochSecond(13)))
+            val badSummary = root.resolve("sample").listFiles()!!.single { it.name.endsWith("-run-11.summary.json") }
+            badSummary.writeText("{")
+            val recent = store.history("sample", 0, 10)
+            assertEquals(9, recent.records.size)
+            assertEquals(10, recent.nextOffset)
+            assertEquals(older, store.history("sample", requireNotNull(recent.nextOffset), 10))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyFilesMigrateAndDeletionRemovesRecords() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val folder = root.resolve("sample").apply { mkdirs() }
+            val old = record("run-old", 1).copy(steps = listOf(StepRecord(
+                "do[0]", "http.request", StepStatus.SUCCESS, 1, 1,
+                input = mapOf("headers" to mapOf("Authorization" to "Bearer literal"), "method" to "GET"),
+            )))
+            folder.resolve("run-old.json").writeText(RunRecordJson.encode(old))
+            val store = JsonRunStore(root)
+            assertEquals("run-old", store.listSummaries("sample").single().id)
+            assertEquals("run-old", store.load("sample", "run-old")?.record?.id)
+            assertFalse(folder.resolve("run-old.json").exists())
+            assertTrue(folder.listFiles().orEmpty().any { it.name.endsWith("-S-run-old.json") })
+            assertFalse(folder.listFiles().orEmpty().filter { it.name.endsWith("-S-run-old.json") }.single()
+                .readText().contains("Bearer literal"))
+            store.deleteMacro("sample")
+            assertTrue(store.listSummaries("sample").isEmpty())
+            assertNull(store.load("sample", "run-old"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupPrunesWithoutDeserializingNewRecords() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val first = JsonRunStore(root)
+            repeat(201) { index -> first.save(record("run-$index", index)) }
+            val folder = root.resolve("sample")
+            val expired = folder.resolve("0000000000000000000.000000-S-run-0.json")
+            expired.writeText("not valid JSON")
+            val newest = folder.listFiles().orEmpty().filter { it.extension == "json" && !it.name.endsWith(".summary.json") }.maxBy { it.name }
+            newest.writeText("not valid JSON")
+            val reopened = JsonRunStore(root)
+            assertEquals(200, folder.listFiles().orEmpty().count { it.extension == "json" && !it.name.endsWith(".summary.json") })
+            assertFalse(expired.exists())
+            assertEquals("run-200", reopened.listSummaries("sample").first().id)
+            assertNull(reopened.load("sample", "run-200"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun clipboardLimitUsesUtf8Bytes() {
+        val large = record("run-large", 1).copy(steps = listOf(
+            StepRecord("do[0]", "log", StepStatus.SUCCESS, 1, 1,
+                output = mapOf("message" to "가".repeat(100)))
+        ))
+        val bytes = RunRecordJson.forClipboard(large).toByteArray(Charsets.UTF_8).size
+        assertNull(RunRecordJson.forClipboardIfSmall(large, maxBytes = bytes - 1))
+        assertNotNull(RunRecordJson.forClipboardIfSmall(large, maxBytes = bytes))
+    }
+
+    @Test
+    fun failedPruneIsRetriedOnNextStartup() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root) { file ->
+                if (file.name.endsWith("-S-run-0.json")) false else file.delete()
+            }
+            repeat(201) { index -> store.save(record("run-$index", index)) }
+            assertEquals(201, root.resolve("sample").listFiles().orEmpty().count {
+                it.name.endsWith(".json") && !it.name.endsWith(".summary.json")
+            })
+            assertEquals(200, store.history("sample", 0, 250).records.size)
+            val reopened = JsonRunStore(root)
+            assertEquals(200, root.resolve("sample").listFiles().orEmpty().count {
+                it.name.endsWith(".json") && !it.name.endsWith(".summary.json")
+            })
+            assertEquals(200, reopened.list("sample").size)
+            assertFalse(reopened.list("sample").any { it.id == "run-0" })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedSidecarPruneIsRetriedOnNextStartup() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root) { file ->
+                if (file.name.endsWith("-S-run-0.summary.json")) false else file.delete()
+            }
+            repeat(201) { index -> store.save(record("run-$index", index)) }
+            val folder = root.resolve("sample")
+            assertEquals(201, folder.listFiles().orEmpty().count { it.name.endsWith(".summary.json") })
+            JsonRunStore(root)
+            assertEquals(200, folder.listFiles().orEmpty().count { it.name.endsWith(".summary.json") })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exactRunLookupAndFailureIndexUseFilename() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("a-x", 1).copy(status = RunStatus.FAILED, errorMessage = "실패"))
+            store.save(record("x", 2).copy(status = RunStatus.SUCCESS))
+            assertEquals("x", store.load("sample", "x")?.record?.id)
+            assertEquals(listOf("a-x"), store.listUnreviewedFailures(setOf("sample"), emptySet()).map { it.id })
+            assertTrue(store.listUnreviewedFailures(setOf("sample"), setOf("a-x")).isEmpty())
         } finally {
             root.deleteRecursively()
         }

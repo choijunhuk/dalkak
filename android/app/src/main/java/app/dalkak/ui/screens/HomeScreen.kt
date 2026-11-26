@@ -28,18 +28,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.DalkakSnapshot
 import app.dalkak.R
-import app.dalkak.engine.run.RunRecord
+import app.dalkak.store.RunSummary
 import app.dalkak.ui.MacroTemplate
 import app.dalkak.ui.components.RunLine
-import app.dalkak.ui.components.runsToday
-import app.dalkak.ui.components.unseenFailures
 import app.dalkak.ui.components.EmptyState
 import app.dalkak.ui.components.Role
 import app.dalkak.ui.components.RoleLine
 import app.dalkak.ui.components.ScreenTitle
 import app.dalkak.ui.icons.DalkakIcons
-import java.time.LocalDate
-import java.time.ZoneId
 
 private class Suggestion(
     val template: MacroTemplate,
@@ -58,7 +54,7 @@ private val suggestions = listOf(
 internal fun HomeScreen(
     snapshot: DalkakSnapshot,
     onCreate: (MacroTemplate) -> Unit,
-    onOpen: (RunRecord) -> Unit,
+    onOpen: (RunSummary) -> Unit,
 ) {
     if (snapshot.macros.isEmpty()) {
         HomeStart(onCreate)
@@ -68,12 +64,9 @@ internal fun HomeScreen(
     val names = remember(snapshot.macros) {
         snapshot.macros.associate { it.document.metadata.id to it.document.metadata.name }
     }
-    val failures = remember(snapshot.records, snapshot.reviewedFailures) {
-        unseenFailures(snapshot.records, snapshot.reviewedFailures)
-    }
-    val zone = ZoneId.systemDefault()
-    val today = LocalDate.now(zone)
-    val todayCount = runsToday(snapshot.records, today.atStartOfDay(zone).toInstant(), today.plusDays(1).atStartOfDay(zone).toInstant())
+    val failures = snapshot.unreviewedFailures.filter { it.macroId in names }
+    val recent = snapshot.records.filter { it.macroId in names }.take(10)
+    val todayCount = names.keys.sumOf { snapshot.todayCounts[it] ?: 0 }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
@@ -94,19 +87,19 @@ internal fun HomeScreen(
         if (failures.isNotEmpty()) {
             item { HomeSection(R.string.home_attention) }
             items(failures, key = { "attention-${it.id}" }) {
-                HomeRunCard(it, names[it.macroId] ?: it.macroId, onOpen)
+                HomeRunCard(it, names.getValue(it.macroId), onOpen)
             }
         }
         item { HomeSection(R.string.home_recent) }
-        if (snapshot.records.isEmpty()) item {
+        if (recent.isEmpty()) item {
             Text(
                 stringResource(R.string.run_history_empty),
                 modifier = Modifier.padding(horizontal = 4.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        items(snapshot.records.take(10), key = { "recent-${it.id}" }) {
-            HomeRunCard(it, names[it.macroId] ?: it.macroId, onOpen)
+        items(recent, key = { "recent-${it.id}" }) {
+            HomeRunCard(it, names.getValue(it.macroId), onOpen)
         }
     }
 }
@@ -131,7 +124,7 @@ private fun HomeCard(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun HomeRunCard(record: RunRecord, name: String, onOpen: (RunRecord) -> Unit) {
+private fun HomeRunCard(record: RunSummary, name: String, onOpen: (RunSummary) -> Unit) {
     Card(
         onClick = { onOpen(record) },
         shape = MaterialTheme.shapes.large,

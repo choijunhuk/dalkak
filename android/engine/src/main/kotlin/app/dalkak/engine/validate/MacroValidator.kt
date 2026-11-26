@@ -37,7 +37,7 @@ data class ValidationIssue(
 object MacroValidator {
     private val idPattern = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
     private val namePattern = Regex("[A-Za-z_][A-Za-z0-9_]*")
-    private val exactReference = Regex("^\\{\\{\\s*[A-Za-z_][A-Za-z0-9_.]*\\s*\\}\\}$")
+    private val exactReference = Regex("^\\{\\{[\\t\\n\\u000B\\f\\r\\u001C-\\u001F \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[A-Za-z_][A-Za-z0-9_.]*[\\t\\n\\u000B\\f\\r\\u001C-\\u001F \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*\\}\\}$")
     private val builtinRoots = setOf("vars", "trigger", "run", "macro", "error")
 
     fun validate(text: String): List<ValidationIssue> = when (val parsed = MacroParser().parse(text)) {
@@ -126,6 +126,7 @@ object MacroValidator {
         fun inspect(): List<ValidationIssue> {
             if (doc.metadata.formatVersion != FORMAT_VERSION) error("dalkak", doc.metadata.position, "지원하지 않는 형식 버전입니다: ${doc.metadata.formatVersion}")
             if (!idPattern.matches(doc.metadata.id)) error("id", doc.metadata.position, "id는 소문자, 숫자, 하이픈만 사용할 수 있습니다.")
+            if (doc.metadata.id.length > 64) error("id", doc.metadata.position, "id는 64자 이하여야 합니다.")
             if (doc.metadata.name.isBlank()) error("name", doc.metadata.position, "name이 비어 있습니다.")
             if (doc.metadata.version.isBlank()) error("version", doc.metadata.position, "version이 비어 있습니다.")
             if (doc.triggers.isEmpty()) error("when", doc.positions["when"] ?: doc.metadata.position, "when에는 트리거가 하나 이상 필요합니다.")
@@ -185,6 +186,7 @@ object MacroValidator {
                     is Step.Action -> {
                         inspectItem(step.typeId, step.parameters, Kind.ACTION, path, step.position, current)
                         inspectOptions(step.options, path, step.position)
+                        if (step.typeId == "http.request") inspectHttpCredentials(step, path)
                         if (step.typeId == "var.set") {
                             val name = step.parameters["name"]
                             val literalName = (name as? String)?.takeUnless { "{{" in it }
@@ -229,7 +231,7 @@ object MacroValidator {
                     }
                     is Step.Call -> {
                         if (step.macro == doc.metadata.id) error("$path.macro", step.position, "매크로가 자신을 호출할 수 없습니다.")
-                        if (!idPattern.matches(step.macro)) error("$path.macro", step.position, "호출할 매크로의 id를 입력하세요.")
+                        if (!idPattern.matches(step.macro) || step.macro.length > 64) error("$path.macro", step.position, "호출할 매크로의 올바른 id를 입력하세요. (64자 이하)")
                         checkValue(step.args, "$path.args", step.position, current)
                     }
                     is Step.Stop -> canContinue = false
@@ -253,6 +255,43 @@ object MacroValidator {
         }
 
         private fun validSaveAs(name: String): Boolean = namePattern.matches(name) && name !in builtinRoots && name !in declared
+
+        private fun inspectHttpCredentials(step: Step.Action, path: String) {
+            val secretNames = doc.variables.filter { it.secret }.map { it.name }.toSet()
+            fun referencesSecret(value: Any?): Boolean = (value as? String)?.let { text ->
+                try {
+                    Templates.references(text).any { reference ->
+                        reference.startsWith("vars.") && reference.substringAfter("vars.") in secretNames
+                    }
+                } catch (_: IllegalArgumentException) {
+                    false
+                }
+            } == true
+            val message = "인증 정보는 secret: true로 표시한 변수에 넣으세요."
+            (step.parameters["headers"] as? Map<*, *>)?.forEach { (name, value) ->
+                val header = name as? String ?: return@forEach
+                if (credentialLike(header) && !referencesSecret(value)) warning("$path.headers.$header", step.position, message)
+            }
+            val url = step.parameters["url"] as? String ?: return
+            val query = url.substringBefore('#').substringAfter('?', "")
+            query.split('&').forEach { parameter ->
+                val key = try {
+                    java.net.URLDecoder.decode(parameter.substringBefore('='), "UTF-8")
+                } catch (_: IllegalArgumentException) {
+                    return@forEach
+                }
+                val value = parameter.substringAfter('=', "")
+                if (credentialLike(key) && value.isNotEmpty() && !referencesSecret(value)) {
+                    warning("$path.url", step.position, message)
+                }
+            }
+        }
+
+        private fun credentialLike(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower in setOf("authorization", "proxy-authorization", "cookie") ||
+                listOf("token", "secret", "key", "password").any(lower::contains)
+        }
 
         private fun sharedOutputs(
             first: Map<String, Set<String>?>,

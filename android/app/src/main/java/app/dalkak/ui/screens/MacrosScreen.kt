@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -30,10 +31,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,8 +50,8 @@ import app.dalkak.DalkakSnapshot
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.registry.Kind
-import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
+import app.dalkak.store.RunSummary
 import app.dalkak.ui.components.EmptyState
 import app.dalkak.ui.components.Role
 import app.dalkak.ui.components.RoleLine
@@ -57,6 +60,7 @@ import app.dalkak.ui.components.ScreenTitle
 import app.dalkak.ui.components.describeMacroPart
 import app.dalkak.ui.components.describeStep
 import app.dalkak.ui.icons.DalkakIcons
+import kotlinx.coroutines.flow.collect
 
 private enum class MacroFilter(@param:StringRes val label: Int) {
     All(R.string.filter_all),
@@ -74,6 +78,18 @@ fun MacrosScreen(
     onHistory: (String) -> Unit,
 ) {
     var filter by rememberSaveable { mutableStateOf(MacroFilter.All) }
+    val listState = rememberLazyListState()
+    var showAddButton by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        var previous = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }.collect { current ->
+            if (current != previous) {
+                showAddButton = current.first < previous.first ||
+                    (current.first == previous.first && current.second < previous.second)
+                previous = current
+            }
+        }
+    }
     val latest = remember(snapshot.records) { snapshot.records.groupBy { it.macroId }.mapValues { it.value.first() } }
     val visible = snapshot.macros.filter { macro ->
         val metadata = macro.document.metadata
@@ -89,7 +105,7 @@ fun MacrosScreen(
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0),
         floatingActionButton = {
-            if (snapshot.macros.isNotEmpty()) {
+            if (snapshot.macros.isNotEmpty() && showAddButton) {
                 FloatingActionButton(
                     onClick = onCreate,
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -103,11 +119,12 @@ fun MacrosScreen(
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
+            state = listState,
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
-                bottom = if (snapshot.macros.isEmpty()) 24.dp else 88.dp,
+                bottom = if (snapshot.macros.isEmpty()) 24.dp else 128.dp,
             ),
         ) {
             item { ScreenTitle(stringResource(R.string.tab_macros)) }
@@ -160,7 +177,7 @@ fun MacrosScreen(
 @Composable
 private fun MacroCard(
     macro: MacroDoc,
-    latest: RunRecord?,
+    latest: RunSummary?,
     onEdit: () -> Unit,
     onEnabled: (Boolean) -> Unit,
     onHistory: () -> Unit,

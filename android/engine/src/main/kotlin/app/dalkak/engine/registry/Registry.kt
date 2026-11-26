@@ -32,7 +32,7 @@ data class ParameterSpec(
         if (value is Number && minimum != null && value.toLong() < minimum) return false
         if (value is Number && maximum != null && value.toLong() > maximum) return false
         if (positiveDuration && value is String && durationMillis(value) == 0L) return false
-        if (token && value is String && !HTTP_METHOD.matches(value)) return false
+        if (token && value is String && (!HTTP_METHOD.matches(value) || value.uppercase() !in HTTP_METHODS)) return false
         if (clockTime && value is String && !CLOCK_TIME.matches(value)) return false
         return true
     }
@@ -44,13 +44,14 @@ data class ParameterSpec(
         minimum != null -> "at least $minimum"
         maximum != null -> "at most $maximum"
         positiveDuration -> "a positive duration"
-        token -> "a valid HTTP method token"
+        token -> "one of ${HTTP_METHODS.sorted().joinToString(", ")}"
         clockTime -> "an HH:mm 24-hour time"
         else -> null
     }
 
     private companion object {
         val HTTP_METHOD = Regex("[!#\$%&'*+.^_`|~0-9A-Za-z-]+")
+        val HTTP_METHODS = setOf("GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE", "PATCH")
         val CLOCK_TIME = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
     }
 }
@@ -87,7 +88,11 @@ data class Definition(
     /** Values are inserted once so user data containing braces stays literal. */
     fun describe(parameters: Map<String, Any?>): String = PLACEHOLDER.replace(sentenceTemplate) { match ->
         val name = match.groupValues[1]
-        parameters[name]?.toString() ?: this.parameters.firstOrNull { it.name == name }?.default?.toString() ?: "설정한"
+        val value = parameters[name] ?: this.parameters.firstOrNull { it.name == name }?.default
+        when {
+            name == "enabled" && value is Boolean -> if (value) "켜기" else "끄기"
+            else -> value?.toString() ?: "설정한"
+        }
     }
 
     private companion object {
@@ -221,22 +226,22 @@ object Registry {
             outputFields = setOf("value"),
         ),
         Definition(
-            "log", Kind.ACTION, "기록 남기기", "{message} 기록", setOf("기록", "로그", "log", "record"),
+            "log", Kind.ACTION, "기록 남기기", "기록 남기기: \"{message}\"", setOf("기록", "로그", "log", "record"),
             listOf(p("message", ParameterType.STRING, "남길 메시지", true)),
             outputFields = setOf("message"),
         ),
         Definition(
-            "wait", Kind.ACTION, "기다리기", "{for} 기다림", setOf("대기", "기다리기", "wait", "delay"),
+            "wait", Kind.ACTION, "기다리기", "{for} 기다리기", setOf("대기", "기다리기", "wait", "delay"),
             listOf(p("for", ParameterType.DURATION, "대기 시간", true)),
             outputFields = emptySet(),
         ),
         Definition(
-            "vibrate", Kind.ACTION, "진동", "{for} 진동", setOf("진동", "vibrate", "haptic"),
+            "vibrate", Kind.ACTION, "진동", "{for} 동안 진동", setOf("진동", "vibrate", "haptic"),
             listOf(p("for", ParameterType.DURATION, "진동 시간", default = "500ms")),
             permissions = setOf("android.permission.VIBRATE"),
         ),
         Definition(
-            "tts.speak", Kind.ACTION, "텍스트 읽기", "{text} 읽기", setOf("읽기", "말하기", "음성", "tts", "speak"),
+            "tts.speak", Kind.ACTION, "텍스트 읽기", "\"{text}\" 읽기", setOf("읽기", "말하기", "음성", "tts", "speak"),
             listOf(p("text", ParameterType.STRING, "읽을 텍스트", true)),
         ),
         Definition(
@@ -274,7 +279,7 @@ object Registry {
             osNote = "Android 10 이상에서 Wi-Fi를 직접 켜거나 끌 수 없어 설정 패널을 엽니다.",
         ),
         Definition(
-            "flashlight.set", Kind.ACTION, "손전등 설정", "손전등을 {enabled}로 설정", setOf("손전등", "플래시", "flashlight", "torch"),
+            "flashlight.set", Kind.ACTION, "손전등 설정", "손전등 {enabled}", setOf("손전등", "플래시", "flashlight", "torch"),
             listOf(p("enabled", ParameterType.BOOLEAN, "손전등을 켤지 여부", true)),
             permissions = setOf("android.permission.CAMERA"),
         ),

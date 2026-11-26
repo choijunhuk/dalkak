@@ -46,10 +46,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
-import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
 import app.dalkak.engine.run.RunRecord
@@ -57,11 +55,15 @@ import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.StepRecord
 import app.dalkak.engine.run.StepStatus
 import app.dalkak.store.RunRecordJson
+import app.dalkak.store.RunSummary
+import app.dalkak.store.StoredMacro
+import app.dalkak.store.StoredRun
 import app.dalkak.ui.components.PresentedStep
 import app.dalkak.ui.components.Role
 import app.dalkak.ui.components.RoleLine
+import app.dalkak.ui.components.RunLine
+import app.dalkak.ui.components.matchesMacroYaml
 import app.dalkak.ui.components.presentedSteps
-import app.dalkak.ui.components.relativeRunTimeText
 import app.dalkak.ui.components.runStatusText
 import app.dalkak.ui.components.summary
 import app.dalkak.ui.icons.DalkakIcons
@@ -71,22 +73,24 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val timeFormat = DateTimeFormatter.ofPattern("yyyy.MM.dd HH:mm", Locale.KOREAN)
-private val truncatedValue = Regex("… \\[\\d+ (?:entries|characters) dropped]")
+private val truncatedValue = Regex("… \\[\\d+ (?:entries|characters) dropped\\]")
 
 @Composable
 fun RunDetailScreen(
-    record: RunRecord,
-    macro: MacroDoc?,
+    stored: StoredRun,
+    macro: StoredMacro?,
     onBack: () -> Unit,
     onRerun: (RunRecord) -> Unit,
     canRerun: Boolean,
 ) {
+    val record = stored.record
     val context = LocalContext.current
     val summary = record.summary()
     val trigger = Registry.find(record.triggerType, Kind.TRIGGER)?.title ?: record.triggerType
-    val steps = remember(record, macro) { presentedSteps(record, macro) }
+    val yamlMatches = remember(macro, stored.yamlHash) { matchesMacroYaml(macro, stored.yamlHash) }
+    val steps = remember(record, macro, stored.yamlHash) { presentedSteps(record, macro, stored.yamlHash) }
     Column(Modifier.fillMaxSize()) {
-        ScreenHeader(macro?.metadata?.name ?: record.macroId, onBack, Modifier.padding(horizontal = 16.dp))
+        ScreenHeader(macro?.document?.metadata?.name ?: record.macroId, onBack, Modifier.padding(horizontal = 16.dp))
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 16.dp),
@@ -157,7 +161,7 @@ fun RunDetailScreen(
                     StepCard(record.id, index, step)
                 }
             }
-            if (record.droppedStepCount > 0 || macro == null || macro.metadata.version != record.macroVersion) {
+            if (record.droppedStepCount > 0 || !yamlMatches) {
                 item(key = "incomplete") { Text(
                     stringResource(R.string.run_detail_trace_incomplete),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -174,6 +178,7 @@ fun RunDetailScreen(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         val copyFailed = stringResource(R.string.run_copy_failed)
+        val copyTooLarge = stringResource(R.string.run_copy_too_large)
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -187,8 +192,13 @@ fun RunDetailScreen(
             OutlinedButton(
                 onClick = {
                     try {
+                        val json = RunRecordJson.forClipboardIfSmall(record)
+                        if (json == null) {
+                            Toast.makeText(context, copyTooLarge, Toast.LENGTH_LONG).show()
+                            return@OutlinedButton
+                        }
                         val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        val clip = ClipData.newPlainText(null, RunRecordJson.forClipboard(record))
+                        val clip = ClipData.newPlainText(null, json)
                         if (Build.VERSION.SDK_INT >= 33) {
                             clip.description.extras = PersistableBundle().apply {
                                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
@@ -208,18 +218,17 @@ fun RunDetailScreen(
 }
 
 @Composable
-private fun durationText(millis: Long): String = if (millis < 1_000) {
-    stringResource(R.string.run_detail_duration_millis, millis)
-} else {
+private fun durationText(millis: Long): String =
     stringResource(R.string.run_detail_duration, "%.1f".format(Locale.KOREAN, millis / 1000.0))
-}
 
 @Composable
 fun RunHistoryScreen(
     name: String,
-    records: List<RunRecord>,
+    records: List<RunSummary>,
+    canLoadMore: Boolean,
+    onLoadMore: () -> Unit,
     onBack: () -> Unit,
-    onOpen: (RunRecord) -> Unit,
+    onOpen: (RunSummary) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -239,26 +248,14 @@ fun RunHistoryScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             ) }
         }
-        items(records.sortedByDescending { it.endedAt }, key = { it.id }) { record ->
+        items(records, key = { it.id }) { record ->
             DalkakCard(Modifier.clickable { onOpen(record) }) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        runIcon(record.status),
-                        contentDescription = null,
-                        tint = runColor(record.status),
-                        modifier = Modifier.padding(end = 8.dp).size(24.dp),
-                    )
-                    Text(runStatusText(record.status), style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        relativeRunTimeText(record.endedAt),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
-                }
-                record.summary().failureReason?.let {
-                    Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                RunLine(record)
+            }
+        }
+        if (canLoadMore) item(key = "more") {
+            TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.run_history_load_more))
             }
         }
     }
@@ -354,7 +351,8 @@ private fun StepCard(runId: String, index: Int, step: PresentedStep) {
         }
         if (showInput) RecordFields(item, input = true)
         if (showOutput) RecordFields(item, input = false)
-        if (hasTruncation(item.input) || hasTruncation(item.output) ||
+        if ((item.typeId == "http.request" && item.output["truncated"] == true) ||
+            hasTruncation(item.input) || hasTruncation(item.output) ||
             hasTruncation(item.errorMessage) || item.attemptErrors.any(::hasTruncation)
         ) {
             Text(stringResource(R.string.run_step_truncation), style = MaterialTheme.typography.bodySmall)
