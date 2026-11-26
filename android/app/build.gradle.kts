@@ -13,6 +13,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "app.dalkak.M2bInstrumentation"
     }
 
     flavorDimensions += "dist"
@@ -32,6 +33,7 @@ android {
 
 dependencies {
     implementation(project(":engine"))
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))
     implementation("androidx.compose.ui:ui")
@@ -40,4 +42,5 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.9.8")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
 }

@@ -41,6 +41,9 @@ object DalkakIcons {
     val Funnel by lazy { icon("Funnel", "M4 5h16l-6 7.5V19l-4 2v-8.5z") }
     val Arrow by lazy { icon("Arrow", "M5 12h13M13 6l6 6-6 6") }
     val Plus by lazy { icon("Plus", "M12 5v14M5 12h14") }
+    val Check by lazy { icon("Check", "M5 12l4 4L19 6") }
+    val Failure by lazy { icon("Failure", "M7 7l10 10M17 7L7 17") }
+    val Minus by lazy { icon("Minus", "M6 12h12") }
     val Chevron by lazy { icon("Chevron", "M9 6l6 6-6 6") }
     val Sun by lazy {
         icon(

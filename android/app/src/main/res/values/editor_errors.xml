@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="editor_yaml_flow_list">대괄호 목록에서 쉼표(,) 또는 닫는 대괄호(])가 필요해요.</string>
+    <string name="editor_yaml_flow_map">중괄호 맵에서 쉼표(,) 또는 닫는 중괄호(})가 필요해요.</string>
+    <string name="editor_yaml_missing_colon">키 뒤에 콜론(:)을 입력해 주세요.</string>
+    <string name="editor_yaml_mapping_value">들여쓰기와 콜론(:)을 확인해 주세요.</string>
+    <string name="editor_yaml_indentation">들여쓰기를 확인해 주세요.</string>
+    <string name="editor_yaml_unclosed">닫지 않은 부분이 있어요.</string>
+    <string name="editor_yaml_missing_value">값이나 목록 항목을 입력해 주세요.</string>
+</resources>
