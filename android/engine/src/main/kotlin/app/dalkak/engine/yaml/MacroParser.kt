@@ -37,13 +37,13 @@ private const val SYNTAX_LEAD_IN = "YAML 문법을 확인하세요"
  * be a secret variable's default. Line and column still say where the problem is.
  */
 private val FIXED_SYNTAX_PROBLEMS = listOf(
-    Regex("""expected ',' or '[\]}]', but got (<[a-z -]+>|[:,?\[\]{}-])"""),
-    Regex("""expected <[a-z -]+>, but found '(<[a-z -]+>|[:,?\[\]{}-])'"""),
-    Regex("""could not find expected ':'"""),
-    Regex("""mapping values are not allowed here"""),
-    Regex("""found unexpected end of stream"""),
-    Regex("""did not find expected key"""),
-    Regex("""expected the node content, but found '(<[a-z -]+>|[:,?\[\]{}-])'"""),
+    Regex("expected ',' or '[\\]\\}]', but got (<[a-z -]+>|[:,?\\[\\]\\{\\}-])"),
+    Regex("expected <[a-z -]+>, but found '(<[a-z -]+>|[:,?\\[\\]\\{\\}-])'"),
+    Regex("could not find expected ':'"),
+    Regex("mapping values are not allowed here"),
+    Regex("found unexpected end of stream"),
+    Regex("did not find expected key"),
+    Regex("expected the node content, but found '(<[a-z -]+>|[:,?\\[\\]\\{\\}-])'"),
 )
 
 internal fun syntaxMessage(problem: String?): String =
