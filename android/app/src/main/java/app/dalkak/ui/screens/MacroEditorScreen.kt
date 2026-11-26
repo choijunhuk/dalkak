@@ -73,6 +73,7 @@ import app.dalkak.ui.editor.JumpRequest
 import app.dalkak.ui.editor.MacroRef
 import app.dalkak.BuildConfig
 import app.dalkak.ui.editor.BlockEditResult
+import app.dalkak.ui.editor.RejectReason
 import app.dalkak.ui.editor.applyBlockEdit
 import app.dalkak.ui.editor.buildVariantOf
 import app.dalkak.ui.editor.commentsMayBeLost
@@ -91,6 +92,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class PendingEdit(
+    val change: (MacroDoc) -> MacroDoc?,
+    val after: () -> Unit,
+    val rejected: (RejectReason) -> Unit,
+)
 
 internal data class CheckedYaml(val parsed: ParseResult, val issues: List<ValidationIssue>)
 
@@ -170,7 +177,7 @@ fun MacroEditorScreen(
     var parsed by remember { mutableStateOf(initialChecked.parsed) }
     var validating by remember { mutableStateOf(false) }
     var commentsAcknowledged by rememberSaveable { mutableStateOf(false) }
-    var pendingEdit by remember { mutableStateOf<Pair<(MacroDoc) -> MacroDoc?, () -> Unit>?>(null) }
+    var pendingEdit by remember { mutableStateOf<PendingEdit?>(null) }
     var addPrompted by rememberSaveable { mutableStateOf(false) }
     var previousText by remember { mutableStateOf<String?>(null) }
     var confirmDuplicate by remember { mutableStateOf(false) }
@@ -247,12 +254,13 @@ fun MacroEditorScreen(
 
     // Block edits rewrite the text in canonical form, so the code tab and the block tab see one text.
     // The edit is applied to the text as it is now, not to the last parse, which can lag a code edit.
-    fun commitBlockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit) {
+    // An edit that is not applied leaves the text as it is; the block editor tells the user why.
+    fun commitBlockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit, rejected: (RejectReason) -> Unit) {
         val text = when (val result = applyBlockEdit(editor.text, change)) {
             is BlockEditResult.Applied -> result.text
             is BlockEditResult.Rejected -> {
-                saveError = result.message ?: saveFailedText
                 recheck(editor.text)
+                rejected(result.reason)
                 return
             }
         }
@@ -264,9 +272,9 @@ fun MacroEditorScreen(
         after()
     }
 
-    fun blockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit) {
-        if (!commentsAcknowledged && commentsMayBeLost(editor.text)) pendingEdit = change to after
-        else commitBlockEdit(change, after)
+    fun blockEdit(change: (MacroDoc) -> MacroDoc?, after: () -> Unit, rejected: (RejectReason) -> Unit) {
+        if (!commentsAcknowledged && commentsMayBeLost(editor.text)) pendingEdit = PendingEdit(change, after, rejected)
+        else commitBlockEdit(change, after, rejected)
     }
 
     fun undoBlockEdit() {
@@ -506,13 +514,13 @@ fun MacroEditorScreen(
             dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text(stringResource(R.string.editor_cancel)) } },
         )
     }
-    pendingEdit?.let { (next, after) ->
+    pendingEdit?.let { (next, after, rejected) ->
         AlertDialog(
             onDismissRequest = { pendingEdit = null },
             title = { Text(stringResource(R.string.editor_comments_title)) },
             text = { Text(stringResource(R.string.editor_comments_body)) },
             confirmButton = {
-                TextButton(onClick = { pendingEdit = null; commentsAcknowledged = true; commitBlockEdit(next, after) }) {
+                TextButton(onClick = { pendingEdit = null; commentsAcknowledged = true; commitBlockEdit(next, after, rejected) }) {
                     Text(stringResource(R.string.editor_comments_continue))
                 }
             },

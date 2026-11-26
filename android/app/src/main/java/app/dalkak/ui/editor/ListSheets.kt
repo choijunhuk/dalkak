@@ -32,17 +32,21 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
 import app.dalkak.engine.model.VarDecl
+import app.dalkak.engine.validate.Severity
 import app.dalkak.engine.validate.ValidationIssue
 import app.dalkak.ui.icons.DalkakIcons
 
 /** One row of the variables sheet while it is open. [key] keeps the row's text boxes stable. */
-private class VarDraft(val key: Int, name: String, type: String, defaultText: String, secret: Boolean) {
+private class VarDraft(val key: Int, name: String, type: String, defaultText: String, secret: Boolean, emptyDefault: Boolean = false) {
     var name by mutableStateOf(name)
     var type by mutableStateOf(type)
     var defaultText by mutableStateOf(defaultText)
     var secret by mutableStateOf(secret)
 
-    fun parsedDefault(): FieldValue = parseVariableDefault(type, defaultText)
+    /** The file says `default: ""` and the box has not been touched, so `""` is kept rather than read as "no default". */
+    var emptyDefault by mutableStateOf(emptyDefault)
+
+    fun parsedDefault(): FieldValue = parseVariableDefault(type, defaultText, emptyIsValue = emptyDefault)
     fun toDecl(): VarDecl = VarDecl(name.trim(), type, (parsedDefault() as? FieldValue.Value)?.value, secret && type == "string")
 }
 
@@ -60,12 +64,14 @@ fun VariablesSheet(
     val drafts = remember {
         mutableStateListOf<VarDraft>().apply {
             initial.forEachIndexed { index, v ->
-                add(VarDraft(index, v.name, v.type, if (v.type == "string") plainText(v.default) else fragmentText(v.default), v.secret))
+                add(VarDraft(index, v.name, v.type, if (v.type == "string") plainText(v.default) else fragmentText(v.default), v.secret,
+                    emptyDefault = hasEmptyStringDefault(v)))
             }
         }
     }
     val decls = drafts.map { it.toDecl() }
     val issues = remember(decls) { validate(decls) }
+    val blockText = rememberBlockText()
     val duplicates = duplicateNames(drafts.map { it.name })
     val blocked = drafts.any { it.name.isBlank() || it.parsedDefault() is FieldValue.Invalid } || duplicates.isNotEmpty()
     asking?.let { draft ->
@@ -85,12 +91,14 @@ fun VariablesSheet(
         onDismiss = onDismiss,
         onApply = { onApply(decls, variableRenames(initial, drafts.map { it.key.takeIf { k -> k < initial.size } to it.name })) },
         applyEnabled = !blocked,
+        hasErrors = issues.any { it.severity == Severity.ERROR && ownerKey(it.path) == "vars" },
     ) {
         Text(stringResource(R.string.variables_intro), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (drafts.isEmpty()) Text(stringResource(R.string.variables_empty), style = MaterialTheme.typography.bodyLarge)
-        drafts.forEachIndexed { index, draft ->
+        drafts.forEachIndexed { index, draft -> androidx.compose.runtime.key(draft.key) {
             val own = issues.filter { it.path == "vars.${draft.name}" || it.path.startsWith("vars.${draft.name}.") }
+                .map { it.forBlocks(null, blockText) }
             Card(
                 shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -129,12 +137,14 @@ fun VariablesSheet(
                                 draft.type = type
                                 if (type != "string") draft.secret = false
                                 draft.defaultText = ""
+                                draft.emptyDefault = false
                             }
                         },
                     )
                     val parsed = draft.parsedDefault()
                     val defaultError = (parsed as? FieldValue.Invalid)?.message?.let { stringResource(it) }
-                    if (draft.type == "boolean") {
+                    // A secret hides its value whatever the declared type, so a wrongly declared one cannot show it.
+                    if (defaultInputFor(draft.type, draft.secret) == DefaultInput.Choice) {
                         SelectField(
                             label = stringResource(R.string.variable_default),
                             options = listOf("true" to "true", "false" to "false"),
@@ -147,7 +157,7 @@ fun VariablesSheet(
                             TemplateTextField(
                                 label = stringResource(R.string.variable_default),
                                 text = draft.defaultText,
-                                onTextChange = { draft.defaultText = it },
+                                onTextChange = { draft.defaultText = it; draft.emptyDefault = false },
                                 masked = draft.secret,
                                 mono = draft.type == "map" || draft.type == "list",
                                 minLines = if (draft.type == "map" || draft.type == "list") 2 else 1,
@@ -164,7 +174,7 @@ fun VariablesSheet(
                     IssueLines(own)
                 }
             }
-        }
+        } }
         TextButton(
             onClick = { drafts.add(VarDraft(nextKey++, "", "string", "", false)) },
             modifier = Modifier.heightIn(min = 48.dp),

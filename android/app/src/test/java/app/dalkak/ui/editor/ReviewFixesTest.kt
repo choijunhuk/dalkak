@@ -14,7 +14,6 @@ import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.MacroWriter
 import app.dalkak.engine.yaml.ParseResult
-import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -40,16 +39,24 @@ class ReviewFixesTest {
     // 2
     @Test
     fun codeEditsSurviveABlockEditMadeFromAnOlderParse() {
-        val stale = parse(macroText())
-        val typedInCode = macroText(name = "Typed in code")
-        val result = applyBlockEdit(typedInCode) { it.addCondition(Condition("power.is_charging")) }
+        // The sheet was opened on this parse ...
+        val stale = parse(macroText(extra = "if:\n  - power.is_charging: {}\n"))
+        // ... then the code tab changed the name and the text, before the sheet's apply.
+        val typedInCode = macroText(name = "Typed in code", extra = "if:\n  - power.is_charging: {}\n")
+        // The change is the one the sheet builds, applied through the function the screen calls.
+        val change = applyItemParams(ItemId.TriggerAt(0), mapOf("source" to "widget"), null)
+        assertEquals("manual", stale.triggers[0].typeId)
+        val result = applyBlockEdit(typedInCode, change)
         assertTrue(result is BlockEditResult.Applied)
-        val text = (result as BlockEditResult.Applied).text
-        assertEquals("Typed in code", parse(text).metadata.name)
-        assertEquals(1, parse(text).conditions.size)
+        val applied = parse((result as BlockEditResult.Applied).text)
+        assertEquals("Typed in code", applied.metadata.name)
+        assertEquals("widget", applied.triggers[0].parameters["source"])
+        assertEquals(1, applied.conditions.size)
         assertEquals("Sample", stale.metadata.name)
-        assertTrue(applyBlockEdit("not: [valid", { it }) is BlockEditResult.Rejected)
-        assertTrue(applyBlockEdit(typedInCode) { null } is BlockEditResult.Rejected)
+        assertTrue(applyBlockEdit("not: [valid", change) is BlockEditResult.Rejected)
+        // The target is gone from the text the code tab left: nothing is applied.
+        val gone = applyBlockEdit(typedInCode, applyItemParams(ItemId.ConditionAt(3), emptyMap(), null))
+        assertEquals(RejectReason.EditNoLongerFits, (gone as BlockEditResult.Rejected).reason)
     }
 
     // 3
@@ -73,8 +80,10 @@ class ReviewFixesTest {
     // 5
     @Test
     fun commentWarningIsConservative() {
-        val quoted = macroText(steps = "  - log: {message: \"a # b\"}\n")
-        assertFalse(commentsMayBeLost(quoted))
+        // A `#` inside a value in a text that is already canonical is not a comment.
+        val canonical = MacroWriter().write(parse(macroText(steps = "  - log: {message: \"a # b\"}\n")))
+        assertTrue("#" in canonical)
+        assertFalse(commentsMayBeLost(canonical))
         assertFalse(commentsMayBeLost(macroText()))
         assertTrue(commentsMayBeLost(macroText() + "# note\n"))
         assertTrue(commentsMayBeLost(macroText().replace("hi}", "hi} # trailing")))
@@ -175,10 +184,8 @@ class ReviewFixesTest {
         val doc = parse(macroText(steps = "  - http.request: {method: GET}\n"))
         val issue = MacroValidator.validate(doc).first { it.path == "do[0].url" }
         assertEquals("필수 파라미터가 없습니다: url", issue.message)
-        val shown = listOf(issue).forBlocks(doc).single()
-        assertEquals("필수 입력이 비어 있어요: 요청 URL", shown.message)
-        assertFalse("url" in shown.message.replace("URL", ""))
-        assertEquals("요청 URL의 타입이 string과 맞지 않습니다.", blockIssueMessage("url의 타입이 string과 맞지 않습니다.", "url", "요청 URL"))
+        assertEquals(app.dalkak.engine.validate.IssueCode.PARAM_REQUIRED, issue.code)
+        assertEquals(BlockText(R.string.block_issue_required, listOf("요청 URL")), blockIssueText(issue, doc.definitionAt("do[0]")))
         assertNotNull(doc.definitionAt("do[0]"))
         assertEquals("manual", doc.definitionAt("when[0]")?.id)
         assertNull(doc.definitionAt("do[5]"))
@@ -193,21 +200,12 @@ class ReviewFixesTest {
 
     // 16
     @Test
-    fun runnableSetsMatchTheHandlerCode() {
-        fun literals(path: String, from: String, to: String): Set<String> {
-            val text = File(path).readText().substringAfter(from).substringBefore(to)
-            return Regex("^\\s+((?:\"[a-z_.]+\"(?:,\\s*)?)+)\\s*->", RegexOption.MULTILINE).findAll(text)
-                .flatMap { Regex("\"([a-z_.]+)\"").findAll(it.groupValues[1]).map { m -> m.groupValues[1] } }.toSet()
-        }
-        assertEquals(
-            app.dalkak.actions.ANDROID_ACTION_IDS,
-            literals("src/main/java/app/dalkak/actions/AndroidActions.kt", "override suspend fun execute", "else -> throw"),
-        )
-        assertEquals(
-            app.dalkak.actions.ANDROID_CONDITION_IDS,
-            literals("src/main/java/app/dalkak/actions/AndroidConditions.kt", "override suspend fun matches", "else -> throw"),
-        )
-        // Everything the editor calls runnable is either a platform handler id or an engine built-in.
+    fun runnableSetsAreTheHandlerTablesPlusBuiltIns() {
+        // The id sets are the keys of the tables the handlers dispatch on (actions/Android*.kt), so
+        // they cannot list an id the handler has no branch for.
+        assertEquals(setOf("notify", "http.request"), app.dalkak.actions.ANDROID_ACTION_IDS)
+        assertEquals(setOf("battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week"),
+            app.dalkak.actions.ANDROID_CONDITION_IDS)
         val runnable = Registry.definitions.filter { it.runsToday() }
         assertEquals(
             app.dalkak.actions.ANDROID_ACTION_IDS + app.dalkak.engine.run.BuiltIns.actions,

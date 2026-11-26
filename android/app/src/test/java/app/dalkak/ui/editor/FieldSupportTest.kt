@@ -85,7 +85,8 @@ class FieldSupportTest {
         val atLast = availableRefs(doc, StepRef(StepList(Root.DO), 2)).map { it.template }
         assertTrue("{{vars.token}}" in atLast)
         assertTrue("{{res.status}}" in atLast && "{{res.body}}" in atLast)
-        assertTrue("{{inner.message}}" in atLast)
+        // `inner` is set in the then branch only; the validator rejects a reference to it after the `if`.
+        assertFalse("{{inner.message}}" in atLast)
         assertFalse("{{after.message}}" in atLast)
         assertTrue("{{macro.name}}" in atLast)
         assertFalse("{{error.message}}" in atLast)

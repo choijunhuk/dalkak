@@ -1,10 +1,19 @@
 package app.dalkak.ui.editor
 
+import androidx.annotation.StringRes
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalResources
+import app.dalkak.R
+
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.registry.Definition
+import app.dalkak.engine.registry.ParameterSpec
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.model.MAX_REPEAT
+import app.dalkak.engine.model.MAX_RETRIES
+import app.dalkak.engine.validate.IssueCode
 import app.dalkak.engine.validate.ValidationIssue
 
 private val ITEM = Regex("^(when|if|do|on_error)\\[([0-9]+)\\]((?:\\.(?:then|else|do)\\[[0-9]+\\])*)$")
@@ -27,25 +36,99 @@ fun MacroDoc.definitionAt(itemPath: String): Definition? {
     }
 }
 
+/** A string resource that is itself an argument of another message (a type's Korean name). */
+data class ResArg(@param:StringRes val id: Int)
+
+/** A block-tab message: a string resource and its arguments (plain values or [ResArg]). */
+data class BlockText(@param:StringRes val id: Int, val args: List<Any> = emptyList())
+
+/** Turns a [BlockText] into text. Used by the block tab; the code tab shows the engine's own message. */
+@Composable
+fun rememberBlockText(): (BlockText) -> String {
+    val resources = LocalResources.current
+    return { text ->
+        resources.getString(text.id, *text.args.map { if (it is ResArg) resources.getString(it.id) else it }.toTypedArray())
+    }
+}
+
+private fun typeName(type: String): ResArg? = when (type.lowercase()) {
+    "string" -> R.string.type_string
+    "integer" -> R.string.type_integer
+    "number" -> R.string.type_number
+    "boolean" -> R.string.type_boolean
+    "map" -> R.string.type_map
+    "list" -> R.string.type_list
+    "duration" -> R.string.type_duration
+    "any" -> R.string.type_any
+    else -> null
+}?.let(::ResArg)
+
+private fun variableNameOf(path: String): String = path.removePrefix("vars.").substringBefore('.')
+
 /**
- * Message with the parameter's Korean form name in place of its internal name. The block tab shows
- * this; the code tab keeps the internal name because that is what the YAML uses.
+ * The block tab's wording for [issue], chosen by the issue's code and path, never by reading the
+ * engine's message. Null for a code the block tab has no wording for; the engine message is then
+ * shown as it is. Terms follow DESIGN.md 2: 언제 / 조건 / 실행 / 실패 시.
  */
-fun blockIssueMessage(message: String, internalName: String, label: String): String = when {
-    message == "필수 파라미터가 없습니다: $internalName" -> "필수 입력이 비어 있어요: $label"
-    message.startsWith(internalName) && message.getOrNull(internalName.length) in setOf('의', '은') ->
-        label + message.substring(internalName.length)
-    else -> message
-}
-
-/** [issue] for the block tab: the parameter name in its message becomes the form's name. */
-fun ValidationIssue.forBlocks(itemPath: String, definition: Definition?): ValidationIssue {
-    val field = fieldOf(itemPath, path) ?: return this
-    val spec = definition?.parameters?.firstOrNull { it.name == field } ?: return this
-    return copy(message = blockIssueMessage(message, field, spec.description))
-}
-
-fun List<ValidationIssue>.forBlocks(doc: MacroDoc): List<ValidationIssue> = map { issue ->
+fun blockIssueText(issue: ValidationIssue, definition: Definition?): BlockText? {
     val owner = ownerKey(issue.path)
-    issue.forBlocks(owner, doc.definitionAt(owner))
+    val field = fieldOf(owner, issue.path)
+    val spec = definition?.parameters?.firstOrNull { it.name == field }
+    fun typed(id: Int, type: String?) = type?.let(::typeName)?.let { BlockText(id, listOf(it)) }
+    return when (issue.code) {
+        IssueCode.WHEN_EMPTY -> BlockText(R.string.block_issue_when_empty)
+        IssueCode.DO_EMPTY -> BlockText(R.string.block_issue_do_empty)
+        IssueCode.NAME_EMPTY -> BlockText(R.string.block_issue_name_empty)
+        IssueCode.VERSION_EMPTY -> BlockText(R.string.block_issue_version_empty)
+        IssueCode.ID_INVALID -> BlockText(R.string.block_issue_id_invalid)
+        IssueCode.ID_TOO_LONG -> BlockText(R.string.block_issue_id_too_long)
+        IssueCode.FORMAT_VERSION -> BlockText(R.string.block_issue_format_version)
+        IssueCode.REPEAT_COUNT_OR_WHILE -> BlockText(R.string.block_issue_repeat_either)
+        IssueCode.REPEAT_TIMES_RANGE -> BlockText(R.string.block_issue_repeat_range, listOf(MAX_REPEAT))
+        IssueCode.VARIABLE_DUPLICATE -> BlockText(R.string.block_issue_variable_duplicate, listOf(variableNameOf(issue.path)))
+        IssueCode.VARIABLE_NAME_INVALID -> BlockText(R.string.block_issue_variable_name)
+        IssueCode.VARIABLE_TYPE_UNSUPPORTED -> BlockText(R.string.block_issue_variable_type, listOf(issue.detail.orEmpty()))
+        IssueCode.VARIABLE_DEFAULT_MISMATCH -> typed(R.string.block_issue_variable_default, issue.detail)
+        IssueCode.VAR_SET_VALUE_MISMATCH -> typed(R.string.block_issue_variable_value, issue.detail)
+        IssueCode.VARIABLE_SECRET_NOT_STRING -> BlockText(R.string.block_issue_variable_secret)
+        IssueCode.RETRY_MAX_RANGE -> BlockText(R.string.block_issue_retry_max, listOf(MAX_RETRIES))
+        IssueCode.RETRY_BACKOFF_RANGE -> BlockText(R.string.block_issue_retry_backoff)
+        IssueCode.SAVE_AS_CLASH -> BlockText(R.string.block_issue_save_as_clash, listOf(issue.detail.orEmpty()))
+        IssueCode.SAVE_AS_INVALID -> BlockText(R.string.block_issue_save_as_invalid)
+        IssueCode.CREDENTIAL_UNPROTECTED -> BlockText(R.string.block_issue_credential)
+        IssueCode.DURATION_INVALID -> BlockText(R.string.block_issue_duration)
+        IssueCode.EXPRESSION_INVALID -> BlockText(R.string.block_issue_expression)
+        IssueCode.TEMPLATE_INVALID -> BlockText(R.string.block_issue_template)
+        IssueCode.REF_UNDEFINED_SAVE_AS -> BlockText(R.string.block_issue_ref_undefined, listOf(issue.detail.orEmpty()))
+        IssueCode.REF_UNKNOWN_FIELD -> BlockText(R.string.block_issue_ref_field, listOf(issue.detail.orEmpty()))
+        IssueCode.REF_FIELD_NEEDED -> BlockText(R.string.block_issue_ref_needs_field, listOf(issue.detail.orEmpty()))
+        IssueCode.UNKNOWN_ITEM_TYPE -> BlockText(R.string.block_issue_unknown_item, listOf(issue.detail.orEmpty()))
+        IssueCode.PARAM_REQUIRED -> spec?.let { BlockText(R.string.block_issue_required, listOf(it.description)) }
+        IssueCode.PARAM_TYPE -> spec?.let { s -> typeName(issue.detail.orEmpty())?.let { BlockText(R.string.block_issue_param_type, listOf(s.description, it)) } }
+        IssueCode.PARAM_ELEMENTS -> spec?.let { BlockText(R.string.block_issue_param_elements, listOf(it.description)) }
+        IssueCode.PARAM_CONSTRAINT -> spec?.let { constraintText(it) }
+        IssueCode.PARAM_UNKNOWN -> BlockText(R.string.block_issue_param_unknown, listOf(field.orEmpty()))
+        else -> null
+    }
+}
+
+private fun constraintText(spec: ParameterSpec): BlockText? {
+    val label = spec.description
+    return when {
+        spec.allowedValues != null || spec.token -> BlockText(R.string.block_issue_pick, listOf(label))
+        spec.minimum != null && spec.maximum != null -> BlockText(R.string.block_issue_range, listOf(label, spec.minimum!!, spec.maximum!!))
+        spec.minimum != null -> BlockText(R.string.block_issue_min, listOf(label, spec.minimum!!))
+        spec.maximum != null -> BlockText(R.string.block_issue_max, listOf(label, spec.maximum!!))
+        spec.positiveDuration -> BlockText(R.string.block_issue_positive_duration, listOf(label))
+        spec.clockTime -> BlockText(R.string.block_issue_clock, listOf(label))
+        else -> null
+    }
+}
+
+/** [this] for the block tab: the engine's message is replaced when the block tab has its own wording. */
+fun ValidationIssue.forBlocks(definition: Definition?, text: (BlockText) -> String): ValidationIssue =
+    blockIssueText(this, definition)?.let { copy(message = text(it)) } ?: this
+
+fun List<ValidationIssue>.forBlocks(doc: MacroDoc, text: (BlockText) -> String): List<ValidationIssue> = map { issue ->
+    issue.forBlocks(doc.definitionAt(ownerKey(issue.path)), text)
 }

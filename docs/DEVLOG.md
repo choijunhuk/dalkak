@@ -120,3 +120,23 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - `runsToday`의 기준 목록은 핸들러 파일의 `ANDROID_ACTION_IDS`/`ANDROID_CONDITION_IDS`와 엔진 `BuiltIns`다. `ReviewFixesTest.runnableSetsMatchTheHandlerCode`가 핸들러의 `when` 분기와 이 목록이 같은지 소스에서 확인한다. 엔진 `builtInIdsNeverReachThePlatformHandlers`가 내장 id가 핸들러로 가지 않음을 확인한다.
 - 이름 시트의 id는 앱이 만든 값(`macro-...`, 이름에서 만든 id와 `-2` 같은 접미사)일 때만 이름을 따라 바뀐다(`followsName`). 코드 탭에서 직접 쓴 id는 그대로 두고 시트에 그 사실을 표시한다. 저장소는 이미 같은 id의 새 매크로 저장을 거부한다(`MacroStoreTest`에 파일이 그대로인지 확인하는 테스트 추가).
 - 삭제 알림은 알림마다 번호(`stamp`)를 붙여 연속 삭제에서도 6초가 새로 시작된다. 알림은 `liveRegion`, `MetaCard`·`VariablesCard`는 `Role.Button`을 가진다(화면 전용이라 테스트 없음).
+
+### M2c 2차 리뷰 반영 (2026-11-27)
+
+- 주석 경고(`commentsMayBeLost`): `#` 개수 비교를 철회했다. `"\x23"` 같은 이스케이프나 YAML 별칭 확장은 `#`이 풀려 개수가 같아져 주석이 경고 없이 사라졌다. 새 규칙은 텍스트에 `#`이 하나라도 있고 그 텍스트가 자기 정규 형식(`MacroWriter().write(parse(text))`)과 글자 단위로 다르면 경고, `#`이 없거나 이미 정규 형식이면 경고 없음, 파싱이 안 되면 경고. 값 안의 `#` 때문에 한 번 더 경고하는 것은 허용한다. 이전 `commentWarningIsConservative`의 `"a # b"` 값이 든 비정규 텍스트는 이제 경고가 맞아서(정규 형식이 아니므로) 기대값을 "정규 형식으로 바꾼 같은 텍스트는 경고 없음"으로 바꿨다. 기대를 결과에 맞춘 것이 아니라 새 규칙의 정의에서 나온 변경이다.
+- 변수 이름 변경·사용 횟수는 참조 문법을 엔진만 알도록 엔진으로 옮겼다(`engine/model/VariableRefs.kt`). 템플릿 문자열은 `Templates.mapReferences`, 조건식(`if.cond`, `repeat.while`, `expr` 조건의 `cond`)은 `Expressions.mapReferences`(토크나이저의 `ref` 토큰만 고침)로 읽는다. 따옴표 안 글자, 변수 기본값, `vars.old2`·`vars.old-foo` 같은 다른 이름은 건드리지 않는다. `var.set`·`var.equals`의 `name`은 `{{`가 없으면 변수 이름 그대로, 있으면 템플릿으로 읽는다. 문법이 틀린 템플릿·조건식은 그대로 둔다(검증기가 오류로 보여 준다). 앱의 `VariableRefs.kt`는 엔진 함수를 부르기만 한다.
+- 블록 편집(`applyBlockEdit`)은 쓴 텍스트를 다시 파싱해 성공하고 모델이 같을 때만 `Applied`다. 아니면 현재 텍스트를 그대로 두고 `Rejected(이유)`를 돌려준다. 화면은 저장 실패 문구 대신 블록 탭의 알림 카드로 이유를 알리고, 설정 시트는 닫지 않은 채 같은 문구를 시트 아래에 보여 준다(입력 유지). 시트는 적용이 성공한 뒤에만 닫힌다. 주석 경고에서 "취소"를 눌러도 시트가 그대로 남는다.
+- 비밀 변수의 기본값 입력은 타입보다 먼저 `secret`으로 분기한다(`defaultInputFor`): 비밀이면 어떤 타입이든 가려진 입력 칸이다. 오류 문구에는 값이 들어가지 않는다.
+- (엔진) `MacroParser.parseValue`도 문서와 같이 정규 형식으로 쓸 수 있는 값만 `Success`로 돌려준다. `writeValue`의 호출처는 앱의 `fragmentText` 하나이고, 입력은 이미 파싱된 문서의 값이라 한도를 넘지 않는다.
+- 선택 칸은 시트를 연 때의 값이 아니라 현재 초안(`selectedOf`)을 보여 준다. 같은 실수를 찾았다: 스위치·기간·숫자·다중 선택·키-값 칸은 자기 상태를 가져서 해당 없음. 호출 시트의 선택 칸은 이미 현재 초안에 묶여 있었다.
+- 키-값 줄과 변수 줄은 줄마다 고정 키(`key(id)`)를 가진다. 줄을 지워도 아래 줄이 지운 줄의 입력 상태를 물려받지 않는다.
+- 닫기 판정: 뒤로 가기·바깥 탭·끌기는 바뀌었고 필드가 읽히고 검증 오류가 없을 때만 적용한다(`closeAction`의 `hasErrors`). 검증 오류가 있으면 "계속 편집 / 버리기"를 묻는다. 오류를 보고 일부러 "완료"를 누른 경우는 이전처럼 적용한다(나중에 고치려는 선택으로 본다). 그 항목의 오류만 센다: 바꾸지 않은 시트는 열려 있던 오류가 있어도 그냥 닫힌다. 변수 시트는 `vars` 소속 오류만 센다.
+- 재시도 간격에 잘못된 값이 들어오면 이전의 유효한 값을 유지하고 필드 오류를 보이며(`backoffAfter`) 적용을 막는다. 재시도 횟수를 비우면 이 오류도 지운다.
+- 목록·맵 칸은 선언된 모양을 강제한다(`parseField`). 정확한 `{{…}}` 참조는 그대로 허용한다(검증기와 같다). 조각 맵(`parseMapFragment`)은 빈 키를 거부한다(중첩된 맵 포함). 변수의 map·list 기본값은 참조 없이 모양만 강제한다.
+- "변수 넣기"는 커서가 따옴표 친 스칼라 안인지 앞에서부터 읽어 판단한다(`insideQuotedScalar`): 값이 시작하는 자리의 따옴표만 따옴표로 보고, 큰따옴표의 `\` 이스케이프와 작은따옴표의 `''`를 처리한다.
+- 참조 후보는 엔진의 `MacroValidator.availableOutputs(doc, 단계경로)`를 그대로 쓴다(검증기가 그 지점에서 쓸 수 있다고 보는 이름). `if`의 한 가지에서만 `save_as`한 이름은 그 뒤 단계의 후보가 아니다. `FieldSupportTest.referencesListVariablesEarlierResultsAndBuiltIns`의 `{{inner.message}}` 단언을 "후보에 있다"에서 "없다"로 뒤집었다. 이유: 이전 단언이 검증 오류가 나는 후보를 고정하고 있었다(양쪽 가지에서 설정한 이름은 후보에 나오는 것을 `SecondReviewFixesTest.referenceCandidatesFollowTheValidator`가 확인한다).
+- 블록 탭 오류 문구는 엔진 `ValidationIssue`의 `code`(`IssueCode`)와 경로로 만든다(`blockIssueText`). 문구는 `strings.xml`(`block_issue_*`, `type_*`)에 있고 메시지 글자를 비교하지 않는다. 코드가 없거나 블록 탭 문구가 없는 코드는 엔진 문구가 그대로 나온다(의도). 코드 탭 문구는 그대로다. `version`은 블록 탭에 고칠 곳이 없어 이름·설명 시트에 입력을 넣지 않고 "코드 탭에서 고쳐 주세요"를 붙였다(버전을 비우는 일은 코드 탭에서만 생긴다).
+- 변수 기본값 `""`: 파일에 `default: ""`가 있고 그 칸을 건드리지 않았으면 `""`를 그대로 돌려준다(`hasEmptyStringDefault`). 칸에 글자를 쓰거나 타입을 바꾸면 이후 빈 칸은 "기본값 없음"이다. 빈 문자열을 새로 지정하는 입력은 두지 않았다(필요하면 코드 탭).
+- "실행 가능한 항목" 목록은 핸들러가 쓰는 표에서 나온다: 앱의 `AndroidActions`/`AndroidConditions`는 id → 처리 함수 맵 하나에서 `ANDROID_*_IDS`와 분기를 모두 얻는다. 엔진은 `BuiltInAction`/`BuiltInCondition` enum에 대한 완전한 `when`이 분기이고 `BuiltIns`가 그 enum에서 나온다. 소스를 정규식으로 읽는 테스트는 없앴다. 목록에 없는 id를 핸들러가 받으면 `ActionFailure`다.
+- (엔진) 값이 빈 문자열인 파라미터도 문장에서 "(설명)"으로 바뀐다(`기록 남기기: "(남길 메시지)"`).
+- `ReviewFixesTest`의 "코드 수정 직후 블록 편집" 테스트는 설정 시트가 실제로 만드는 변경(`applyItemParams`)을 `applyBlockEdit`에 넘겨, 시트가 열린 뒤 코드 탭에서 바뀐 텍스트가 유지되는지 본다. 화면이 낡은 파싱 결과를 쓰도록 되돌려도 이 함수 경로는 바뀌지 않으므로 화면 자체의 되돌림은 이 테스트로 잡지 못한다(화면 전용).

@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
+import app.dalkak.engine.model.VarDecl
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.ParameterType
 import app.dalkak.engine.registry.Registry
@@ -45,7 +46,9 @@ fun parseField(type: ParameterType, text: String): FieldValue {
             "false" -> FieldValue.Value(false)
             else -> if (isReference(text)) FieldValue.Value(text.trim()) else FieldValue.Invalid(R.string.field_invalid_boolean)
         }
-        ParameterType.MAP, ParameterType.LIST, ParameterType.ANY -> parseFragment(text)
+        ParameterType.MAP -> parseMapFragment(text, allowReference = true)
+        ParameterType.LIST -> parseListFragment(text, allowReference = true)
+        ParameterType.ANY -> parseFragment(text)
     }
 }
 
@@ -59,9 +62,34 @@ fun parseFragment(text: String): FieldValue {
     }
 }
 
-/** A fragment box that must hold a map (call arguments, headers). Anything else is a field error. */
-fun parseMapFragment(text: String): FieldValue = when (val parsed = parseFragment(text)) {
-    is FieldValue.Value -> if (parsed.value is Map<*, *>) parsed else FieldValue.Invalid(R.string.field_invalid_map)
+/** True when any map in [value], at any depth, has a key with nothing but spaces in it. */
+private fun hasBlankKey(value: Any?): Boolean = when (value) {
+    is Map<*, *> -> value.entries.any { (it.key as? String)?.isBlank() == true || hasBlankKey(it.value) }
+    is List<*> -> value.any(::hasBlankKey)
+    else -> false
+}
+
+/**
+ * A fragment box that must hold a map (call arguments, headers). Anything else is a field error,
+ * as is a map with an empty key. A lone `{{...}}` reference stands for a whole map where the
+ * parameter allows it ([allowReference]).
+ */
+fun parseMapFragment(text: String, allowReference: Boolean = false): FieldValue = when (val parsed = parseFragment(text)) {
+    is FieldValue.Value -> when {
+        parsed.value is Map<*, *> -> if (hasBlankKey(parsed.value)) FieldValue.Invalid(R.string.field_invalid_map_key) else parsed
+        allowReference && parsed.value is String && isReference(parsed.value) -> parsed
+        else -> FieldValue.Invalid(R.string.field_invalid_map)
+    }
+    else -> parsed
+}
+
+/** A fragment box that must hold a list. Same rules as [parseMapFragment]. */
+fun parseListFragment(text: String, allowReference: Boolean = false): FieldValue = when (val parsed = parseFragment(text)) {
+    is FieldValue.Value -> when {
+        parsed.value is List<*> -> if (hasBlankKey(parsed.value)) FieldValue.Invalid(R.string.field_invalid_map_key) else parsed
+        allowReference && parsed.value is String && isReference(parsed.value) -> parsed
+        else -> FieldValue.Invalid(R.string.field_invalid_list)
+    }
     else -> parsed
 }
 
@@ -92,13 +120,38 @@ fun mapFromPairs(pairs: List<Pair<String, String>>): FieldValue {
     return if (map.isEmpty()) FieldValue.Unset else FieldValue.Value(map)
 }
 
-/** Text a "변수 넣기" pick puts in a YAML fragment box: quoted, unless the cursor is already inside quotes. */
-fun fragmentRefInsert(text: String, start: Int, end: Int, template: String): String {
-    val before = text.getOrNull(start - 1)
-    val after = text.getOrNull(end)
-    val inQuotes = before != null && before == after && (before == '"' || before == '\'')
-    return if (inQuotes) template else "\"$template\""
+/**
+ * True when [position] is inside a quoted YAML scalar of [text]. A quote only opens a scalar at the
+ * start of a value (after `[`, `{`, `,`, `:`, `-`, `?` or at the start), so the apostrophe in
+ * `it's` does not. Inside double quotes a backslash escapes the next character; inside single
+ * quotes `''` is a literal quote, not the end.
+ */
+fun insideQuotedScalar(text: String, position: Int): Boolean {
+    var quote: Char? = null
+    var previous: Char? = null
+    var index = 0
+    while (index < position && index < text.length) {
+        val char = text[index]
+        if (quote != null) {
+            if (quote == '"' && char == '\\') { index += 2; continue }
+            if (char == quote) {
+                if (quote == '\'' && index + 1 < position && text[index + 1] == '\'') { index += 2; continue }
+                quote = null
+                previous = char
+            }
+        } else if ((char == '"' || char == '\'') && (previous == null || previous in "[{,:-?")) {
+            quote = char
+        } else if (!char.isWhitespace()) {
+            previous = char
+        }
+        index++
+    }
+    return quote != null
 }
+
+/** Text a "변수 넣기" pick puts in a YAML fragment box: quoted, unless the cursor is already inside a quoted scalar. */
+fun fragmentRefInsert(text: String, start: Int, end: Int, template: String): String =
+    if (insideQuotedScalar(text, start) && insideQuotedScalar(text, end)) template else "\"$template\""
 
 /** Text for a fragment box. Plain words stay plain; anything YAML would read differently is quoted. */
 fun fragmentText(value: Any?): String {
@@ -127,14 +180,42 @@ val DURATION_UNITS = listOf("ms", "s", "m", "h")
 /** Variable types the engine accepts. */
 val VARIABLE_TYPES = listOf("string", "integer", "number", "boolean", "map", "list")
 
-/** Variable default box. Boolean uses a switch, so its text is `true` or `false`. */
-fun parseVariableDefault(type: String, text: String): FieldValue = when (type) {
-    "string" -> if (text.isEmpty()) FieldValue.Unset else FieldValue.Value(text)
+/**
+ * Variable default box. Boolean uses a switch, so its text is `true` or `false`. A string variable
+ * whose default is the empty string (`default: ""`) keeps it as long as nothing was typed
+ * ([emptyIsValue]); an empty box is otherwise "no default".
+ */
+fun parseVariableDefault(type: String, text: String, emptyIsValue: Boolean = false): FieldValue = when (type) {
+    "string" -> if (text.isEmpty()) (if (emptyIsValue) FieldValue.Value("") else FieldValue.Unset) else FieldValue.Value(text)
     "integer" -> parseField(ParameterType.INTEGER, text)
     "number" -> parseField(ParameterType.NUMBER, text)
     "boolean" -> parseField(ParameterType.BOOLEAN, text)
+    "map" -> parseMapFragment(text)
+    "list" -> parseListFragment(text)
     else -> parseFragment(text)
 }
+
+/** A string variable whose default is `""` in the file: the sheet must hand `""` back, not drop it. */
+fun hasEmptyStringDefault(variable: VarDecl): Boolean = variable.type == "string" && variable.default == ""
+
+/** What a secret variable's default box looks like. A secret hides its value whatever the declared type. */
+enum class DefaultInput { Choice, Text, MaskedText }
+
+fun defaultInputFor(type: String, secret: Boolean): DefaultInput = when {
+    secret -> DefaultInput.MaskedText
+    type == "boolean" -> DefaultInput.Choice
+    else -> DefaultInput.Text
+}
+
+/** The backoff after a duration box reports [value]: an invalid entry keeps [previous] and reports the problem. */
+fun backoffAfter(previous: String, value: FieldValue): Pair<String, Int?> = when (value) {
+    FieldValue.Unset -> "0ms" to null
+    is FieldValue.Value -> ((value.value as? String) ?: previous) to null
+    is FieldValue.Invalid -> previous to value.message
+}
+
+/** The option a select box shows: what the draft holds now, not what the sheet opened with. */
+fun selectedOf(draft: Map<String, Any?>, name: String): String? = draft[name] as? String
 
 /** Names offered by the "변수 넣기" menu. [template] is the exact text inserted. */
 data class RefChoice(val group: RefGroup, val label: String, val template: String, val secret: Boolean = false)
@@ -143,37 +224,29 @@ enum class RefGroup { Variable, PreviousStep, Built }
 
 /**
  * References valid at [at] (null for a trigger or condition). Variables are always available.
- * `save_as` names come from steps that run earlier in the same list tree; `on_error` cannot see
- * the `do` steps' names, matching the validator.
+ * `save_as` names come from the engine validator's own rule for that step, so a name set in only
+ * one branch of an `if`, or after a `stop`, is not offered; `on_error` cannot see the `do` steps' names.
  */
 fun availableRefs(doc: MacroDoc, at: StepRef?): List<RefChoice> {
     val refs = mutableListOf<RefChoice>()
     doc.variables.forEach { refs += RefChoice(RefGroup.Variable, it.name, "{{vars.${it.name}}}", it.secret) }
     if (at != null) {
-        val roots = if (at.list.root == Root.DO) doc.steps else doc.onError
-        val limit = at.path
-        fun visit(steps: List<Step>, prefix: String): Boolean {
-            steps.forEachIndexed { index, step ->
-                val path = "$prefix[$index]"
-                if (path == limit) return true
-                if (step is Step.Action) step.options.saveAs?.let { name ->
-                    val fields = when {
-                        step.typeId == "http.request" -> setOf("status", "body")
-                        else -> Registry.find(step.typeId, Kind.ACTION)?.outputFields.orEmpty()
-                    }
-                    if (fields.isEmpty()) refs += RefChoice(RefGroup.PreviousStep, name, "{{$name}}")
-                    else fields.sorted().forEach { refs += RefChoice(RefGroup.PreviousStep, "$name.$it", "{{$name.$it}}") }
-                }
-                val done = when (step) {
-                    is Step.If -> visit(step.thenSteps, "$path.then") || visit(step.elseSteps, "$path.else")
-                    is Step.Repeat -> visit(step.steps, "$path.do")
-                    else -> false
-                }
-                if (done) return true
+        val httpNames = mutableSetOf<String>()
+        fun collect(steps: List<Step>) { steps.forEach { step ->
+            when (step) {
+                is Step.Action -> if (step.typeId == "http.request") step.options.saveAs?.let(httpNames::add)
+                is Step.If -> { collect(step.thenSteps); collect(step.elseSteps) }
+                is Step.Repeat -> collect(step.steps)
+                else -> Unit
             }
-            return false
+        } }
+        collect(doc.steps); collect(doc.onError)
+        MacroValidator.availableOutputs(doc, at.path).orEmpty().forEach { (name, outputFields) ->
+            // The validator accepts any field of an http result; offer the two it has.
+            val fields = outputFields ?: if (name in httpNames) setOf("status", "body") else emptySet()
+            if (fields.isEmpty()) refs += RefChoice(RefGroup.PreviousStep, name, "{{$name}}")
+            else fields.sorted().forEach { refs += RefChoice(RefGroup.PreviousStep, "$name.$it", "{{$name.$it}}") }
         }
-        visit(roots, at.list.root.key)
     }
     listOf("trigger.text", "run.started_at", "run.id", "macro.name").forEach { refs += RefChoice(RefGroup.Built, it, "{{$it}}") }
     if (at?.list?.root == Root.ON_ERROR) refs += RefChoice(RefGroup.Built, "error.message", "{{error.message}}")

@@ -166,3 +166,15 @@ fun idFromName(name: String, existingIds: Set<String>, currentId: String, random
     if (base !in existingIds) return base
     return generateSequence(2) { it + 1 }.map { "$base-$it" }.first { it !in existingIds }
 }
+
+/**
+ * The change a settings sheet makes when applied: new parameters (and options, for a step) on the
+ * item at [id], looked up in the document the change is applied to. Null when the item is gone.
+ */
+fun applyItemParams(id: ItemId, params: Map<String, Any?>, options: StepOptions?): (MacroDoc) -> MacroDoc? = { d ->
+    when (id) {
+        is ItemId.TriggerAt -> d.triggers.getOrNull(id.index)?.let { d.replaceTrigger(id.index, it.copy(parameters = params)) }
+        is ItemId.ConditionAt -> d.conditions.getOrNull(id.index)?.let { d.replaceCondition(id.index, it.copy(parameters = params)) }
+        is ItemId.StepAt -> (d.stepAt(id.ref) as? Step.Action)?.let { d.replaceStep(id.ref, it.copy(parameters = params, options = options ?: it.options)) }
+    }
+}

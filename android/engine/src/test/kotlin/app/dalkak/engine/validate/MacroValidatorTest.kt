@@ -402,4 +402,48 @@ class MacroValidatorTest {
         assertTrue(!MacroValidator.isExactReference("{{}}"))
         assertTrue(!MacroValidator.isExactReference("{{a b}}"))
     }
+
+    private fun parsed(body: String): MacroDoc =
+        (app.dalkak.engine.yaml.MacroParser().parse("dalkak: 1\nid: sample\nname: S\nversion: 1.0.0\n" + body.trimIndent() + "\n")
+            as app.dalkak.engine.yaml.ParseResult.Success).document
+
+    @Test
+    fun namesOnlySetInOneBranchAreNotAvailableAfterTheIf() {
+        val doc = parsed("""
+            when: [{manual: {}}]
+            do:
+              - http.request: {url: "https://x", save_as: res}
+              - if:
+                  cond: "1 == 1"
+                  then: [{log: {message: a, save_as: inner}}, {log: {message: b, save_as: both}}]
+                  else: [{log: {message: c, save_as: both}}]
+              - log: {message: later}
+        """)
+        assertEquals(emptyList(), MacroValidator.validate(doc).filter { it.severity == Severity.ERROR })
+        val after = MacroValidator.availableOutputs(doc, "do[2]")!!
+        assertEquals(setOf("res", "both"), after.keys)
+        assertEquals(setOf("message"), after["both"])
+        assertEquals(null, after["res"])
+        assertEquals(setOf("res", "inner"), MacroValidator.availableOutputs(doc, "do[1].then[1]")!!.keys)
+        assertEquals(setOf("res"), MacroValidator.availableOutputs(doc, "do[1].else[0]")!!.keys)
+        assertEquals(null, MacroValidator.availableOutputs(doc, "do[9]"))
+    }
+
+    @Test
+    fun issuesCarryACodeSoCallersNeedNotReadTheMessage() {
+        val doc = parsed("""
+            vars:
+              n: {type: integer, default: x}
+            when: []
+            do:
+              - repeat: {times: 99999, do: [{log: {message: a}}]}
+              - http.request: {method: GET}
+        """)
+        val codes = MacroValidator.validate(doc).associate { it.path to it.code }
+        assertEquals(IssueCode.WHEN_EMPTY, codes["when"])
+        assertEquals(IssueCode.VARIABLE_DEFAULT_MISMATCH, codes["vars.n.default"])
+        assertEquals(IssueCode.REPEAT_TIMES_RANGE, codes["do[0].times"])
+        assertEquals(IssueCode.PARAM_REQUIRED, codes["do[1].url"])
+        assertEquals("integer", MacroValidator.validate(doc).first { it.path == "vars.n.default" }.detail)
+    }
 }

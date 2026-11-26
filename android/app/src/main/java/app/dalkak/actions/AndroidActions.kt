@@ -13,11 +13,21 @@ import app.dalkak.engine.spi.ActionHandler
 
 private const val CHANNEL_ID = "macro_notifications"
 
+private typealias AndroidAction = suspend AndroidActions.(Map<String, Any?>) -> Map<String, Any?>
+
+private fun action(run: AndroidAction): AndroidAction = run
+
+/** The one place that says which actions the app runs and how. [AndroidActions] runs exactly these. */
+private val ACTIONS: Map<String, AndroidAction> = mapOf(
+    "notify" to action { notify(it) },
+    "http.request" to action { http.execute("http.request", it) },
+)
+
 /** Actions [AndroidActions] runs. The editor marks every other action "아직 실행되지 않아요". */
-val ANDROID_ACTION_IDS: Set<String> = setOf("notify", "http.request")
+val ANDROID_ACTION_IDS: Set<String> = ACTIONS.keys
 
 class AndroidActions(private val context: Context) : ActionHandler {
-    private val http = HttpRequestHandler(
+    internal val http = HttpRequestHandler(
         context.getString(R.string.http_invalid_url),
         context.getString(R.string.http_request_failed),
         context.getString(R.string.http_method_body_unsupported),
@@ -25,13 +35,10 @@ class AndroidActions(private val context: Context) : ActionHandler {
         context.getString(R.string.http_timeout),
     )
 
-    override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> = when (typeId) {
-        "notify" -> notify(parameters)
-        "http.request" -> http.execute(typeId, parameters)
-        else -> throw ActionFailure(context.getString(R.string.action_unavailable, typeId))
-    }
+    override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> =
+        ACTIONS[typeId]?.invoke(this, parameters) ?: throw ActionFailure(context.getString(R.string.action_unavailable, typeId))
 
-    private fun notify(parameters: Map<String, Any?>): Map<String, Any?> {
+    internal fun notify(parameters: Map<String, Any?>): Map<String, Any?> {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {

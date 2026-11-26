@@ -450,4 +450,14 @@ class YamlValueTest {
         assertEquals(true, second.conditions.single().parameters.containsKey("value"))
         assertEquals(null, second.conditions.single().parameters["value"])
     }
+
+    @Test
+    fun aFragmentThatCannotBeWrittenBackIsRejectedLikeADocument() {
+        // 150,000 literal tabs are 150 KB as typed but 300 KB once each is written as \t.
+        val text = "\"" + "\t".repeat(150_000) + "\""
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(text))
+        assertFailsWith<IllegalArgumentException> { MacroWriter().writeValue("\t".repeat(150_000)) }
+        val small = "\"" + "\t".repeat(100) + "\""
+        assertEquals("\t".repeat(100), assertIs<ValueResult.Success>(MacroParser().parseValue(small)).value)
+    }
 }

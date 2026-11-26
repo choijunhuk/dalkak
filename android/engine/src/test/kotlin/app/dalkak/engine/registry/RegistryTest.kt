@@ -92,6 +92,15 @@ class RegistryTest {
     }
 
     @Test
+    fun anExplicitEmptyStringReadsLikeNoValue() {
+        val log = assertNotNull(Registry.find("log", Kind.ACTION))
+        assertEquals("기록 남기기: \"(남길 메시지)\"", log.describe(mapOf("message" to "")))
+        assertEquals("기록 남기기: \"(남길 메시지)\"", log.describe(emptyMap()))
+        assertEquals("기록 남기기: \"hi\"", log.describe(mapOf("message" to "hi")))
+        assertEquals("(요청 URL)에 HTTP 요청", assertNotNull(Registry.find("http.request", Kind.ACTION)).describe(mapOf("url" to "")))
+    }
+
+    @Test
     fun blankValuesReadAsParenthesizedParameterNames() {
         assertEquals("(요청 URL)에 HTTP 요청", assertNotNull(Registry.find("http.request", Kind.ACTION)).describe(emptyMap()))
         assertEquals("배터리가 (기준 배터리 잔량)%가 되면", assertNotNull(Registry.find("battery.level", Kind.TRIGGER)).describe(emptyMap()))

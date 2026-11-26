@@ -15,6 +15,18 @@ object Templates {
             part.reference?.let { resolve(it)?.toString() ?: "" } ?: part.text
         }
 
+    /**
+     * Rewrites the reference names in [template]; [rename] returns the new name or null to keep it.
+     * Text outside `{{ }}` and the spacing inside them stay as written. Throws on a template that
+     * [references] would reject.
+     */
+    fun mapReferences(template: String, rename: (String) -> String?): String =
+        parts(template).joinToString("") { part ->
+            val name = part.reference ?: return@joinToString part.text
+            val replacement = rename(name) ?: return@joinToString part.raw
+            renameInside(part.raw, name, replacement)
+        }
+
     fun resolve(value: Any?, lookup: (String) -> Any?): Any? = resolve(value, lookup, 0)
 
     private fun resolve(value: Any?, lookup: (String) -> Any?, depth: Int): Any? {
@@ -36,7 +48,7 @@ object Templates {
         }
     }
 
-    private data class Part(val text: String = "", val reference: String? = null)
+    private data class Part(val text: String = "", val reference: String? = null, val raw: String = "")
 
     private fun parts(template: String): List<Part> {
         require(template.length <= MAX_INPUT_LENGTH) { "Template exceeds $MAX_INPUT_LENGTH characters" }
@@ -53,12 +65,19 @@ object Templates {
             require(close >= 0) { "Unclosed '{{' at column ${open + 1}" }
             val name = template.substring(open + 2, close).trim()
             require(referenceName.matches(name)) { "Invalid reference '$name' at column ${open + 1}" }
-            result += Part(reference = name)
+            result += Part(reference = name, raw = template.substring(open, close + 2))
             cursor = close + 2
         }
         if (result.isEmpty()) result += Part(text = "")
         return result
     }
+}
+
+/** [raw] is `{{ name }}` as written; swaps [name] for [replacement] and keeps the spacing. */
+internal fun renameInside(raw: String, name: String, replacement: String): String {
+    val inner = raw.substring(2, raw.length - 2)
+    val lead = inner.length - inner.trimStart().length
+    return "{{" + inner.substring(0, lead) + replacement + inner.substring(lead + name.length) + "}}"
 }
 
 interface Expression {
@@ -69,6 +88,24 @@ interface Expression {
 
 /** Parses the expression before any caller-controlled reference values are read. */
 object Expressions {
+    /**
+     * Rewrites only the `{{ }}` reference tokens of [source]; [rename] returns the new name or null
+     * to keep it. Quoted text, numbers and operators stay as written, so a `'{{vars.a}}'` string
+     * literal is never touched. Throws when [source] does not tokenize.
+     */
+    fun mapReferences(source: String, rename: (String) -> String?): String {
+        require(source.length <= MAX_INPUT_LENGTH) { "Expression exceeds $MAX_INPUT_LENGTH characters" }
+        val out = StringBuilder()
+        var cursor = 0
+        for (token in Parser(source).referenceTokens()) {
+            val start = token.column - 1
+            val replacement = rename(token.text) ?: continue
+            out.append(source, cursor, start).append(renameInside(source.substring(start, token.end), token.text, replacement))
+            cursor = token.end
+        }
+        return out.append(source, cursor, source.length).toString()
+    }
+
     fun parse(source: String): Expression {
         require(source.length <= MAX_INPUT_LENGTH) { "Expression exceeds $MAX_INPUT_LENGTH characters" }
         val parser = Parser(source)
@@ -148,7 +185,7 @@ private fun compare(operator: String, left: Any?, right: Any?): Boolean {
     }
 }
 
-private data class Token(val type: String, val text: String, val column: Int)
+private data class Token(val type: String, val text: String, val column: Int, val end: Int = 0)
 
 private class Parser(private val source: String) {
     val references = linkedSetOf<String>()
@@ -157,6 +194,8 @@ private class Parser(private val source: String) {
     private val tokens = tokenize(source)
     private var index = 0
     private var depth = 0
+
+    fun referenceTokens(): List<Token> = tokens.filter { it.type == "ref" }
 
     fun parse(): Node {
         val root = parseOr()
@@ -244,7 +283,7 @@ private class Parser(private val source: String) {
                     require(close >= 0) { "Unclosed '{{' at column ${start + 1}" }
                     val name = input.substring(cursor + 2, close).trim()
                     require(referenceName.matches(name)) { "Invalid reference '$name' at column ${start + 1}" }
-                    result += Token("ref", name, start + 1)
+                    result += Token("ref", name, start + 1, close + 2)
                     cursor = close + 2
                 }
                 input[cursor] == '"' || input[cursor] == '\'' -> {

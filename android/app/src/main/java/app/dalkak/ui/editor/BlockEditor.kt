@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -101,7 +102,8 @@ private class BlockScope(
  * The block tab: name, three sections, "실패 시", and variables. Every change is a new [MacroDoc]
  * handed to [onEdit] as a function of the document; the screen applies it to the text as it is at
  * that moment and writes it back. [onEdit] calls its second argument once the change is in, which
- * can be after the user confirms the comment warning.
+ * can be after the user confirms the comment warning, or its third when the change was not applied
+ * (the text stays as it was).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -114,7 +116,7 @@ fun BlockEditor(
     openAddWhenEmpty: Boolean,
     onAutoOpened: () -> Unit,
     jump: JumpRequest?,
-    onEdit: ((MacroDoc) -> MacroDoc?, () -> Unit) -> Unit,
+    onEdit: ((MacroDoc) -> MacroDoc?, () -> Unit, (RejectReason) -> Unit) -> Unit,
     onUndo: () -> Unit,
 ) {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
@@ -122,17 +124,26 @@ fun BlockEditor(
     var ownJump by remember { mutableStateOf<JumpRequest?>(null) }
     var jumpCount by remember { mutableIntStateOf(0) }
     var noticeCount by remember { mutableIntStateOf(0) }
+    var sheetError by remember { mutableStateOf<String?>(null) }
     val requesters = remember { mutableMapOf<String, BringIntoViewRequester>() }
-    val byOwner = remember(issues, document) { issues.forBlocks(document).byOwner() }
+    val blockText = rememberBlockText()
+    val byOwner = remember(issues, document) { issues.forBlocks(document, blockText).byOwner() }
     val resources = LocalResources.current
     val existingIds = remember(otherMacros) { otherMacros.map { it.id }.toSet() }
 
     fun jumpTo(key: String) { ownJump = JumpRequest(key, ++jumpCount) }
     fun notify(text: String, undo: Boolean = false) { notice = Notice(text, undo, ++noticeCount) }
+    // A change that was not applied is told in a notice card, and in the open sheet, which keeps the user's input.
     fun edit(after: () -> Unit = {}, change: (MacroDoc) -> MacroDoc?) {
         notice = null
-        onEdit(change, after)
+        sheetError = null
+        onEdit(change, after) { reason ->
+            val text = resources.getString(rejectionText(reason))
+            sheetError = text
+            notify(text)
+        }
     }
+    LaunchedEffect(sheet) { sheetError = null }
 
     // Once per new macro: the screen remembers it, so switching tabs or turning the phone does not reopen it.
     LaunchedEffect(Unit) {
@@ -213,6 +224,7 @@ fun BlockEditor(
     }
     VariablesCard(scope) { sheet = Sheet.Variables }
 
+    CompositionLocalProvider(LocalSheetError provides sheetError) {
     when (val current = sheet) {
         is Sheet.Add -> {
             val target = current.target
@@ -237,7 +249,7 @@ fun BlockEditor(
         }
         is Sheet.Edit -> ItemEditor(
             document, current.id, otherMacros,
-            onApply = { change -> sheet = null; edit(change = change) },
+            onApply = { change -> edit(after = { sheet = null }, change = change) },
             onDelete = { sheet = null; scope.onDelete(current.id) },
             onDismiss = { sheet = null },
         )
@@ -245,7 +257,7 @@ fun BlockEditor(
             initial = document.variables,
             uses = document::countVariableUses,
             validate = { MacroValidator.validate(document.withVariables(it)) },
-            onApply = { decls, renames -> sheet = null; edit { it.withVariables(decls).renameVariableRefs(renames) } },
+            onApply = { decls, renames -> edit(after = { sheet = null }) { it.withVariables(decls).renameVariableRefs(renames) } },
             onDismiss = { sheet = null },
         )
         Sheet.Meta -> MetaSheet(
@@ -256,13 +268,19 @@ fun BlockEditor(
             idCustom = !followsName(document.metadata.id, document.metadata.name),
             previewId = { idFromName(it, existingIds, document.metadata.id) { newIdSuffix() } },
             onApply = { name, description ->
-                sheet = null
-                edit { it.rename(name, description, existingIds, idLocked) { newIdSuffix() } }
+                edit(after = { sheet = null }) { it.rename(name, description, existingIds, idLocked) { newIdSuffix() } }
             },
             onDismiss = { sheet = null },
         )
         null -> Unit
     }
+    }
+}
+
+private fun rejectionText(reason: RejectReason): Int = when (reason) {
+    RejectReason.TextUnreadable -> R.string.editor_block_edit_unreadable
+    RejectReason.EditNoLongerFits -> R.string.editor_block_edit_changed
+    RejectReason.WouldNotReopen -> R.string.editor_block_edit_too_big
 }
 
 internal fun newIdSuffix(): String = java.util.UUID.randomUUID().toString().substring(0, 8)
@@ -298,7 +316,7 @@ private fun ItemEditor(
                 DefinitionSheet(
                     definition, Role.When, id.path, trigger.parameters, null, availableRefs(document, null),
                     validate = { params, _ -> document.replaceTrigger(id.index, trigger.copy(parameters = params))?.let(MacroValidator::validate).orEmpty() },
-                    onApply = { params, _ -> onApply { d -> d.triggers.getOrNull(id.index)?.let { d.replaceTrigger(id.index, it.copy(parameters = params)) } } },
+                    onApply = { params, _ -> onApply(applyItemParams(id, params, null)) },
                     onDelete = onDelete, onDismiss = onDismiss,
                 )
             }
@@ -308,7 +326,7 @@ private fun ItemEditor(
                 DefinitionSheet(
                     definition, Role.If, id.path, condition.parameters, null, availableRefs(document, null),
                     validate = { params, _ -> document.replaceCondition(id.index, condition.copy(parameters = params))?.let(MacroValidator::validate).orEmpty() },
-                    onApply = { params, _ -> onApply { d -> d.conditions.getOrNull(id.index)?.let { d.replaceCondition(id.index, it.copy(parameters = params)) } } },
+                    onApply = { params, _ -> onApply(applyItemParams(id, params, null)) },
                     onDelete = onDelete, onDismiss = onDismiss,
                 )
             }
@@ -322,7 +340,7 @@ private fun ItemEditor(
                     DefinitionSheet(
                         definition, Role.Do, id.path, step.parameters, step.options, refs,
                         validate = { params, options -> validated(step.copy(parameters = params, options = options ?: step.options)) },
-                        onApply = { params, options -> onApply { d -> (d.stepAt(ref) as? Step.Action)?.let { d.replaceStep(ref, it.copy(parameters = params, options = options ?: it.options)) } } },
+                        onApply = { params, options -> onApply(applyItemParams(id, params, options)) },
                         onDelete = onDelete, onDismiss = onDismiss,
                     )
                 }

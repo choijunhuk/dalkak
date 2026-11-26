@@ -35,8 +35,22 @@ private const val RECORDS_PER_END = 1_000
 
 /** Ids the executor runs itself. Any other action or condition goes to the platform handlers. */
 object BuiltIns {
-    val actions: Set<String> = setOf("var.set", "log", "wait")
-    val conditions: Set<String> = setOf("expr", "var.equals")
+    val actions: Set<String> = BuiltInAction.entries.map { it.id }.toSet()
+    val conditions: Set<String> = BuiltInCondition.entries.map { it.id }.toSet()
+}
+
+// The executor branches on these enums with exhaustive `when`s, so an id cannot be listed in
+// BuiltIns without a branch that runs it, and a branch cannot exist without being listed.
+internal enum class BuiltInAction(val id: String) {
+    VAR_SET("var.set"), LOG("log"), WAIT("wait");
+
+    companion object { fun of(id: String): BuiltInAction? = entries.firstOrNull { it.id == id } }
+}
+
+internal enum class BuiltInCondition(val id: String) {
+    EXPR("expr"), VAR_EQUALS("var.equals");
+
+    companion object { fun of(id: String): BuiltInCondition? = entries.firstOrNull { it.id == id } }
 }
 
 class Executor(
@@ -147,17 +161,22 @@ class Executor(
 
         private suspend fun conditionMatches(frame: Frame, condition: Condition): Boolean? {
             currentCoroutineContext().ensureActive()
-            if (condition.typeId == "expr") return evaluate(frame, condition.parameters.getValue("cond") as String)
-            val params = resolved(frame, condition.typeId, Kind.CONDITION, condition.parameters)
-            if (condition.typeId == "var.equals") {
-                val name = params.getValue("name")
-                val expected = params.getValue("value")
-                if (name == UnknownValue || expected == UnknownValue) return null
-                if (!frame.vars.containsKey(name)) throw StepFailure("Undeclared variable '$name'")
-                val actual = frame.vars[name]
-                return if (actual == UnknownValue) null else valuesEqual(actual, expected)
+            return when (BuiltInCondition.of(condition.typeId)) {
+                BuiltInCondition.EXPR -> evaluate(frame, condition.parameters.getValue("cond") as String)
+                BuiltInCondition.VAR_EQUALS -> {
+                    val params = resolved(frame, condition.typeId, Kind.CONDITION, condition.parameters)
+                    val name = params.getValue("name")
+                    val expected = params.getValue("value")
+                    if (name == UnknownValue || expected == UnknownValue) return null
+                    if (!frame.vars.containsKey(name)) throw StepFailure("Undeclared variable '$name'")
+                    val actual = frame.vars[name]
+                    if (actual == UnknownValue) null else valuesEqual(actual, expected)
+                }
+                null -> {
+                    val params = resolved(frame, condition.typeId, Kind.CONDITION, condition.parameters)
+                    if (context.dryRun) null else conditionProbe.matches(condition.typeId, params)
+                }
             }
-            return if (context.dryRun) null else conditionProbe.matches(condition.typeId, params)
         }
 
         private suspend fun steps(frame: Frame, items: List<Step>, path: String, depth: Int): Flow {
@@ -267,8 +286,8 @@ class Executor(
         }
 
         private suspend fun action(frame: Frame, typeId: String, params: Map<String, Any?>): Map<String, Any?> =
-            when (typeId) {
-                "var.set" -> {
+            when (BuiltInAction.of(typeId)) {
+                BuiltInAction.VAR_SET -> {
                     val name = params.getValue("name")
                     val value = params.getValue("value")
                     if (name == UnknownValue) {
@@ -279,12 +298,12 @@ class Executor(
                     }
                     mapOf("value" to value)
                 }
-                "log" -> mapOf("message" to params.getValue("message"))
-                "wait" -> {
+                BuiltInAction.LOG -> mapOf("message" to params.getValue("message"))
+                BuiltInAction.WAIT -> {
                     if (!context.dryRun) delay(durationMillis(params.getValue("for") as String)!!)
                     emptyMap()
                 }
-                else -> {
+                null -> {
                     if (context.dryRun) {
                         frame.outputUnavailable = true
                         frame.mayFail = true

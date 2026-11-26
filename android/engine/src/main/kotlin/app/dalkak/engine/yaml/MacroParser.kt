@@ -84,7 +84,14 @@ class MacroParser {
             val root = documents.next()
             if (documents.hasNext()) return ValueResult.Failure("값은 하나만 넣을 수 있습니다")
             val value = value(root, "")
-            return errors.firstOrNull()?.let { ValueResult.Failure(it.message) } ?: ValueResult.Success(value)
+            errors.firstOrNull()?.let { return ValueResult.Failure(it.message) }
+            // Same rule as a document: a value that cannot be written back in canonical form is not accepted.
+            try {
+                MacroWriter().writeValue(value)
+            } catch (_: IllegalArgumentException) {
+                return ValueResult.Failure("정규 형식이 256 KB 제한을 넘었습니다")
+            }
+            return ValueResult.Success(value)
         }
 
         fun parse(text: String, checkRoundTrip: Boolean = true): ParseResult {

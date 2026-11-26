@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
 import app.dalkak.ui.icons.DalkakIcons
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Text box that can insert `{{...}}` references at the cursor from the "변수 넣기" menu. */
 @Composable
@@ -256,6 +258,8 @@ fun MultiSelectField(
     }
 }
 
+private data class MapRow(val id: Int, val key: String, val value: String)
+
 /**
  * Key and value rows, for headers and call arguments. Values that are not plain text (a nested
  * map, a number) switch the box to a YAML fragment so nothing is lost.
@@ -279,36 +283,41 @@ fun MapField(
         }, refs = refs, quoteRefs = true, mono = true, minLines = 3, supporting = supporting, error = error ?: invalid?.let { stringResource(it) })
         return
     }
-    val pairs = remember { mutableStateListOf<Pair<String, String>>().apply { value?.forEach { (k, v) -> add(k to (v as String)) } } }
-    fun emit() = onValue(mapFromPairs(pairs))
+    // Each row keeps its own id, so deleting one row cannot hand its text to the row below.
+    val ids = remember { AtomicInteger() }
+    val rows = remember { mutableStateListOf<MapRow>().apply { value?.forEach { (k, v) -> add(MapRow(ids.getAndIncrement(), k, v as String)) } } }
+    val pairs = rows.map { it.key to it.value }
+    fun emit() = onValue(mapFromPairs(rows.map { it.key to it.value }))
     val rowErrors = mapRowErrors(pairs)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        pairs.forEachIndexed { index, pair ->
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = pair.first,
-                        onValueChange = { pairs[index] = it to pair.second; emit() },
-                        label = { Text(stringResource(R.string.field_map_key)) },
-                        isError = rowErrors.getOrNull(index) != null,
-                        supportingText = rowErrors.getOrNull(index)?.let { id -> { Text(stringResource(id)) } },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
+        rows.forEachIndexed { index, row ->
+            key(row.id) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = row.key,
+                            onValueChange = { rows[index] = row.copy(key = it); emit() },
+                            label = { Text(stringResource(R.string.field_map_key)) },
+                            isError = rowErrors.getOrNull(index) != null,
+                            supportingText = rowErrors.getOrNull(index)?.let { id -> { Text(stringResource(id)) } },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val remove = stringResource(R.string.field_map_remove)
+                        IconButton(
+                            onClick = { rows.removeAt(index); emit() },
+                            modifier = Modifier.semantics { contentDescription = remove },
+                        ) { Icon(DalkakIcons.Failure, contentDescription = null) }
+                    }
+                    TemplateTextField(
+                        stringResource(R.string.field_map_value), row.value,
+                        { rows[index] = row.copy(value = it); emit() }, refs = refs,
                     )
-                    val remove = stringResource(R.string.field_map_remove)
-                    IconButton(
-                        onClick = { pairs.removeAt(index); emit() },
-                        modifier = Modifier.semantics { contentDescription = remove },
-                    ) { Icon(DalkakIcons.Failure, contentDescription = null) }
                 }
-                TemplateTextField(
-                    stringResource(R.string.field_map_value), pair.second,
-                    { pairs[index] = pair.first to it; emit() }, refs = refs,
-                )
             }
         }
-        TextButton(onClick = { pairs.add("" to ""); emit() }, modifier = Modifier.heightIn(min = 48.dp)) {
+        TextButton(onClick = { rows.add(MapRow(ids.getAndIncrement(), "", "")); emit() }, modifier = Modifier.heightIn(min = 48.dp)) {
             Icon(DalkakIcons.Plus, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
             Text(stringResource(R.string.field_map_add))
         }

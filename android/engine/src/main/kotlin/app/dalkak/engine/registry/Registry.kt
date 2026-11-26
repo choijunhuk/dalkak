@@ -92,7 +92,7 @@ data class Definition(
         val value = parameters[name] ?: spec?.default
         when {
             name == "enabled" && value is Boolean -> if (value) "켜기" else "끄기"
-            value != null -> value.toString()
+            value != null && value != "" -> value.toString()
             name == "enabled" -> "(켜기/끄기)"
             // No value yet: show what goes here in parentheses so the sentence still reads, e.g. "(요청 URL)에 HTTP 요청".
             else -> "(${(spec?.description ?: name).substringBefore('(').trim()})"
