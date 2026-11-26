@@ -18,84 +18,98 @@ import app.dalkak.DalkakApplication
 import app.dalkak.MainActivity
 import app.dalkak.R
 import app.dalkak.runtime.MacroRuntime
+import app.dalkak.runtime.ServicePort
 import app.dalkak.triggers.BatteryCrossing
 import app.dalkak.triggers.TriggerEvents
 import app.dalkak.triggers.TriggerPlan
 import app.dalkak.triggers.TriggerSpec
 import java.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Starts and stops the foreground service to match the plan: it runs while an enabled macro waits
- * for something that needs it, and not otherwise.
+ * What the service says about itself. [running] becomes true only after the service is in the
+ * foreground and its receivers are registered, and is false the moment it is gone or refused.
+ * The screen and the status check observe it, so a service that starts late is still reflected.
  */
-class BackgroundController(private val context: Context) {
-    /** Starts the service when the plan needs it (again, to refresh it) and stops it when it does not. */
-    fun apply(plan: TriggerPlan, force: Boolean = false) {
-        val intent = Intent(context, BackgroundService::class.java)
-        if (!plan.needsService) {
-            context.stopService(intent)
-            return
-        }
-        if (BackgroundService.running && !force) {
-            // Already up: tell it to read the new plan.
-            BackgroundService.refresh(plan)
-            return
-        }
-        try {
-            ContextCompat.startForegroundService(context, intent)
-        } catch (_: IllegalStateException) {
-            // Android refuses to start a foreground service from the background in some situations.
-            // The status check shows the service as stopped and offers to start it from the screen.
-        } catch (_: SecurityException) {
-            // Same: the status check shows the service as stopped.
-        }
+object ServiceStatus {
+    private val mutableRunning = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
+
+    internal fun set(value: Boolean) {
+        mutableRunning.value = value
     }
 }
 
+/** Asks Android for the service. [start] throws when Android refuses; the supervisor turns that into a status and a notice. */
+class AndroidServicePort(private val context: Context) : ServicePort {
+    override fun start() = ContextCompat.startForegroundService(context, Intent(context, BackgroundService::class.java))
+
+    override fun stop() {
+        context.stopService(Intent(context, BackgroundService::class.java))
+    }
+
+    override fun refresh() = BackgroundService.refresh()
+}
+
 /**
- * The foreground service. It keeps the process alive and holds the receivers that Android only
- * delivers to a running app: battery level, power connected/disconnected, clock changes and the
- * `intent.received` actions. Alarms and boot are manifest receivers and work without it.
+ * The foreground service. It keeps the process alive while an enabled macro waits for something that
+ * needs a running app, and while any run is going on (even for macros that wait for nothing, like
+ * `boot.completed`). It holds the receivers Android only delivers to a running app: battery level,
+ * power connected/disconnected and the `intent.received` actions. Alarms, boot and clock changes are
+ * manifest receivers and work without it.
  *
  * The type is `specialUse` (see docs/DEVLOG.md M3a).
  */
 class BackgroundService : Service() {
+    private var scope: CoroutineScope? = null
     private var listeners: TriggerListeners? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        running = true
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         instance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val runtime = (application as DalkakApplication).runtime
-        promote(runtime.plan.waitingMacroCount)
-        runtime.scope.launch {
-            runtime.awaitLoaded()
-            applyPlan(runtime, startId)
+        if (!promote(runtime.triggers.plan.waitingMacroCount, runtime.activeRuns)) {
+            runtime.serviceRejected()
+            stopSelf()
+            return START_NOT_STICKY
         }
-        // A system kill restarts the service with a null intent; the plan is read from disk then.
+        scope?.launch {
+            // A service the system brought back may be here before the plan is; it waits for it instead of reading an empty one.
+            runtime.triggers.awaitReady()
+            apply(runtime)
+        }
         return START_STICKY
     }
 
-    private fun applyPlan(runtime: MacroRuntime, startId: Int) {
-        val plan = runtime.plan
-        if (!plan.needsService) {
-            if (startId >= 0) stopSelf(startId) else stopSelf()
+    private fun apply(runtime: MacroRuntime) {
+        val triggers = runtime.triggers
+        if (!triggers.plan.needsService && runtime.activeRuns == 0) {
+            stopSelf()
             return
         }
-        promote(plan.waitingMacroCount)
+        promote(triggers.plan.waitingMacroCount, runtime.activeRuns)
         synchronized(this) {
-            val current = listeners ?: TriggerListeners(this, runtime).also { listeners = it }
-            current.refresh(plan, runtime.intentTriggersEnabled.value)
+            val current = listeners ?: TriggerListeners(this, runtime, requireNotNull(scope)).also { listeners = it }
+            current.refresh(triggers.plan, runtime.intentTriggersEnabled.value)
         }
+        ServiceStatus.set(true)
     }
 
-    private fun promote(waiting: Int) {
+    /** True when the service is in the foreground. */
+    private fun promote(waiting: Int, running: Int): Boolean = try {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.service_channel_name), NotificationManager.IMPORTANCE_LOW),
@@ -103,13 +117,15 @@ class BackgroundService : Service() {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val text = when {
+            waiting > 0 -> getString(R.string.service_notification_waiting, waiting)
+            running > 0 -> getString(R.string.service_notification_running)
+            else -> getString(R.string.service_notification_starting)
+        }
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(
-                if (waiting > 0) getString(R.string.service_notification_waiting, waiting)
-                else getString(R.string.service_notification_starting),
-            )
+            .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
             .setShowWhen(false)
@@ -119,14 +135,20 @@ class BackgroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        true
+    } catch (failure: RuntimeException) {
+        // ForegroundServiceStartNotAllowedException (an IllegalStateException), SecurityException and the like.
+        false
     }
 
     override fun onDestroy() {
+        ServiceStatus.set(false)
         synchronized(this) {
             listeners?.close()
             listeners = null
         }
-        running = false
+        scope?.cancel()
+        scope = null
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -136,17 +158,16 @@ class BackgroundService : Service() {
         private const val NOTIFICATION_ID = 1001
 
         @Volatile
-        var running = false
-            private set
-
-        @Volatile
         private var instance: BackgroundService? = null
 
-        /** Makes a running service read [plan] again. */
-        fun refresh(plan: TriggerPlan) {
+        /** Makes a running service read the plan again. */
+        fun refresh() {
             val service = instance ?: return
             val runtime = (service.application as DalkakApplication).runtime
-            service.applyPlan(runtime, startId = -1)
+            service.scope?.launch {
+                runtime.triggers.awaitReady()
+                service.apply(runtime)
+            }
         }
     }
 }
@@ -154,48 +175,66 @@ class BackgroundService : Service() {
 /**
  * The receivers that need a running app. They only decide what happened; the runtime makes the runs.
  * Which of them exist follows the plan, so a device with no battery macro registers no battery receiver.
+ * A refresh changes only the receivers whose registration differs, so the battery baseline survives it.
  */
-internal class TriggerListeners(private val context: Context, private val runtime: MacroRuntime) {
-    private val registered = mutableListOf<BroadcastReceiver>()
+internal class TriggerListeners(
+    private val context: Context,
+    private val runtime: MacroRuntime,
+    private val scope: CoroutineScope,
+) {
+    private class Registered(val signature: Any, val receiver: BroadcastReceiver)
+
+    private val registered = HashMap<String, Registered>()
     private var lastLevel: Int? = null
 
     @Synchronized
     fun refresh(plan: TriggerPlan, intentTriggersEnabled: Boolean) {
-        close()
-        if (plan.matching { it is TriggerSpec.BatteryLevel }.isNotEmpty()) {
+        val triggers = runtime.triggers
+        keep("battery", if (plan.matching { it is TriggerSpec.BatteryLevel }.isNotEmpty()) true else null) {
             lastLevel = null
             register(IntentFilter(Intent.ACTION_BATTERY_CHANGED), exported = false, receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) = onBattery(intent)
             })
         }
-        if (plan.matching { it == TriggerSpec.PowerConnected || it == TriggerSpec.PowerDisconnected }.isNotEmpty()) {
+        keep("power", if (plan.matching { it == TriggerSpec.PowerConnected || it == TriggerSpec.PowerDisconnected }.isNotEmpty()) true else null) {
             val filter = IntentFilter(Intent.ACTION_POWER_CONNECTED).apply { addAction(Intent.ACTION_POWER_DISCONNECTED) }
             register(filter, exported = false, receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val spec = if (intent.action == Intent.ACTION_POWER_CONNECTED) TriggerSpec.PowerConnected else TriggerSpec.PowerDisconnected
                     val now = Instant.now()
-                    runtime.fireAll({ it == spec }) { TriggerEvents.power(spec, null, now) }
+                    triggers.fireAll({ it == spec }) { TriggerEvents.power(spec, null, now) }
                 }
-            })
-        }
-        if (plan.matching { it is TriggerSpec.At }.isNotEmpty()) {
-            val filter = IntentFilter(Intent.ACTION_TIME_CHANGED).apply { addAction(Intent.ACTION_TIMEZONE_CHANGED) }
-            register(filter, exported = false, receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) = runtime.onClockChanged()
             })
         }
         val actions = plan.registrations.mapNotNull { (it.spec as? TriggerSpec.IntentReceived)?.action }.toSet()
-        if (intentTriggersEnabled && actions.isNotEmpty()) {
+        keep("intent", if (intentTriggersEnabled && actions.isNotEmpty()) actions else null) {
             val filter = IntentFilter().apply { actions.forEach(::addAction) }
-            // Exported on purpose: `adb shell am broadcast` and other apps are the senders. Only the exact
-            // actions macros ask for are registered, and only while the developer setting is on.
-            register(filter, exported = true, receiver = object : BroadcastReceiver() {
+            // Only a sender that holds android.permission.DUMP may reach this receiver: the adb shell has it,
+            // an ordinary app cannot get it (protection level signature|privileged|development).
+            // Where Android tells the receiver who sent the broadcast (API 34, if the sender shares it), that is checked too.
+            register(filter, exported = true, permission = SENDER_PERMISSION, receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val action = intent.action ?: return
-                    runtime.fireIntent(action, readExtras(intent))
+                    val trusted = senderIsShell(this)
+                    val extras = readExtras(intent)
+                    scope.launch { triggers.onIntent(action, extras, trusted) }
                 }
             })
         }
+    }
+
+    /** Registers [make] when [signature] is new or different, unregisters when it is null, and otherwise leaves the receiver alone. */
+    private fun keep(name: String, signature: Any?, make: () -> Registered) {
+        val current = registered[name]
+        if (signature == null) {
+            current?.let { unregister(it) }
+            registered.remove(name)
+            return
+        }
+        if (current != null && current.signature == signature) return
+        current?.let { unregister(it) }
+        val created = make()
+        registered[name] = Registered(signature, created.receiver)
     }
 
     private fun onBattery(intent: Intent) {
@@ -206,12 +245,19 @@ internal class TriggerListeners(private val context: Context, private val runtim
         val previous = lastLevel
         lastLevel = percent
         val now = Instant.now()
-        runtime.plan.registrations.forEach { registration ->
+        runtime.triggers.plan.registrations.forEach { registration ->
             val spec = registration.spec as? TriggerSpec.BatteryLevel ?: return@forEach
             if (BatteryCrossing.crossed(previous, percent, spec.percent)) {
-                runtime.fire(registration, TriggerEvents.battery(spec, percent, now))
+                runtime.triggers.fire(registration, TriggerEvents.battery(spec, percent, now))
             }
         }
+    }
+
+    private fun senderIsShell(receiver: BroadcastReceiver): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        val uid = receiver.sentFromUid
+        // -1 means the sender did not share who it is; the permission above is then all there is.
+        return uid == -1 || uid == SHELL_UID || uid == ROOT_UID
     }
 
     @Suppress("DEPRECATION")
@@ -230,17 +276,27 @@ internal class TriggerListeners(private val context: Context, private val runtim
         return values
     }
 
-    private fun register(filter: IntentFilter, exported: Boolean, receiver: BroadcastReceiver) {
+    private fun register(filter: IntentFilter, exported: Boolean, receiver: BroadcastReceiver, permission: String? = null): Registered {
         ContextCompat.registerReceiver(
-            context, receiver, filter,
+            context, receiver, filter, permission, null,
             if (exported) ContextCompat.RECEIVER_EXPORTED else ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        registered += receiver
+        return Registered(Unit, receiver)
+    }
+
+    private fun unregister(entry: Registered) {
+        runCatching { context.unregisterReceiver(entry.receiver) }
     }
 
     @Synchronized
     fun close() {
-        registered.forEach { runCatching { context.unregisterReceiver(it) } }
+        registered.values.forEach { unregister(it) }
         registered.clear()
+    }
+
+    private companion object {
+        const val SENDER_PERMISSION = "android.permission.DUMP"
+        const val SHELL_UID = 2000
+        const val ROOT_UID = 0
     }
 }

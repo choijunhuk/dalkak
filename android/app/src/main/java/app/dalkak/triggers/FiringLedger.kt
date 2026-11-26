@@ -1,0 +1,257 @@
+package app.dalkak.triggers
+
+import app.dalkak.store.atomicWrite
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
+import java.util.UUID
+import java.util.logging.Logger
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * One alarm the app has promised to wait for. It is on disk, one per registration, so a process that
+ * knows nothing (a fresh start, a receiver woken by the alarm) can still say what the alarm was for
+ * and when the next one is due. [firingId] names the one firing this slot is waiting for.
+ */
+data class AlarmSlot(
+    val key: String,
+    val macroId: String,
+    val index: Int,
+    val revision: String,
+    val macroVersion: String,
+    val typeId: String,
+    val hour: Int,
+    val minute: Int,
+    val intervalMillis: Long,
+    val dueMillis: Long,
+    val firingId: String,
+    val exact: Boolean,
+) {
+    /** The slot for the firing after this one. [exactNow] is whether an exact alarm can be set now. */
+    fun after(nowMillis: Long, zone: ZoneId, exactNow: Boolean = exact, firing: String = newFiringId()): AlarmSlot {
+        val next = if (typeId == "time.at") {
+            TriggerTime.nextAt(Instant.ofEpochMilli(nowMillis), zone, hour, minute).toEpochMilli()
+        } else nowMillis + intervalMillis
+        return copy(dueMillis = next, firingId = firing, exact = typeId == "time.at" && exactNow)
+    }
+
+    companion object {
+        fun newFiringId(): String = UUID.randomUUID().toString()
+
+        fun of(reg: Registration, dueMillis: Long, exact: Boolean, firing: String = newFiringId()): AlarmSlot {
+            val at = reg.spec as? TriggerSpec.At
+            val every = reg.spec as? TriggerSpec.Every
+            return AlarmSlot(
+                reg.key, reg.macroId, reg.index, reg.revision, reg.macroVersion, reg.spec.typeId,
+                at?.hour ?: 0, at?.minute ?: 0, every?.intervalMillis ?: 0L, dueMillis, firing, at != null && exact,
+            )
+        }
+
+        fun firstDue(reg: Registration, nowMillis: Long, zone: ZoneId): Long = when (val spec = reg.spec) {
+            is TriggerSpec.At -> TriggerTime.nextAt(Instant.ofEpochMilli(nowMillis), zone, spec.hour, spec.minute).toEpochMilli()
+            is TriggerSpec.Every -> nowMillis + spec.intervalMillis
+            else -> error("not an alarm trigger")
+        }
+    }
+}
+
+/** "This firing arrived." Written before anything else is done with a trigger. */
+data class Arrival(
+    val firingId: String,
+    val macroId: String,
+    val macroVersion: String,
+    val typeId: String,
+    /** The trigger definition the firing was made for; null for triggers that are not waited for by alarm. */
+    val revision: String?,
+    val arrivedAtMillis: Long,
+    /** The firing never arrived: the app made this mark itself when it found the alarm overdue. */
+    val missed: Boolean = false,
+)
+
+/** What [FiringLedger.arrive] did: [written] is false when [FiringLedger.arrive] was told to skip a firing that has a mark. */
+data class ArriveResult(val written: Boolean, val next: AlarmSlot?)
+
+/**
+ * The disk side of the firing ledger: the alarm slots (what is waited for) and the arrival marks
+ * (what arrived and has no final record yet). Reads and writes are atomic file replacements, so a
+ * process that dies leaves either the old or the new content. Nothing here needs Android.
+ */
+class FiringLedger(private val directory: File) {
+    private val marksDirectory = File(directory, "arrived")
+    private val scheduleFile = File(directory, "schedule.json")
+    private val stateFile = File(directory, "state.json")
+
+    init {
+        if (!marksDirectory.isDirectory && !marksDirectory.mkdirs()) throw IOException("발동 장부 폴더를 만들 수 없습니다.")
+    }
+
+    // ---- slots --------------------------------------------------------------------------------
+
+    @Synchronized
+    fun slots(): Map<String, AlarmSlot> = readSlots()
+
+    @Synchronized
+    fun slot(key: String): AlarmSlot? = readSlots()[key]
+
+    /** Changes the slots as one step: nothing else reads or writes them while [change] runs. */
+    @Synchronized
+    fun <T> updateSlots(change: (MutableMap<String, AlarmSlot>) -> T): T {
+        val slots = readSlots().toMutableMap()
+        val result = change(slots)
+        writeSlots(slots)
+        return result
+    }
+
+    // ---- arrivals -----------------------------------------------------------------------------
+
+    /**
+     * Records that a firing arrived and, when [advance] is given and the slot of [Arrival.firingId] is
+     * still waiting for it, moves the slot to the next firing in the same step. Returns what was written and the new slot.
+     */
+    @Synchronized
+    fun arrive(arrival: Arrival, advance: ((AlarmSlot) -> AlarmSlot)? = null, ifAbsent: Boolean = false): ArriveResult {
+        if (ifAbsent && markFile(arrival.firingId).isFile) return ArriveResult(false, null)
+        atomicWrite(markFile(arrival.firingId), JSONObject().apply {
+            put("firingId", arrival.firingId)
+            put("macroId", arrival.macroId)
+            put("macroVersion", arrival.macroVersion)
+            put("typeId", arrival.typeId)
+            put("revision", arrival.revision ?: JSONObject.NULL)
+            put("arrivedAt", arrival.arrivedAtMillis)
+            put("missed", arrival.missed)
+        }.toString())
+        if (advance == null) return ArriveResult(true, null)
+        val slots = readSlots().toMutableMap()
+        val current = slots.values.firstOrNull { it.firingId == arrival.firingId } ?: return ArriveResult(true, null)
+        val next = advance(current)
+        slots[current.key] = next
+        writeSlots(slots)
+        return ArriveResult(true, next)
+    }
+
+    @Synchronized
+    fun hasMark(firingId: String): Boolean = markFile(firingId).isFile
+
+    @Synchronized
+    fun marks(): List<Arrival> = marksDirectory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
+        .mapNotNull { file ->
+            try {
+                val json = JSONObject(file.readText(Charsets.UTF_8))
+                Arrival(
+                    json.getString("firingId"), json.getString("macroId"), json.getString("macroVersion"),
+                    json.getString("typeId"), if (json.isNull("revision")) null else json.getString("revision"),
+                    json.getLong("arrivedAt"), json.optBoolean("missed", false),
+                ).takeIf { file.name == "${it.firingId}.json" }
+            } catch (failure: Exception) {
+                LOGGER.warning("읽을 수 없는 도착 표시를 건너뜁니다: ${file.name}")
+                null
+            }
+        }
+        .sortedBy { it.arrivedAtMillis }
+
+    /** The arrival mark goes away once the firing has its final record. */
+    @Synchronized
+    fun resolve(firingId: String) {
+        val file = markFile(firingId)
+        if (file.exists() && !file.delete()) throw IOException("도착 표시를 지울 수 없습니다.")
+    }
+
+    // ---- boot ---------------------------------------------------------------------------------
+
+    /**
+     * Called for every `BOOT_COMPLETED`. It is a real boot when the device's boot counter differs from
+     * the last one seen; then the boot is pending until [finishBoot]. Android 15 also sends the
+     * broadcast when a force-stopped app is opened again, with the same counter.
+     */
+    @Synchronized
+    fun beginBoot(bootCount: Int?): Boolean {
+        val state = readState()
+        val seen = if (state.has("bootCount")) state.getInt("bootCount") else null
+        if (bootCount == null || bootCount == seen) return false
+        state.put("bootCount", bootCount)
+        state.put("bootPending", bootCount)
+        atomicWrite(stateFile, state.toString())
+        return true
+    }
+
+    /** The boot counter of a device whose counter has never been seen (first start of the app). */
+    @Synchronized
+    fun rememberBootIfUnknown(bootCount: Int?) {
+        val state = readState()
+        if (bootCount == null || state.has("bootCount")) return
+        state.put("bootCount", bootCount)
+        atomicWrite(stateFile, state.toString())
+    }
+
+    /** The boot counter whose `boot.completed` firings have not all been made yet. */
+    @Synchronized
+    fun pendingBoot(): Int? = readState().let { if (it.has("bootPending")) it.getInt("bootPending") else null }
+
+    @Synchronized
+    fun finishBoot() {
+        val state = readState()
+        if (!state.has("bootPending")) return
+        state.remove("bootPending")
+        atomicWrite(stateFile, state.toString())
+    }
+
+    // ---- files --------------------------------------------------------------------------------
+
+    private fun readState(): JSONObject = try {
+        if (stateFile.isFile) JSONObject(stateFile.readText(Charsets.UTF_8)) else JSONObject()
+    } catch (failure: Exception) {
+        LOGGER.warning("장부 상태를 읽을 수 없어 비웁니다.")
+        JSONObject()
+    }
+
+    private fun readSlots(): Map<String, AlarmSlot> {
+        if (!scheduleFile.isFile) return emptyMap()
+        return try {
+            val array = JSONArray(scheduleFile.readText(Charsets.UTF_8))
+            (0 until array.length()).map { array.getJSONObject(it) }.map { json ->
+                AlarmSlot(
+                    json.getString("key"), json.getString("macroId"), json.getInt("index"), json.getString("revision"),
+                    json.getString("macroVersion"), json.getString("typeId"), json.getInt("hour"), json.getInt("minute"),
+                    json.getLong("intervalMillis"), json.getLong("dueMillis"), json.getString("firingId"), json.getBoolean("exact"),
+                )
+            }.associateBy { it.key }
+        } catch (failure: Exception) {
+            // A broken schedule is not trusted and not deleted; the next write replaces it. The plan builds it again.
+            LOGGER.warning("알람 일정을 읽을 수 없습니다.")
+            emptyMap()
+        }
+    }
+
+    private fun writeSlots(slots: Map<String, AlarmSlot>) {
+        val array = JSONArray()
+        slots.values.sortedBy { it.key }.forEach { slot ->
+            array.put(JSONObject().apply {
+                put("key", slot.key)
+                put("macroId", slot.macroId)
+                put("index", slot.index)
+                put("revision", slot.revision)
+                put("macroVersion", slot.macroVersion)
+                put("typeId", slot.typeId)
+                put("hour", slot.hour)
+                put("minute", slot.minute)
+                put("intervalMillis", slot.intervalMillis)
+                put("dueMillis", slot.dueMillis)
+                put("firingId", slot.firingId)
+                put("exact", slot.exact)
+            })
+        }
+        atomicWrite(scheduleFile, array.toString())
+    }
+
+    private fun markFile(firingId: String): File {
+        require(ID.matches(firingId)) { "올바른 발동 id가 아닙니다." }
+        return File(marksDirectory, "$firingId.json")
+    }
+
+    private companion object {
+        val LOGGER: Logger = Logger.getLogger(FiringLedger::class.java.name)
+        val ID = Regex("[A-Za-z0-9-]+")
+    }
+}

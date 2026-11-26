@@ -21,10 +21,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** The words of the records the app writes itself. The app fills them from resources; tests use plain text. */
@@ -34,6 +33,10 @@ interface RunMessages {
     fun queueFull(limit: Int): String
     fun tooOften(): String
     fun missedWhileOff(): String
+    fun notStartedJournal(): String
+    fun notStartedTriggerChanged(): String
+    fun notStartedArrived(): String
+    fun unexpectedFailure(): String
 }
 
 /**
@@ -63,6 +66,10 @@ const val MAX_PENDING_PER_MACRO = 10
  * The part of running that belongs to neither the screen nor the service: the per-macro queue, the
  * journal that makes a run visible before it starts, the engine call and the record. The screen and
  * the triggers submit to the same instance. Nothing here is Android-specific.
+ *
+ * Each macro has one queue with one consumer, so runs go in the order they were submitted. A run's
+ * id is the id of the firing that made it, so the record, the journal entry and the arrival mark all
+ * name the same thing.
  */
 class RunPipeline(
     private val scope: CoroutineScope,
@@ -79,102 +86,221 @@ class RunPipeline(
     private val onRecorded: suspend (macroId: String, triggerType: String) -> Unit = { _, _ -> },
     /** Called when a record or journal entry could not be written. */
     private val onWriteFailed: () -> Unit = {},
+    /** Called when a run has neither a journal entry nor a record: the user must be told some other way. */
+    private val onUnrecordable: () -> Unit = {},
+    /** Called when a run id has its final record on disk (or the macro is gone). */
+    private val onSettled: (runId: String) -> Unit = {},
+    private val wake: WakePort = object : WakePort {
+        override fun acquire() = Unit
+        override fun release() = Unit
+    },
 ) {
+    private class Task(val request: RunRequest) {
+        val queued = CompletableDeferred<Unit>()
+
+        @Volatile
+        var journaled = false
+
+        /** The macro was deleted while this run waited. */
+        @Volatile
+        var dropped = false
+    }
+
+    private class MacroQueue(val after: Job?) {
+        val tasks = ArrayDeque<Task>()
+        var count = 0
+        var consumer: Job? = null
+        var forgotten = false
+    }
+
     private val lock = Any()
-    private val queues = HashMap<String, Mutex>()
-    private val pending = HashMap<String, Int>()
+    private val queues = HashMap<String, MacroQueue>()
+
+    /** The consumer of a queue that was forgotten while it ran: a new queue of that id waits for it. */
+    private val retired = HashMap<String, Job>()
+    private var activeTotal = 0
+
+    /** Called with the number of runs in flight or waiting, whenever it changes. */
+    @Volatile
+    var onActivity: (Int) -> Unit = {}
+
+    fun activeRuns(): Int = synchronized(lock) { activeTotal }
 
     fun submit(request: RunRequest): Submission {
         val id = request.macroId
-        val queue = synchronized(lock) {
-            val count = pending[id] ?: 0
-            if (count >= maxPending) null
+        val task = Task(request)
+        var count = -1
+        val accepted = synchronized(lock) {
+            val queue = queues.getOrPut(id) { MacroQueue(retired.remove(id)?.takeIf { it.isActive }) }
+            if (queue.count >= maxPending) false
             else {
-                pending[id] = count + 1
-                queues.getOrPut(id) { Mutex() }
+                queue.count++
+                queue.tasks.addLast(task)
+                activeTotal++
+                count = activeTotal
+                if (queue.consumer == null) queue.consumer = scope.launch(io) { consume(id, queue) }
+                true
             }
         }
         val recorded = CompletableDeferred<Unit>()
-        if (queue == null) {
+        if (!accepted) {
             scope.launch(io) {
                 try {
-                    recordSystem(id, request.macro?.document?.metadata?.version ?: request.knownVersion,
-                        request.trigger.typeId, RunKind.DROPPED, messages.queueFull(maxPending))
+                    val saved = recordSystem(
+                        id, request.macro?.document?.metadata?.version ?: request.knownVersion,
+                        request.trigger.typeId, RunKind.DROPPED, messages.queueFull(maxPending), request.context.runId,
+                    )
+                    if (!saved && !request.dryRun) onUnrecordable()
                 } finally {
                     recorded.complete(Unit)
                 }
             }
             return Submission(false, recorded)
         }
+        wake.acquire()
+        onActivity(count)
         scope.launch(io) {
             try {
-                if (!request.dryRun) journalWrite(request, RunJournal.Stage.QUEUED)
-                recorded.complete(Unit)
-                queue.withLock {
-                    if (synchronized(lock) { queues[id] } !== queue) return@withLock
-                    runOne(request, queue)
-                }
+                if (!request.dryRun) task.journaled = journalWrite(request, RunJournal.Stage.QUEUED)
+                // A macro deleted in the meantime must not get its entry back.
+                if (task.dropped) runCatching { journal.finish(request.context.runId) }
             } finally {
+                task.queued.complete(Unit)
                 recorded.complete(Unit)
-                synchronized(lock) {
-                    val left = (pending[id] ?: 1) - 1
-                    if (left <= 0) pending.remove(id) else pending[id] = left
-                }
             }
         }
         return Submission(true, recorded)
     }
 
-    private suspend fun runOne(request: RunRequest, queue: Mutex) {
+    private suspend fun consume(id: String, queue: MacroQueue) {
+        queue.after?.join()
+        while (true) {
+            val task = synchronized(lock) {
+                val next = queue.tasks.removeFirstOrNull()
+                if (next == null) {
+                    queue.consumer = null
+                    if (queues[id] === queue) queues.remove(id)
+                }
+                next
+            } ?: return
+            var activity = 0
+            try {
+                task.queued.await()
+                runOne(task, queue)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                // Whatever went wrong in one run must neither stop the queue nor end the process.
+                LOGGER.severe("실행 중 예기치 못한 오류: $id: ${failure.javaClass.simpleName}")
+                runCatching { recordUnexpected(task) }
+            } finally {
+                activity = synchronized(lock) {
+                    queue.count--
+                    activeTotal--
+                    activeTotal
+                }
+                wake.release()
+                onActivity(activity)
+            }
+        }
+    }
+
+    private suspend fun runOne(task: Task, queue: MacroQueue) {
+        val request = task.request
         val id = request.macroId
         val macro = request.macro ?: when (val result = macros.loadResult(id)) {
             is LoadResult.Loaded -> result.macro
             is LoadResult.Broken -> {
-                finishUnstarted(request, result.broken.reason, result.broken.detail)
+                finishUnstarted(task, messages.notStarted(result.broken.reason, result.broken.detail))
                 return
             }
             LoadResult.Missing -> {
-                finishUnstarted(request, null, null)
+                finishUnstarted(task, messages.notStarted(null, null))
                 return
             }
         }
-        if (!request.dryRun) journalWrite(request, RunJournal.Stage.RUNNING, macro)
+        if (!request.dryRun) {
+            // No journal entry, no effects: a run that cannot be found again after a crash does not start.
+            if (!journalWrite(request, RunJournal.Stage.RUNNING, macro)) {
+                finishUnstarted(task, messages.notStartedJournal())
+                return
+            }
+            task.journaled = true
+        }
         val executor = executorFor(MacroLookup { macros.load(it)?.document })
+        val started = clock()
         var completed: RunRecord? = null
+        var failure: Throwable? = null
         try {
             executor.run(macro.document, request.context) { completed = it }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (thrown: Throwable) {
+            failure = thrown
         } finally {
-            completed?.let { record -> withContext(NonCancellable) { persist(request, queue, record, macro) } }
+            val record = completed ?: failure?.let {
+                LOGGER.severe("실행이 예외로 끝났습니다: $id: ${it.javaClass.simpleName}")
+                RunRecord(
+                    request.context.runId, id, macro.document.metadata.version, request.trigger.typeId, started, clock(),
+                    RunStatus.FAILED, emptyList(), request.dryRun, messages.unexpectedFailure(),
+                )
+            }
+            record?.let { withContext(NonCancellable) { persist(task, queue, it, macro) } }
         }
     }
 
-    private suspend fun persist(request: RunRequest, queue: Mutex, record: RunRecord, macro: StoredMacro) {
-        val live = synchronized(lock) { queues[request.macroId] } === queue
+    private suspend fun persist(task: Task, queue: MacroQueue, record: RunRecord, macro: StoredMacro) {
+        val request = task.request
+        val live = synchronized(lock) { !queue.forgotten }
         try {
-            if (live) {
-                runs.save(record.withoutHttpRequestPayloads(), hashOf(macro.yaml), RunKind.NORMAL)
-            }
-            if (!request.dryRun) journal.finish(record.id)
+            if (live) runs.save(record.withoutHttpRequestPayloads(), hashOf(macro.yaml), RunKind.NORMAL)
         } catch (failure: IOException) {
             // The journal entry stays, so the next start still says this run did not finish cleanly.
             LOGGER.warning("실행 기록을 저장하지 못했습니다: ${request.macroId}: ${failure.message}")
             onWriteFailed()
+            if (!task.journaled && !request.dryRun) onUnrecordable()
             return
         }
+        if (!request.dryRun) {
+            try {
+                journal.finish(record.id)
+            } catch (failure: IOException) {
+                // The record is there; the next start finds the entry has a record and only removes it.
+                LOGGER.warning("실행 일지를 지우지 못했습니다: ${record.id}")
+            }
+        }
+        onSettled(record.id)
         if (live) onRecorded(request.macroId, request.trigger.typeId)
     }
 
-    private suspend fun finishUnstarted(request: RunRequest, reason: BrokenReason?, detail: String?) {
-        recordSystem(
-            request.macroId, request.knownVersion, request.trigger.typeId, RunKind.NOT_STARTED,
-            messages.notStarted(reason, detail), request.context.runId,
+    private suspend fun finishUnstarted(task: Task, message: String) {
+        val request = task.request
+        val saved = recordSystem(
+            request.macroId, request.knownVersion ?: request.macro?.document?.metadata?.version, request.trigger.typeId,
+            RunKind.NOT_STARTED, message, request.context.runId,
         )
+        if (!saved) {
+            if (!task.journaled && !request.dryRun) onUnrecordable()
+            return
+        }
+        // The record is confirmed; only now may the journal entry go.
         if (!request.dryRun) runCatching { journal.finish(request.context.runId) }
+    }
+
+    private suspend fun recordUnexpected(task: Task) {
+        val request = task.request
+        val saved = recordSystem(
+            request.macroId, request.knownVersion ?: request.macro?.document?.metadata?.version, request.trigger.typeId,
+            RunKind.NORMAL, messages.unexpectedFailure(), request.context.runId,
+        )
+        if (saved && !request.dryRun) runCatching { journal.finish(request.context.runId) }
+        if (!saved && !task.journaled && !request.dryRun) onUnrecordable()
     }
 
     /**
      * Writes a record for something that happened to a trigger without a run: not started, dropped,
-     * missed. The macro's version is "?" when nothing better is known.
+     * missed. [runId] is the firing's id; when it already has a record nothing is written twice.
+     * Returns false when the record could not be written. The macro's version is "?" when unknown.
      */
     suspend fun recordSystem(
         macroId: String,
@@ -183,40 +309,72 @@ class RunPipeline(
         kind: RunKind,
         message: String,
         runId: String = java.util.UUID.randomUUID().toString(),
-    ) {
-        val now = clock()
-        val record = RunRecord(runId, macroId, version ?: "?", triggerType, now, now, RunStatus.FAILED, emptyList(), false, message)
-        try {
-            withContext(NonCancellable) { runs.save(record, null, kind) }
-        } catch (failure: IOException) {
-            LOGGER.warning("실행 기록을 저장하지 못했습니다: $macroId: ${failure.message}")
-            onWriteFailed()
-            return
+    ): Boolean {
+        val exists = try {
+            runs.load(macroId, runId) != null
+        } catch (failure: IllegalArgumentException) {
+            false
         }
-        onRecorded(macroId, triggerType)
+        if (!exists) {
+            val now = clock()
+            val record = RunRecord(runId, macroId, version ?: "?", triggerType, now, now, RunStatus.FAILED, emptyList(), false, message)
+            try {
+                withContext(NonCancellable) { runs.save(record, null, kind) }
+            } catch (failure: IOException) {
+                LOGGER.warning("실행 기록을 저장하지 못했습니다: $macroId: ${failure.message}")
+                onWriteFailed()
+                return false
+            } catch (failure: IllegalArgumentException) {
+                LOGGER.warning("실행 기록을 저장하지 못했습니다: $macroId")
+                return false
+            }
+            onRecorded(macroId, triggerType)
+        }
+        onSettled(runId)
+        return true
     }
 
-    private fun journalWrite(request: RunRequest, stage: RunJournal.Stage, macro: StoredMacro? = request.macro) {
+    private fun journalWrite(request: RunRequest, stage: RunJournal.Stage, macro: StoredMacro? = request.macro): Boolean {
         val version = macro?.document?.metadata?.version ?: request.knownVersion ?: "?"
-        try {
+        return try {
             journal.write(
                 RunJournal.Entry(
                     request.context.runId, request.macroId, version, request.trigger.typeId, clock(), stage,
                     macro?.let { hashOf(it.yaml) },
                 ),
             )
+            true
         } catch (failure: IOException) {
             LOGGER.warning("실행 일지를 쓰지 못했습니다: ${request.macroId}: ${failure.message}")
             onWriteFailed()
+            false
         }
     }
 
-    /** A deleted macro: stop queueing for it and drop its journal entries. */
+    /**
+     * A deleted macro: waiting runs are dropped with their journal entries. A run that is going on
+     * finishes without a record. A macro made again under the same id gets a new queue that starts
+     * only after the old consumer is gone, and the old runs never touch its count.
+     */
     fun forget(macroId: String) {
+        var dropped = emptyList<Task>()
+        var activity = 0
         synchronized(lock) {
-            queues.remove(macroId)
-            pending.remove(macroId)
+            val queue = queues.remove(macroId) ?: return@synchronized
+            queue.forgotten = true
+            dropped = queue.tasks.toList()
+            dropped.forEach { it.dropped = true }
+            queue.tasks.clear()
+            queue.count -= dropped.size
+            activeTotal -= dropped.size
+            queue.consumer?.let { retired[macroId] = it }
+            activity = activeTotal
         }
+        dropped.forEach {
+            wake.release()
+            onSettled(it.request.context.runId)
+        }
+        if (dropped.isNotEmpty()) onActivity(activity)
         runCatching { journal.deleteMacro(macroId) }
     }
 
@@ -243,6 +401,7 @@ class RunPipeline(
                     recovered += entry.macroId
                 }
                 journal.finish(entry.runId)
+                onSettled(entry.runId)
             } catch (failure: IOException) {
                 LOGGER.warning("중단된 실행을 확정하지 못했습니다. 다음 시작에 다시 시도합니다: ${entry.runId}")
             } catch (failure: IllegalArgumentException) {

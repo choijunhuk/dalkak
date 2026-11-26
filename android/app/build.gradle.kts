@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -51,4 +53,86 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
+}
+
+// The merged manifest is what ships. The source manifest test cannot see permissions and components that
+// libraries add, nor `uses-permission-sdk-23`, so this reads the merged file of each debug variant and
+// compares it with an allow list. A library that adds a permission or an exported component fails the
+// build until it is listed here with its protection and a reason in docs/DEVLOG.md.
+val allowedPermissions = setOf(
+    "android.permission.INTERNET",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.SCHEDULE_EXACT_ALARM",
+    "android.permission.WAKE_LOCK",
+    // The signature-level "<applicationId>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" that androidx.core adds is added per variant below.
+)
+
+// Every component in the merged manifest: its permission when it is exported, "-" when it is not exported.
+val allowedComponents = mapOf(
+    "app.dalkak.MainActivity" to "launcher",
+    "app.dalkak.service.BackgroundService" to "-",
+    "app.dalkak.triggers.AlarmReceiver" to "-",
+    "app.dalkak.triggers.BootReceiver" to "-",
+    "androidx.startup.InitializationProvider" to "-",
+    // androidx.profileinstaller: exported on purpose so `adb` can trigger profile installs; only the shell may send.
+    "androidx.profileinstaller.ProfileInstallReceiver" to "android.permission.DUMP",
+)
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        val capitalized = variant.name.replaceFirstChar { it.uppercase() }
+        val verify = tasks.register("verifyMergedManifest$capitalized") {
+            val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+            inputs.file(manifest)
+            val applicationId = variant.applicationId
+            val permissionsAllowed = allowedPermissions
+            val componentsAllowed = allowedComponents
+            doLast {
+                val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply { isNamespaceAware = false }
+                    .newDocumentBuilder().parse(manifest.get().asFile)
+                fun attr(element: org.w3c.dom.Element, name: String) = element.getAttribute("android:$name")
+                val problems = mutableListOf<String>()
+                val permissions = listOf("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m").flatMap { tag ->
+                    val nodes = document.getElementsByTagName(tag)
+                    (0 until nodes.length).map { attr(nodes.item(it) as org.w3c.dom.Element, "name") }
+                }.toSet()
+                val allowedHere = permissionsAllowed + "${applicationId.get()}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+                (permissions - allowedHere).forEach { problems += "permission not allowed: $it" }
+                (allowedHere - permissions).forEach { problems += "allowed permission missing: $it" }
+                val seen = mutableSetOf<String>()
+                for (tag in listOf("activity", "activity-alias", "service", "receiver", "provider")) {
+                    val nodes = document.getElementsByTagName(tag)
+                    for (i in 0 until nodes.length) {
+                        val element = nodes.item(i) as org.w3c.dom.Element
+                        val name = attr(element, "name")
+                        seen += name
+                        val expected = componentsAllowed[name]
+                        if (expected == null) {
+                            problems += "component not allowed: $tag $name"
+                            continue
+                        }
+                        val hasFilter = element.getElementsByTagName("intent-filter").length > 0
+                        // A component with an intent filter and no exported attribute is exported on older targets.
+                        val exported = if (element.hasAttribute("android:exported")) attr(element, "exported") == "true" else hasFilter
+                        if (!element.hasAttribute("android:exported")) problems += "exported not stated: $name"
+                        val protection = attr(element, "permission").ifEmpty { "-" }
+                        when {
+                            exported && expected == "launcher" -> Unit
+                            exported && protection == expected -> Unit
+                            exported -> problems += "exported component without its protection: $name (permission=$protection)"
+                            expected != "-" && expected != "launcher" -> problems += "component should be exported with $expected: $name"
+                        }
+                    }
+                }
+                (componentsAllowed.keys - seen).forEach { problems += "allowed component missing: $it" }
+                if (problems.isNotEmpty()) {
+                    throw GradleException("Merged manifest of $capitalized differs from the allow list in app/build.gradle.kts:\n" + problems.joinToString("\n") { "  - $it" })
+                }
+            }
+        }
+        tasks.matching { it.name == "test${capitalized}UnitTest" }.configureEach { dependsOn(verify) }
+    }
 }

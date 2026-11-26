@@ -60,9 +60,13 @@ class TriggerPlanTest {
     @Test
     fun nextAtFollowsSpringForwardAndFallBack() {
         val ny = ZoneId.of("America/New_York")
-        // 2026-03-08: 02:00 does not exist. The run lands at 03:00 (the first valid wall time after the gap).
+        // 2026-03-08: 02:00 does not exist. The run lands at 03:00 (the first valid wall time after the gap), not 03:30.
         val beforeGap = ZonedDateTime.of(2026, 3, 8, 0, 30, 0, 0, ny).toInstant()
-        assertEquals(ZonedDateTime.of(2026, 3, 8, 3, 30, 0, 0, ny).toInstant(), TriggerTime.nextAt(beforeGap, ny, 2, 30))
+        assertEquals(ZonedDateTime.of(2026, 3, 8, 3, 0, 0, 0, ny).toInstant(), TriggerTime.nextAt(beforeGap, ny, 2, 30))
+        assertEquals(ZonedDateTime.of(2026, 3, 8, 3, 0, 0, 0, ny).toInstant(), TriggerTime.nextAt(beforeGap, ny, 2, 0))
+        // Once that run has happened the next one is the next day's 02:30.
+        val afterRun = ZonedDateTime.of(2026, 3, 8, 3, 0, 0, 0, ny).toInstant()
+        assertEquals(ZonedDateTime.of(2026, 3, 9, 2, 30, 0, 0, ny).toInstant(), TriggerTime.nextAt(afterRun, ny, 2, 30))
         // 2026-11-01: 01:30 happens twice. The run is once per wall-clock day, at the first one.
         val firstOne = ZonedDateTime.of(2026, 11, 1, 1, 30, 0, 0, ny).toInstant()
         assertEquals(ZonedDateTime.of(2026, 11, 2, 1, 30, 0, 0, ny).toInstant(), TriggerTime.nextAt(firstOne, ny, 1, 30))
@@ -83,13 +87,26 @@ class TriggerPlanTest {
     }
 
     @Test
-    fun aSavedTimeBehindAfterARestartIsAMissedRun() {
-        val now = 10_000_000L
-        assertTrue(TriggerTime.missedWhileOff(now - 61_000L, now))
-        // A run that is only being delivered late is not missed.
-        assertFalse(TriggerTime.missedWhileOff(now - 30_000L, now))
-        assertFalse(TriggerTime.missedWhileOff(now + 1_000L, now))
-        assertFalse(TriggerTime.missedWhileOff(null, now))
+    fun anAlarmIsLostOnlyAfterItsGraceAndTheGraceDependsOnExactness() {
+        val due = 10_000_000L
+        val exact = TriggerTime.EXACT_GRACE_MILLIS
+        val inexact = TriggerTime.INEXACT_GRACE_MILLIS
+        assertFalse(TriggerTime.overdue(due, due + exact, exact = true))
+        assertTrue(TriggerTime.overdue(due, due + exact + 1, exact = true))
+        // An inexact alarm may be an hour late (Android 12+) plus the Doze throttle; at 11 minutes it is not lost.
+        assertFalse(TriggerTime.overdue(due, due + exact + 1, exact = false))
+        assertFalse(TriggerTime.overdue(due, due + inexact, exact = false))
+        assertTrue(TriggerTime.overdue(due, due + inexact + 1, exact = false))
+        assertFalse(TriggerTime.overdue(due, due - 1, exact = true))
+    }
+
+    @Test
+    fun theRevisionChangesWithTheTriggerDefinitionOnly() {
+        val a = Registration("m", "1.0.0", 0, TriggerSpec.At(8, 30))
+        assertEquals(a.revision, Registration("m", "9.9.9", 0, TriggerSpec.At(8, 30)).revision)
+        assertTrue(a.revision != Registration("m", "1.0.0", 0, TriggerSpec.At(8, 31)).revision)
+        assertTrue(a.revision != Registration("m", "1.0.0", 1, TriggerSpec.At(8, 30)).revision)
+        assertTrue(a.revision != Registration("n", "1.0.0", 0, TriggerSpec.At(8, 30)).revision)
     }
 
     // ---- battery.level ----

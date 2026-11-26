@@ -2,7 +2,9 @@ package app.dalkak.triggers
 
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.TriggerEvent
+import java.security.MessageDigest
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 
@@ -55,6 +57,14 @@ data class Registration(
     val spec: TriggerSpec,
 ) {
     val key: String get() = "$macroId#$index"
+
+    /**
+     * A value that changes when the trigger's definition changes (kind, parameters, position). An alarm
+     * that arrives carrying another value than the plan's was set for a trigger that no longer exists.
+     */
+    val revision: String
+        get() = MessageDigest.getInstance("SHA-256").digest("$macroId#$index:$spec".toByteArray(Charsets.UTF_8))
+            .take(8).joinToString("") { "%02x".format(it) }
 }
 
 enum class ProblemKind {
@@ -171,11 +181,22 @@ fun planTriggers(macros: List<MacroDoc>): TriggerPlan {
 }
 
 object TriggerTime {
-    /** The first [hour]:[minute] on the wall clock of [zone] that is strictly after [now]. */
+    /**
+     * The first [hour]:[minute] on the wall clock of [zone] that is strictly after [now]. A wall time
+     * that does not exist (spring forward) becomes the first valid instant after the gap: 02:30 in a
+     * zone that jumps from 02:00 to 03:00 runs at 03:00.
+     */
     fun nextAt(now: Instant, zone: ZoneId, hour: Int, minute: Int): Instant {
         val today = now.atZone(zone).toLocalDate()
-        val candidate = today.atTime(hour, minute).atZone(zone).toInstant()
-        return if (candidate.isAfter(now)) candidate else today.plusDays(1).atTime(hour, minute).atZone(zone).toInstant()
+        val candidate = wallTime(today, zone, hour, minute)
+        return if (candidate.isAfter(now)) candidate else wallTime(today.plusDays(1), zone, hour, minute)
+    }
+
+    private fun wallTime(day: LocalDate, zone: ZoneId, hour: Int, minute: Int): Instant {
+        val local = day.atTime(hour, minute)
+        val transition = zone.rules.getTransition(local)
+        // A gap has a transition and no valid offset. An overlap has a transition too, and its first offset is used.
+        return if (transition != null && transition.isGap) transition.instant else local.atZone(zone).toInstant()
     }
 
     /**
@@ -189,12 +210,19 @@ object TriggerTime {
         } else nowMillis + intervalMillis
 
     /**
-     * After a restart the alarms are gone. A saved time that is already behind means the run was due
-     * while the device was off, and the run was never made. [graceMillis] absorbs a run that is only
-     * being delivered late.
+     * How late an alarm may arrive and still count as on time. An exact alarm is delivered within
+     * seconds, but Doze lets an app have one idle-time alarm every 9 minutes, so it gets 10 minutes.
+     * An inexact alarm on Android 12 and later is delivered within one hour of its time unless Doze or
+     * Battery Saver holds it (developer.android.com/develop/background-work/services/alarms), so it
+     * gets that hour and the same 10 minutes.
      */
-    fun missedWhileOff(savedDueMillis: Long?, nowMillis: Long, graceMillis: Long = 60_000L): Boolean =
-        savedDueMillis != null && savedDueMillis + graceMillis < nowMillis
+    const val EXACT_GRACE_MILLIS = 10L * 60_000L
+    const val INEXACT_GRACE_MILLIS = 70L * 60_000L
+
+    fun graceMillis(exact: Boolean): Long = if (exact) EXACT_GRACE_MILLIS else INEXACT_GRACE_MILLIS
+
+    /** An alarm due at [dueMillis] that has not arrived by [nowMillis] and is past its grace is lost. */
+    fun overdue(dueMillis: Long, nowMillis: Long, exact: Boolean): Boolean = dueMillis + graceMillis(exact) < nowMillis
 }
 
 object BatteryCrossing {

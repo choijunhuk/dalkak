@@ -25,6 +25,7 @@ class AppManifestTest {
                 "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
                 "android.permission.RECEIVE_BOOT_COMPLETED",
                 "android.permission.SCHEDULE_EXACT_ALARM",
+                "android.permission.WAKE_LOCK",
             ),
             (0 until permissions.length).map { name(permissions.item(it) as Element) }.toSet(),
         )
@@ -56,7 +57,7 @@ class AppManifestTest {
     }
 
     @Test
-    fun theBootReceiverListensOnlyForBootReplacementAndTheExactAlarmSetting() {
+    fun theBootReceiverListensOnlyForBootReplacementClockChangesAndTheExactAlarmSetting() {
         val receivers = manifest.getElementsByTagName("receiver")
         val boot = (0 until receivers.length).map { receivers.item(it) as Element }.first { name(it) == ".triggers.BootReceiver" }
         val actions = boot.getElementsByTagName("action")
@@ -65,6 +66,8 @@ class AppManifestTest {
                 "android.intent.action.BOOT_COMPLETED",
                 "android.intent.action.MY_PACKAGE_REPLACED",
                 "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED",
+                "android.intent.action.TIME_SET",
+                "android.intent.action.TIMEZONE_CHANGED",
             ),
             (0 until actions.length).map { name(actions.item(it) as Element) }.toSet(),
         )

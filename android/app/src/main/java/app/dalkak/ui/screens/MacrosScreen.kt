@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -263,7 +264,10 @@ private fun BrokenCard(broken: BrokenMacro, onOpen: () -> Unit) {
         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(16.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("${broken.id}.yaml", style = MaterialTheme.typography.titleMedium)
             Text(
-                broken.detail?.let { stringResource(R.string.macros_broken_detail, reason, it) } ?: reason,
+                broken.detail?.let { detail ->
+                    val resources = LocalResources.current
+                    stringResource(R.string.macros_broken_detail, reason, brokenDetailMessage(detail, resources::getString))
+                } ?: reason,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -281,4 +285,15 @@ private fun firstSentence(sentence: String?, size: Int): String = when {
     sentence == null -> stringResource(R.string.macro_no_items)
     size > 1 -> stringResource(R.string.macro_more_items, sentence, size - 1)
     else -> sentence
+}
+
+/**
+ * The detail of an unreadable file is "<line>행: <message>". The message of a syntax error comes from
+ * the YAML library in English; the editor already has words for the common ones, so they are used here too.
+ */
+internal fun brokenDetailMessage(detail: String, translate: (Int) -> String): String {
+    val split = detail.indexOf("행: ")
+    if (split < 0) return editorIssueMessage(detail, translate)
+    val prefix = detail.substring(0, split + 3)
+    return prefix + editorIssueMessage(detail.substring(split + 3), translate)
 }

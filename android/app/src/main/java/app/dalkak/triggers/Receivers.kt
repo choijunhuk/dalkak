@@ -3,33 +3,59 @@ package app.dalkak.triggers
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import app.dalkak.DalkakApplication
 
-/** An alarm of `time.at` or `time.every` went off. Not exported: only this app's own alarms reach it. */
+/**
+ * An alarm of `time.at` or `time.every` went off. Not exported: only this app's own alarms reach it.
+ * The arrival is written to disk before the broadcast does anything else, and the broadcast is held
+ * open until the run is on the journal (or a few seconds pass).
+ */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != AlarmScheduler.ACTION_ALARM) return
-        val key = AlarmScheduler.keyOf(intent) ?: return
+        val firing = AndroidAlarmPort.firingOf(intent) ?: return
+        val runtime = (context.applicationContext as DalkakApplication).runtime
         val pending = goAsync()
-        (context.applicationContext as DalkakApplication).runtime.onAlarm(key) { pending.finish() }
+        val ticket = runtime.triggers.commitAlarm(firing)
+        if (ticket == null) pending.finish() else runtime.triggers.dispatchAlarm(ticket) { pending.finish() }
     }
 }
 
 /**
- * The device started, the app was replaced (which clears alarms and stops the service) or the user
- * changed the exact alarm permission (exact alarms are then set again). Needed
- * for every macro with a background trigger, not only those with `boot.completed`. Not exported:
- * the system sends these broadcasts to the app.
+ * The device started, the app was replaced (which clears alarms and stops the service), the exact
+ * alarm permission changed, or the clock or time zone changed. These are the broadcasts a manifest
+ * receiver may still get: the Android 8 limit on implicit broadcasts exempts `BOOT_COMPLETED`,
+ * `TIME_SET` and `TIMEZONE_CHANGED`, and `MY_PACKAGE_REPLACED` is sent to this package only. Not
+ * exported: the system sends them.
+ *
+ * `BOOT_COMPLETED` is also sent on Android 15 when a force-stopped app is opened again, so
+ * `boot.completed` runs only when the device's boot counter is new. Every other case only puts the
+ * alarms back.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val isBoot = intent.action == Intent.ACTION_BOOT_COMPLETED
-        if (!isBoot && intent.action !in setOf(Intent.ACTION_MY_PACKAGE_REPLACED, ACTION_EXACT_ALARM_STATE_CHANGED)) return
+        val action = intent.action
+        if (action !in HANDLED) return
+        val triggers = (context.applicationContext as DalkakApplication).runtime.triggers
+        if (action == Intent.ACTION_BOOT_COMPLETED) triggers.noteBootBroadcast(bootCount(context))
         val pending = goAsync()
-        (context.applicationContext as DalkakApplication).runtime.onSystemStart(isBoot) { pending.finish() }
+        triggers.afterSystemStart(clockChanged = action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
+            pending.finish()
+        }
     }
 
-    private companion object {
-        const val ACTION_EXACT_ALARM_STATE_CHANGED = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
+    companion object {
+        private const val ACTION_EXACT_ALARM_STATE_CHANGED = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
+        private val HANDLED = setOf(
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, ACTION_EXACT_ALARM_STATE_CHANGED,
+            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED,
+        )
+
+        /** `Settings.Global.BOOT_COUNT` (API 24): how many times the device has started since a factory reset. */
+        fun bootCount(context: Context): Int? = try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT)
+        } catch (_: Settings.SettingNotFoundException) {
+            null
+        }
     }
 }

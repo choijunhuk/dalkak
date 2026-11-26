@@ -390,7 +390,16 @@
     <string name="run_not_started_invalid">트리거가 발동했지만 매크로 파일에 오류가 있어 실행하지 못했어요. %1$s</string>
     <string name="run_dropped_queue_full">같은 매크로의 대기 중인 실행이 %1$d개라 이번 실행은 버렸어요.</string>
     <string name="run_dropped_too_often">인텐트가 너무 자주 와서 이후 요청은 무시했어요. 1분에 6번까지만 실행해요.</string>
-    <string name="run_missed_while_off">예정된 시각에 기기가 꺼져 있어 실행하지 못했어요.</string>
+    <string name="run_missed_while_off">예정된 시각에 실행되지 않았어요. 기기가 꺼져 있었거나 앱이 종료돼 있었을 수 있어요.</string>
+    <string name="run_not_started_journal">트리거가 발동했지만 실행 일지를 쓰지 못해 실행하지 않았어요. 저장 공간을 확인해 주세요.</string>
+    <string name="run_not_started_trigger_changed">알람이 울렸지만 그 사이 트리거가 바뀌었거나 지워져서 실행하지 않았어요.</string>
+    <string name="run_not_started_arrived">트리거가 발동했지만 앱이 종료돼 실행을 시작하지 못했어요.</string>
+    <string name="run_failed_unexpected">실행 중 예기치 못한 오류가 나서 멈췄어요.</string>
+    <string name="notice_channel_name">중요한 알림</string>
+    <string name="notice_run_record_lost">실행 기록을 저장하지 못했어요</string>
+    <string name="notice_run_record_lost_body">저장 공간을 확인해 주세요. 방금 실행의 결과를 확인할 수 없을 수 있어요.</string>
+    <string name="notice_service_start_failed">백그라운드 대기를 시작하지 못했어요. 앱을 열어 주세요</string>
+    <string name="service_notification_running">매크로를 실행하고 있어요</string>
     <string name="run_queue_full">이 매크로의 대기 중인 실행이 너무 많아 요청을 버렸어요.</string>
     <string name="run_kind_interrupted">중단됨</string>
     <string name="run_kind_not_started">시작하지 못함</string>

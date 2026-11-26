@@ -262,3 +262,53 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 서비스가 꺼져 있던 동안의 배터리·전원 이벤트는 알 수 없다. 알람 트리거만 "놓침"을 기록한다.
 - 홈 알약 "● 켜짐", 설정의 "실행" 묶음(실패 알림, 동시 실행)은 없다. 실패 알림은 이번에도 없다.
 - 실제 기기·에뮬레이터에서 확인하지 않았다. 서비스, 알람, 방송, 일지 복구는 JVM 단위 테스트와 빌드·lint까지만 확인했다.
+
+### M3a 리뷰 반영
+
+두 리뷰어와 자동 보안 검토의 병합 차단 건은 모두 "실행이 조용히 누락된다"(설계서 2절 실패 조건)였다. 개별 버그를 막는 대신 구조를 "발동 장부"로 바꿨다. 원칙: 트리거의 발동 하나하나가 발동 id를 갖고, 그 id에 대해 기록이 정확히 하나 남는다(실행됨, 중단됨, 시작하지 못함, 버려짐, 놓침 중 하나). 발동 id는 실행 id(`RunContext.runId`)와 같아서 기록, 일지, 도착 표시가 같은 이름을 쓴다. 엔진은 고치지 않았다.
+
+**발동 장부(`triggers/FiringLedger.kt`, `runtime/TriggerRuntime.kt`)**
+
+- 알람 일정은 등록마다 디스크에 둔다(`firing-ledger/schedule.json`): 매크로 id, 트리거 위치, 개정 값(`Registration.revision`, 매크로 id·위치·트리거 정의의 SHA-256 앞 8바이트), 다음 예정 시각, 발동 id, 정확한 알람 여부. `PendingIntent`에 매크로 id, 위치, 개정 값, 발동 id가 실린다. 다음 시각 계산에 필요한 값(시·분, 간격)도 일정에 있어 계획 없이 다음 알람을 건다.
+- 알람이 오면 수신기가 `onReceive` 안에서 동기적으로 도착 표시(`arrived/<발동 id>.json`)를 쓰고 같은 단계에서 일정을 다음 발동으로 옮기고 다음 알람을 건다(`commitAlarm`). 그다음에 계획 준비를 기다려 실행을 낸다(`dispatchAlarm`). 방송은 일지 `QUEUED`가 확정되거나 9초가 지나면 끝난다. 시간이 지나도 실행 코루틴은 멈추지 않고, 프로세스가 죽으면 도착 표시가 남아 다음 시작이 처리한다. 이미 이 프로세스가 가진 발동 id가 다시 오면(중복 전달) 무시한다.
+- 도착한 알람의 개정 값이 지금 계획과 다르거나 일정이 이미 다른 발동으로 넘어갔으면(`current=false`) 실행하지 않고 "시작하지 못함"을 기록한다. 옛 등록으로 다음 알람을 걸지 않는다.
+- 대조는 프로세스 시작 때 한 번, 멱등이다. 일지 복구(`RunPipeline.recoverInterrupted`) → 도착 표시 대조(기록이 이미 있으면 표시만 지우고, 일지도 기록도 없으면 "시작하지 못함") → 계획 적용 순이다. 기록 쓰기는 발동 id로 이미 있는지 먼저 본다(`recordSystem`). 이번 프로세스가 방금 만든 도착 표시(`inFlight`)는 대조가 건드리지 않는다.
+- "놓침": 예정 시각 + 허용 지연이 지났는데 도착 표시가 없으면 한 단계(`ledger.arrive(ifAbsent)`)로 "놓침" 표시를 쓰고 일정을 다음으로 넘긴 뒤 기록한다. 늦게 온 옛 알람은 일정이 넘어가 있어 "시작하지 못함"을 시도하지만 같은 발동 id의 기록이 이미 있으면 쓰지 않는다. 재부팅 여부와 무관하다(강제 종료, 앱 교체, 정확한 알람 권한 회수 포함). 전에 쓰던 `BOOT_COUNT` 기반 놓침 판정과 `SharedPreferences`의 `alarm_due`는 없앴다.
+- 허용 지연: 정확한 알람 10분, 부정확 알람 70분. 근거: 공식 문서(developer.android.com/develop/background-work/services/alarms)는 `setAndAllowWhileIdle` 등 부정확 알람이 Android 12 이상에서 예정 시각 뒤 한 시간 안에 울린다고 적고(Doze·배터리 절약 모드가 붙잡는 경우는 예외), Doze 중 `*AllowWhileIdle` 알람은 앱마다 약 9분에 한 번으로 제한된다. 그래서 정확한 알람은 9분 + 여유 = 10분, 부정확 알람은 60분 + 10분 = 70분으로 정했다. Doze가 더 오래 붙잡으면 그 발동은 "놓침"으로 기록되고 일정은 넘어간다(앱이 이미 살아 있는 동안은 대조가 돌지 않으므로 늦게라도 울리면 정상 실행된다).
+- 계획 갱신은 차이만 적용한다(`applyPlan`). 개정 값이 같은 등록은 알람을 건드리지 않는다. 다시 거는 경우는 프로세스·기기 시작, 앱 교체, 정확한 알람 권한 변경(`rearm`), 그리고 정확/부정확 종류가 바뀐 때뿐이다. 예정 시각이 지났지만 허용 지연 안인 알람은 `rearm`에서 같은 시각·같은 발동 id로 다시 걸어 바로 울리게 한다. 시계·시간대 변경 때는 아직 오지 않은 `time.at` 일정만 새 벽시계로 다시 계산한다. 서비스 수신기도 등록이 같으면 닫지 않고, 배터리 기준값(`lastLevel`)은 배터리 수신기를 새로 만들 때만 다시 잡는다.
+- 시작 순서(`MacroRuntime.start`): 일지·도착 표시 복구 → 스냅샷 → 계획 공개(`publish`)와 동시에 "준비됨" → 알람·서비스 적용 → 대기 중이던 부팅 처리. 전에는 "준비됨"이 먼저여서 알람 수신기가 빈 계획을 보고 돌아갔고, 되살아난 서비스가 빈 계획을 보고 스스로 내려갔다. 서비스도 `awaitReady` 뒤에 계획을 읽는다. 매크로 폴더를 읽지 못한 시작(`listingRead=false`)에서는 알람과 서비스를 건드리지 않는다(빈 목록으로 보여 일정이 지워지는 것을 막는다).
+- 알람 말고 다른 트리거(배터리, 전원, 부팅, 인텐트)도 같은 장부를 쓴다(`fire`): 발동 id와 도착 표시를 먼저 쓰고 제출한다. 큐가 가득 차면 "버려짐" 기록을 같은 발동 id로 남긴다.
+
+**일지와 큐(`RunPipeline`)**
+
+- `RUNNING` 일지 쓰기가 실패하면 액션을 실행하지 않고 "시작하지 못함"을 기록한다. 일지는 최종 기록이 저장된 뒤에만 지운다(열 수 없는 매크로의 "시작하지 못함" 저장이 실패해도 일지를 남긴다). 기록도 일지도 쓸 수 없으면 시스템 알림 "실행 기록을 저장하지 못했어요"를 올린다(`Notices.runRecordLost`, 알림 권한이 없으면 올릴 수 없다).
+- 매크로마다 큐 하나와 소비자 하나(`MacroQueue`)를 둬 제출 순서대로 실행한다. 상한 10(진행 중 + 대기)은 같다. 삭제하면(`forget`) 큐를 버리고 대기 중인 작업은 실행하지 않으며(일지도 지움) 진행 중인 작업은 기록 없이 끝난다. 같은 id로 다시 만들면 새 큐는 옛 소비자가 끝날 때까지 기다리고, 옛 작업은 새 큐의 개수를 건드리지 않는다.
+- 실행 파이프라인의 코루틴에 `CoroutineExceptionHandler`를 두고(`MacroRuntime.scope`), 소비자는 작업마다 `Throwable`(취소 제외)을 잡아 그 실행의 실패 기록으로 남긴다(`run_failed_unexpected`).
+- 실행 중에는 부분 `WakeLock`을 쥔다(`CountedWake`, 제출 때 잡고 끝나거나 버려질 때 놓음, 한 번 잡을 때 30분 제한). 화면이 꺼진 기기에서 `wait` 중에 CPU가 잠들지 않게 하려는 것이다. 권한 `WAKE_LOCK`(일반 권한, 자동 허용)을 추가했다. 30분보다 긴 실행은 잠금이 풀린다(알려진 한계).
+
+**서비스**
+
+- 실행이 하나라도 진행 중이거나 대기 중이면 계획과 무관하게 서비스를 요청한다(`TriggerRuntime.updateService`: `plan.needsService || active > 0`). `boot.completed`만 쓰는 매크로도 실행하는 동안 서비스가 프로세스를 붙잡는다. 부팅 수신기는 `fireBootIfPending`의 제출이 일지에 오를 때까지(최대 9초) 방송을 끝내지 않는다.
+- 상태는 사실만 말한다(`ServiceStatus.running`, 관찰 가능한 `StateFlow`). 포그라운드 승격과 수신기 등록이 끝난 뒤 참이 되고 내려가거나 거부되면 거짓이다. 시작 요청이 거부되거나(`startForegroundService`가 던짐) `startForeground`가 거부되면 예외를 삼키지 않고 상태는 멈춤으로 두고 일반 알림 "백그라운드 대기를 시작하지 못했어요. 앱을 열어 주세요"를 한 번 올린다(`ServiceSupervisor.rejected`). 상태 흐름이 바뀌면 상태 점검을 다시 계산하므로 전에 쓰던 1.5초 지연이 없다. 서비스의 코루틴은 서비스 소유 범위에서 돌고 `onDestroy`에서 취소된다.
+- 시각·시간대 변경은 서비스가 내려가 있어도 받는다. 공식 문서(developer.android.com/develop/background-work/background-tasks/broadcasts/broadcast-exceptions)의 암시적 방송 예외 목록에 `android.intent.action.TIME_SET`(= `ACTION_TIME_CHANGED`)과 `ACTION_TIMEZONE_CHANGED`가 있어 매니페스트 수신기(`BootReceiver`)에 넣었다. 서비스 안의 시계 수신기는 없앴다(이중 처리 방지). 같은 문서에서 `ACTION_BOOT_COMPLETED`도 예외이고, `ACTION_MY_PACKAGE_REPLACED`는 이 앱에만 보내는 방송이다. 시계 변경이 오면 일정을 다시 계산하고 알람을 다시 건다.
+- `BOOT_COMPLETED`가 실제 부팅인지: Android 15·16에서 강제 종료된 앱을 다시 열 때도 방송이 오는 것이 Google 이슈 트래커(issuetracker.google.com/issues/425569862)에 보고돼 있다. 공식 판별 방법은 확인하지 못했다. `Settings.Global.BOOT_COUNT`(API 24)가 지난번과 다를 때만 실제 부팅으로 본다(`FiringLedger.beginBoot`). 부팅이면 "대기 중인 부팅"을 디스크에 먼저 적고(계획이 있기 전에), 계획이 공개된 뒤 `boot.completed`를 발동한다. 발동 id가 `boot-<카운터>-<매크로 id>-<위치>`로 고정이라 중간에 죽어 다시 해도 두 번 실행하지 않는다. 앱을 처음 시작할 때 카운터를 기억해 두므로(`rememberBootIfUnknown`) 앱을 한 번도 안 연 채 맞은 첫 부팅은 놓칠 수 있다. 그 밖의 방송(교체, 시계, 권한 변경)은 일정 복구만 한다.
+
+**`intent.received` (자동 보안 검토 지적)**
+
+- 수신기를 `registerReceiver(..., broadcastPermission = "android.permission.DUMP", ...)`로 등록한다. 발신자가 이 권한을 갖지 않으면 시스템이 방송을 전달하지 않는다. 확인한 근거: AOSP `packages/Shell/AndroidManifest.xml`에 `<uses-permission android:name="android.permission.DUMP" />`가 있고(셸 uid가 가짐), `core/res/AndroidManifest.xml`은 `DUMP`의 `protectionLevel`을 `signature|privileged|development`로 선언한다(일반 앱은 못 얻음). AndroidX `ProfileInstallReceiver`도 같은 이유로 `android:permission="android.permission.DUMP"`를 쓴다(병합된 매니페스트에서 확인). 이 방식은 권한 인자를 받는 `registerReceiver`가 API 1부터 있어 minSdk 26 전체에서 동작하므로 끈 API 수준은 없다.
+- 발신자 uid 확인: `BroadcastReceiver.getSentFromUid()`는 API 34에서 추가됐고(developer.android.com/reference/android/content/BroadcastReceiver), AOSP 구현은 발신자가 신원 공유를 켜지 않았으면 `Process.INVALID_UID`(-1)를 돌려준다. `adb shell am broadcast`는 공유하지 않으므로 -1이다. 그래서 API 34 이상에서 uid가 -1이 아닌데 셸(2000)이나 루트(0)가 아니면 거부하고, -1이면 권한 검사만 믿는다.
+- 남는 위험: `development` 보호 수준은 `adb shell pm grant`로 어떤 앱에도 줄 수 있다. 즉 기기 소유자가 adb로 일부러 권한을 주지 않는 한 다른 앱은 방송을 보낼 수 없지만, 그렇게 한 앱은 보낼 수 있다. 루트 권한 앱도 보낼 수 있다. 액션 문자열은 여전히 비밀이 아니므로 위험한 동작은 이 트리거 매크로에 넣지 않는 것이 안전하다. 이 동작은 실기기에서 확인하지 않았다.
+- 설정 스위치는 발동 시점에도 다시 읽는다(수신기 해제가 비동기라 끈 직후 한 번 통과할 수 있었다). 분당 6회 한도는 매크로 단위이고(`RateLimiter` 키가 매크로 id), 한 방송은 한 매크로를 한 번만 발동하며(트리거가 셋이어도 한 번), 시간은 `SystemClock.elapsedRealtime()`으로 잰다. 한도를 넘으면 창마다 한 번만 "버려짐"을 남기는 것은 그대로다(넘친 방송은 발동으로 세지 않는다).
+
+**그 밖에**
+
+- 서머타임으로 없는 시각(뉴욕 02:30)은 정책대로 "처음으로 유효한 시각"(03:00)에 실행된다(`TriggerTime.nextAt`이 전환 시각을 쓴다. 이전 구현과 테스트는 03:30이었다). 테스트를 03:00으로 고쳤다. 틀린 값을 단언하던 테스트를 바로잡은 것이다.
+- `AppManifestTest`는 소스 매니페스트만 본다. 병합 결과(라이브러리가 더하는 권한·구성요소, `uses-permission-sdk-23`)는 Gradle 검증 태스크 `verifyMergedManifest<Variant>`(`app/build.gradle.kts`)가 `play`·`full` 디버그 변형의 병합 매니페스트를 읽어 허용 목록과 비교한다. 이 태스크는 `test<Variant>UnitTest`의 선행 태스크라 `tools/gate.sh`가 부르는 `:app:testPlayDebugUnitTest`에 걸린다. 허용 목록의 라이브러리 구성요소: `androidx.startup.InitializationProvider`(내보내지 않음), `androidx.profileinstaller.ProfileInstallReceiver`(내보냄, `android.permission.DUMP`로 보호), 그리고 androidx.core가 더하는 `<applicationId>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`(앱 전용 서명 권한). 내보낸 구성요소가 허용 목록의 보호 수단을 갖지 않으면 빌드가 실패한다.
+- 매크로 목록의 "열 수 없는 파일" 카드의 문법 오류 문구가 `editorIssueMessage`를 거친다(`brokenDetailMessage`: 줄 번호 접두를 떼고 번역하고 붙인다).
+
+**테스트**
+
+- 조립 부분을 JVM에서 시험하려고 `MacroRuntime`의 판단을 Android 클래스가 없는 `TriggerRuntime`으로 옮기고 알람(`AlarmPort`), 시계(`Clock`), 서비스(`ServicePort`, `ServiceSupervisor`), 알림(`Notices`), 잠금(`WakePort`), 방송 완료(콜백)를 인터페이스로 받게 했다. `TriggerRuntimeTest`가 가짜로 갈아 끼워 "프로세스 재시작"(같은 디렉터리에 새 `Process`)을 시험한다. Robolectric은 쓰지 않았다.
+- 고친 기존 테스트: `dryRunsAreNotJournaled`는 실행을 막아 둔 동안 일지를 확인한다(드라이런은 액션 핸들러를 부르지 않아 엔진 시작 직전에서 막는다). `forgettingAMacroClearsItsJournalAndItsQueue`는 진행 중 1개와 대기 중 2개를 실제로 넣고 일지가 비는 것, 대기 중인 것이 실행되지 않는 것을 확인한다. 이전 `aSavedTimeBehindAfterARestartIsAMissedRun`은 재부팅 기준 판정 함수를 시험했는데 그 함수가 없어졌으므로 허용 지연 판정 시험(`anAlarmIsLostOnlyAfterItsGraceAndTheGraceDependsOnExactness`)으로 바꿨다.
+- 한계: 새 시나리오 테스트가 "고치기 전 구조에서 실패한다"는 것은 코드로 확인하지 않았다(고치기 전 구조에는 시험이 쓰는 인터페이스가 없어 컴파일되지 않는다). 시나리오 각각이 무엇을 막는지는 테스트 이름과 주석에 적었다.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다.

@@ -21,8 +21,9 @@ import app.dalkak.health.HealthCheck
 import app.dalkak.health.HealthInput
 import app.dalkak.health.HealthReport
 import app.dalkak.macroYamlHash
-import app.dalkak.service.BackgroundController
-import app.dalkak.service.BackgroundService
+import app.dalkak.service.AndroidServicePort
+import app.dalkak.service.ServiceStatus
+import app.dalkak.service.ServiceSupervisor
 import app.dalkak.store.BrokenReason
 import app.dalkak.store.JsonRunStore
 import app.dalkak.store.MacroStore
@@ -31,19 +32,15 @@ import app.dalkak.store.RunPage
 import app.dalkak.store.StoredMacro
 import app.dalkak.store.StoredRun
 import app.dalkak.summarizeActionInput
-import app.dalkak.triggers.AlarmScheduler
-import app.dalkak.triggers.RateLimiter
-import app.dalkak.triggers.Registration
-import app.dalkak.triggers.TriggerEvents
-import app.dalkak.triggers.TriggerPlan
-import app.dalkak.triggers.TriggerSpec
-import app.dalkak.triggers.planTriggers
+import app.dalkak.triggers.AndroidAlarmPort
+import app.dalkak.triggers.BootReceiver
+import app.dalkak.triggers.FiringLedger
 import java.io.File
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,7 +55,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Everything that runs macros, kept for the life of the process so the screen and the background
@@ -66,32 +62,30 @@ import kotlinx.coroutines.withTimeoutOrNull
  * [snapshot] and forwards requests.
  */
 class MacroRuntime(private val app: Application) {
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Nothing that goes wrong in one coroutine may end the process; it is logged and the next one goes on.
+    val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default +
+            CoroutineExceptionHandler { _, failure -> java.util.logging.Logger.getLogger("MacroRuntime").severe("잡히지 않은 예외: ${failure.javaClass.simpleName}") },
+    )
 
     private val macros by lazy { MacroStore(File(app.filesDir, "macros")) }
     private val runs by lazy { JsonRunStore(File(app.filesDir, "runs")) }
     private val journal by lazy { RunJournal(File(app.filesDir, "run-journal")) }
+    private val ledger by lazy { FiringLedger(File(app.filesDir, "firing-ledger")) }
     private val uiPreferences = app.getSharedPreferences("run_ui", Application.MODE_PRIVATE)
     private val settings = app.getSharedPreferences("dalkak_settings", Application.MODE_PRIVATE)
-    private val alarms by lazy { AlarmScheduler(app, app.getSharedPreferences("triggers", Application.MODE_PRIVATE)) }
-    private val background = BackgroundController(app)
+    private val alarms by lazy { AndroidAlarmPort(app) }
+    private val systemNotices = AndroidNotices(app)
     private val disk = Mutex()
-    private val planLock = Mutex()
-    private val loaded = CompletableDeferred<Unit>()
     private val mutableSnapshot = MutableStateFlow(DalkakSnapshot())
     private val mutableHealth = MutableStateFlow(HealthReport.Empty)
     private val mutableIntentEnabled = MutableStateFlow(settings.getBoolean(INTENT_TRIGGERS, false))
     private val messages = Channel<Int>(Channel.BUFFERED)
-    private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
 
     val snapshot: StateFlow<DalkakSnapshot> = mutableSnapshot.asStateFlow()
     val health: StateFlow<HealthReport> = mutableHealth.asStateFlow()
     val intentTriggersEnabled: StateFlow<Boolean> = mutableIntentEnabled.asStateFlow()
-    val notices = messages.receiveAsFlow()
-
-    @Volatile
-    var plan: TriggerPlan = TriggerPlan(emptyList(), emptyList())
-        private set
+    val notices get() = messages.receiveAsFlow()
 
     private val pipeline by lazy {
         RunPipeline(
@@ -109,10 +103,35 @@ class MacroRuntime(private val app: Application) {
             hashOf = ::macroYamlHash,
             onRecorded = ::afterRecorded,
             onWriteFailed = { messages.trySend(R.string.run_record_write_failed) },
+            onUnrecordable = systemNotices::runRecordLost,
+            onSettled = { triggers.settle(it) },
+            wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
         )
     }
 
+    /** The firing ledger, the plan and the alarms. The receivers talk to this directly. */
+    val triggers: TriggerRuntime by lazy {
+        TriggerRuntime(
+            scope = scope, macros = macros, runs = runs, pipeline = pipeline, ledger = ledger, alarms = alarms,
+            supervisor = ServiceSupervisor(AndroidServicePort(app), systemNotices, ServiceStatus.running),
+            notices = systemNotices, messages = AndroidRunMessages(app), clock = AndroidClock(),
+            docs = { mutableSnapshot.value.macros.map { it.document } },
+            intentEnabled = { mutableIntentEnabled.value },
+        )
+    }
+
+    /** Runs in flight or waiting. A run keeps the foreground service up. */
+    val activeRuns: Int get() = triggers.activeRuns
+
+    fun serviceRejected() = triggers.serviceRejected()
+
+    /**
+     * The order is the point. Journal and arrival marks of a process that died are settled first. Then the
+     * snapshot, then the plan is published and only then are waiting alarms, boots and services let go
+     * ([TriggerRuntime.publish]). Alarms and service are put in line with the plan last.
+     */
     fun start() {
+        scope.launch { ServiceStatus.running.collect { refreshHealth() } }
         scope.launch(Dispatchers.IO) {
             val initial = guarded(R.string.storage_read_failed) {
                 val listing = macros.listAll()
@@ -120,7 +139,8 @@ class MacroRuntime(private val app: Application) {
                 // Skip the cleanup when the macro directory could not be read.
                 onDisk?.let(runs::deleteOrphans)
                 // First thing after a start: runs that were on the journal never finished.
-                pipeline.recoverInterrupted(onDisk)
+                // Then the firings that arrived and got no further.
+                triggers.recoverStale(onDisk)
                 val ids = listing.macros.map { it.document.metadata.id }.toSet()
                 DalkakSnapshot(
                     loading = false,
@@ -131,13 +151,17 @@ class MacroRuntime(private val app: Application) {
                     todayCounts = countToday(ids),
                 )
             }
+            listingRead = initial != null
             mutableSnapshot.value = initial ?: DalkakSnapshot(loading = false)
-            loaded.complete(Unit)
-            applyPlan()
+            runCatching { ledger.rememberBootIfUnknown(BootReceiver.bootCount(app)) }
+            // An unreadable macro folder looks like "no macros": the alarms are not touched on that.
+            triggers.releaseStart(touchAlarms = listingRead)
+            refreshHealth()
         }
     }
 
-    suspend fun awaitLoaded() = loaded.await()
+    @Volatile
+    private var listingRead = true
 
     // ---- macros -------------------------------------------------------------------------------
 
@@ -172,7 +196,7 @@ class MacroRuntime(private val app: Application) {
                     withContext(Dispatchers.IO) { runs.deleteMacro(id) }
                 }
             }
-            applyPlan()
+            syncPlan()
         }
     }
 
@@ -188,7 +212,7 @@ class MacroRuntime(private val app: Application) {
                 saved
             }
         }
-        if (saved != null) applyPlan()
+        if (saved != null) syncPlan()
         return saved
     }
 
@@ -265,119 +289,17 @@ class MacroRuntime(private val app: Application) {
         messages.trySend(if (submission.accepted) R.string.run_requested else R.string.run_queue_full)
     }
 
-    fun fire(registration: Registration, event: TriggerEvent): Submission =
-        pipeline.submit(RunRequest(registration.macroId, RunContext(event), null, registration.macroVersion))
-
-    /** A trigger that fires for every registration of the kinds [matches] accepts. */
-    fun fireAll(matches: (TriggerSpec) -> Boolean, event: (Registration) -> TriggerEvent) {
-        plan.matching(matches).forEach { fire(it, event(it)) }
-    }
-
-    /** A broadcast with the action a macro listens for. Values go in as data only. */
-    fun fireIntent(action: String, extras: Map<String, Any?>) {
-        val now = Instant.now()
-        plan.registrations.filter { (it.spec as? TriggerSpec.IntentReceived)?.action == action }.forEach { registration ->
-            when (intentLimiter.check(registration.key, now.toEpochMilli())) {
-                RateLimiter.Decision.ALLOWED -> fire(registration, TriggerEvents.intent(action, extras, now))
-                RateLimiter.Decision.REFUSED_FIRST -> scope.launch(Dispatchers.IO) {
-                    pipeline.recordSystem(
-                        registration.macroId, registration.macroVersion, "intent.received", RunKind.DROPPED,
-                        app.getString(R.string.run_dropped_too_often),
-                    )
-                }
-                RateLimiter.Decision.REFUSED -> Unit
-            }
-        }
-    }
-
-    /** An alarm went off. Makes the run, then sets the next alarm. [done] ends the broadcast. */
-    fun onAlarm(key: String, done: () -> Unit) {
-        scope.launch {
-            try {
-                withTimeoutOrNull(ALARM_WAIT_MILLIS) {
-                    loaded.await()
-                    val registration = plan.registrations.firstOrNull { it.key == key }
-                    if (registration == null) {
-                        applyPlan()
-                        return@withTimeoutOrNull
-                    }
-                    val now = Instant.now()
-                    val event = when (val spec = registration.spec) {
-                        is TriggerSpec.At -> TriggerEvents.at(spec, now)
-                        is TriggerSpec.Every -> TriggerEvents.every(spec, now)
-                        else -> return@withTimeoutOrNull
-                    }
-                    val submission = fire(registration, event)
-                    submission.recorded.join()
-                    alarms.scheduleNext(registration)
-                    background.apply(plan)
-                }
-            } finally {
-                done()
-            }
-        }
-    }
-
-    /** The device started or the app was replaced: put every alarm and listener back, run `boot.completed`. */
-    fun onSystemStart(isBoot: Boolean, done: () -> Unit) {
-        scope.launch {
-            try {
-                withTimeoutOrNull(ALARM_WAIT_MILLIS) {
-                    loaded.await()
-                    applyPlan()
-                    if (isBoot) {
-                        val now = Instant.now()
-                        fireAll({ it is TriggerSpec.Boot }) { TriggerEvents.boot(now) }
-                    }
-                }
-            } finally {
-                done()
-            }
-        }
-    }
-
-    /** The clock or the time zone changed: `time.at` alarms are set again for the new wall clock. */
-    fun onClockChanged() {
-        scope.launch {
-            loaded.await()
-            applyPlan()
-        }
-    }
-
     // ---- triggers and service -----------------------------------------------------------------
 
-    /** Registers what the enabled macros wait for. Safe to call again at any time. */
+    /** Puts alarms and the service in line with the enabled macros. Only what differs is touched. */
     fun syncTriggers() {
-        scope.launch {
-            loaded.await()
-            applyPlan()
-        }
+        scope.launch { syncPlan() }
     }
 
-    private suspend fun applyPlan() {
-        planLock.withLock {
-            val docs = mutableSnapshot.value.macros.map { it.document }
-            val next = planTriggers(docs)
-            plan = next
-            val missed = try {
-                alarms.schedule(next)
-            } catch (failure: RuntimeException) {
-                emptyList()
-            }
-            missed.forEach { miss ->
-                pipeline.recordSystem(
-                    miss.registration.macroId, miss.registration.macroVersion, miss.registration.spec.typeId,
-                    RunKind.MISSED, app.getString(R.string.run_missed_while_off),
-                )
-            }
-            background.apply(next)
-        }
+    private suspend fun syncPlan() {
+        triggers.awaitReady()
+        if (listingRead) triggers.applyPlan()
         refreshHealth()
-        if (plan.needsService && !BackgroundService.running) {
-            // The service starts a moment after the request; read the state again once it had the chance.
-            kotlinx.coroutines.delay(SERVICE_START_WAIT_MILLIS)
-            refreshHealth()
-        }
     }
 
     fun setIntentTriggersEnabled(enabled: Boolean) {
@@ -387,10 +309,9 @@ class MacroRuntime(private val app: Application) {
     }
 
     fun restartService() {
-        background.apply(plan, force = true)
         scope.launch {
-            kotlinx.coroutines.delay(SERVICE_START_WAIT_MILLIS)
-            refreshHealth()
+            triggers.awaitReady()
+            triggers.updateService(force = true)
         }
     }
 
@@ -398,7 +319,7 @@ class MacroRuntime(private val app: Application) {
 
     fun refreshHealth() {
         scope.launch(Dispatchers.IO) {
-            if (!loaded.isCompleted) return@launch
+            if (!triggers.isReady) return@launch
             mutableHealth.value = computeHealth()
         }
     }
@@ -407,7 +328,7 @@ class MacroRuntime(private val app: Application) {
     @Suppress("InlinedApi")
     private fun computeHealth(): HealthReport {
         val snapshot = mutableSnapshot.value
-        val current = plan
+        val current = triggers.plan
         val since = Instant.now().minusSeconds(24L * 3600L)
         val issues = try {
             (snapshot.macros.map { it.document.metadata.id } + snapshot.broken.map { it.id }).distinct()
@@ -424,7 +345,7 @@ class MacroRuntime(private val app: Application) {
                 usesExactTime = current.usesExactTime,
                 usesIntentTrigger = current.usesIntent,
                 usesNotifications = notifies,
-                serviceRunning = BackgroundService.running,
+                serviceRunning = ServiceStatus.running.value,
                 batteryOptimizationIgnored = app.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName),
                 canScheduleExactAlarms = alarms.canScheduleExact(),
                 notificationsAllowed = app.getSystemService(NotificationManager::class.java).areNotificationsEnabled(),
@@ -465,8 +386,7 @@ class MacroRuntime(private val app: Application) {
     companion object {
         private const val REVIEWED_FAILURES = "reviewed_failures"
         private const val INTENT_TRIGGERS = "intent_triggers_enabled"
-        private const val ALARM_WAIT_MILLIS = 9_000L
-        private const val SERVICE_START_WAIT_MILLIS = 1_500L
+        private const val WAKE_LIMIT_MILLIS = 30L * 60_000L
     }
 }
 
@@ -485,4 +405,8 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun queueFull(limit: Int) = app.getString(R.string.run_dropped_queue_full, limit)
     override fun tooOften() = app.getString(R.string.run_dropped_too_often)
     override fun missedWhileOff() = app.getString(R.string.run_missed_while_off)
+    override fun notStartedJournal() = app.getString(R.string.run_not_started_journal)
+    override fun notStartedTriggerChanged() = app.getString(R.string.run_not_started_trigger_changed)
+    override fun notStartedArrived() = app.getString(R.string.run_not_started_arrived)
+    override fun unexpectedFailure() = app.getString(R.string.run_failed_unexpected)
 }

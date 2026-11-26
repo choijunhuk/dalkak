@@ -37,6 +37,10 @@ class RunPipelineTest {
         override fun queueFull(limit: Int) = "queue full at $limit"
         override fun tooOften() = "too often"
         override fun missedWhileOff() = "missed"
+        override fun notStartedJournal() = "no journal"
+        override fun notStartedTriggerChanged() = "trigger changed"
+        override fun notStartedArrived() = "arrived only"
+        override fun unexpectedFailure() = "unexpected"
     }
 
     private val macroYaml = """
@@ -53,6 +57,7 @@ class RunPipelineTest {
         maxPending: Int = 10,
         val handler: ActionHandler = ActionHandler { _, _ -> emptyMap() },
         dir: File = temporary.root,
+        val beforeExecute: () -> Unit = {},
     ) {
         val macros = MacroStore(File(dir, "macros"))
         val runs = JsonRunStore(File(dir, "runs"))
@@ -61,7 +66,7 @@ class RunPipelineTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val pipeline = RunPipeline(
             scope = scope, macros = macros, runs = runs, journal = journal,
-            executorFor = { lookup -> Executor(handler, macroLookup = lookup) },
+            executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = messages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
         )
@@ -179,13 +184,17 @@ class RunPipelineTest {
     fun dryRunsAreNotJournaled() {
         val started = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() })
+        // A dry run does not call the action handlers, so the run is held where the engine is about to start.
+        val rig = Rig(beforeExecute = { started.complete(Unit); runBlocking { gate.await() } })
         rig.macros.save(macroYaml)
         val stored = rig.macros.load("deposit")!!
         rig.pipeline.submit(RunRequest("deposit", RunContext(TriggerEvent("manual"), dryRun = true), stored, "2.0.0"))
-        rig.awaitRecords(1)
+        // Looked at while the run is blocked: a journal entry written for a dry run would be on disk now.
+        runBlocking { withTimeout(5_000) { started.await() } }
         assertTrue(rig.journal.list().isEmpty())
         gate.complete(Unit)
+        rig.awaitRecords(1)
+        assertTrue(rig.journal.list().isEmpty())
     }
 
     @Test
@@ -307,10 +316,22 @@ class RunPipelineTest {
 
     @Test
     fun forgettingAMacroClearsItsJournalAndItsQueue() {
-        val rig = Rig()
-        rig.journal.write(RunJournal.Entry("run-1", "deposit", "2.0.0", "manual", Instant.now(), RunJournal.Stage.QUEUED, null))
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val executed = AtomicInteger()
+        val rig = Rig(handler = { _, _ -> executed.incrementAndGet(); started.complete(Unit); gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        // One run in progress and two waiting behind it.
+        val submissions = (1..3).map { rig.pipeline.submit(rig.request()) }
+        runBlocking { submissions.forEach { it.recorded.join() }; withTimeout(5_000) { started.await() } }
+        assertEquals(3, rig.journal.list().size)
         rig.pipeline.forget("deposit")
-        assertNull(rig.journal.list().firstOrNull())
-        assertNotNull(rig.pipeline)
+        assertTrue(rig.journal.list().isEmpty())
+        gate.complete(Unit)
+        // The one in progress ends without a record; the waiting ones never run.
+        runBlocking { withTimeout(5_000) { while (rig.pipeline.activeRuns() > 0) delay(10) } }
+        assertEquals(1, executed.get())
+        assertTrue(rig.summaries().isEmpty())
+        assertTrue(rig.journal.list().isEmpty())
     }
 }
