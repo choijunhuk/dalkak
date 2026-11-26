@@ -7,6 +7,12 @@ import app.dalkak.engine.expr.Templates
  * Where a macro uses its variables, read with the engine's own template parser and expression
  * tokenizer so the reference syntax lives in one place. Variable defaults are plain values, not
  * templates, and quoted text in a condition is a string, so neither is read or changed.
+ *
+ * A template or condition is read by tokens, not by grammar: one that tokenizes is renamed even
+ * when it is not a valid expression (`{{vars.old}} ==` is renamed). Only text that does not
+ * tokenize at all (an unclosed `{{` or quote) is left as written. A `name` of `var.set` /
+ * `var.equals` that is itself a template (`{{vars.target}}`) has its references renamed, but the
+ * variable it names at run time is not known here; [computedNameUses] counts those places.
  */
 object VariableRefs {
     /** Renames variables everywhere they are used. All renames apply at once, so two names can swap. */
@@ -31,6 +37,24 @@ object VariableRefs {
             plainName = { if (it == name) count++; null },
         ).rewrite(doc)
         return count
+    }
+
+    /**
+     * How many `var.set` actions and `var.equals` conditions give `name` as a template (it has
+     * `{{`). The variable they use is only known at run time, so a rename or delete cannot follow it.
+     */
+    fun computedNameUses(doc: MacroDoc): Int {
+        fun computed(typeId: String, wanted: String, params: Map<String, Any?>) =
+            typeId == wanted && (params["name"] as? String)?.contains("{{") == true
+        fun steps(list: List<Step>): Int = list.sumOf { step ->
+            when (step) {
+                is Step.Action -> if (computed(step.typeId, "var.set", step.parameters)) 1 else 0
+                is Step.If -> steps(step.thenSteps) + steps(step.elseSteps)
+                is Step.Repeat -> steps(step.steps)
+                else -> 0
+            }
+        }
+        return doc.conditions.count { computed(it.typeId, "var.equals", it.parameters) } + steps(doc.steps) + steps(doc.onError)
     }
 
     private fun variableOf(reference: String): String? =

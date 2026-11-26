@@ -516,7 +516,7 @@ fun MacroEditorScreen(
     }
     pendingEdit?.let { (next, after, rejected) ->
         AlertDialog(
-            onDismissRequest = { pendingEdit = null },
+            onDismissRequest = { pendingEdit = null; rejected(RejectReason.CommentsDeclined) },
             title = { Text(stringResource(R.string.editor_comments_title)) },
             text = { Text(stringResource(R.string.editor_comments_body)) },
             confirmButton = {
@@ -524,7 +524,9 @@ fun MacroEditorScreen(
                     Text(stringResource(R.string.editor_comments_continue))
                 }
             },
-            dismissButton = { TextButton(onClick = { pendingEdit = null }) { Text(stringResource(R.string.editor_cancel)) } },
+            dismissButton = {
+                TextButton(onClick = { pendingEdit = null; rejected(RejectReason.CommentsDeclined) }) { Text(stringResource(R.string.editor_cancel)) }
+            },
         )
     }
     if (confirmDuplicate) {

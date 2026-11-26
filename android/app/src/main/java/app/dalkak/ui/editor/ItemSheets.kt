@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +47,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
+import app.dalkak.engine.model.MAX_RETRIES
+import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.RetryPolicy
 import app.dalkak.engine.model.StepOptions
 import app.dalkak.engine.registry.Definition
@@ -63,6 +66,9 @@ private val HTTP_METHODS = listOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD
 
 /** Why the last apply was not applied, shown in the open sheet. Null when there is nothing to say. */
 val LocalSheetError = compositionLocalOf<String?> { null }
+
+/** Counts the times an apply did not go through; each one shows the sheet again if a drag had hidden it. */
+val LocalSheetReshow = compositionLocalOf { 0 }
 
 /**
  * Bottom sheet with a role-colored bar, a scrolling body, and cancel / apply / delete buttons.
@@ -87,6 +93,8 @@ fun SheetFrame(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var asking by remember { mutableStateOf(false) }
+    val reshow = LocalSheetReshow.current
+    LaunchedEffect(reshow) { if (reshow > 0) sheetState.show() }
     if (asking) {
         AlertDialog(
             onDismissRequest = { asking = false; scope.launch { sheetState.show() } },
@@ -357,14 +365,21 @@ private fun AdvancedOptions(
     var options by remember { mutableStateOf(initial) }
     var retryMax by remember { mutableStateOf(initial.retry?.max?.toString() ?: "") }
     var backoff by remember { mutableStateOf(initial.retry?.backoff ?: "0ms") }
+    var retryError by remember { mutableStateOf<Int?>(null) }
+    var backoffError by remember { mutableStateOf<Int?>(null) }
+    var timeoutError by remember { mutableStateOf<Int?>(null) }
     fun update(next: StepOptions) { options = next; onOptions(next) }
     fun updateRetry() {
         val max = retryMax.trim()
-        if (max.isEmpty()) { onInvalid("retry", null); onInvalid("backoff", null); update(options.copy(retry = null)); return }
-        val number = max.toIntOrNull()
-        if (number == null) { onInvalid("retry", R.string.field_invalid_integer); return }
+        if (max.isEmpty()) {
+            retryError = null; backoffError = null
+            onInvalid("retry", null); onInvalid("backoff", null); update(options.copy(retry = null)); return
+        }
+        // A count over the engine's limit keeps the last good retry and blocks apply until it is fixed.
+        retryError = retryMaxProblem(max)
+        if (retryError != null) { onInvalid("retry", retryError); return }
         onInvalid("retry", null)
-        update(options.copy(retry = RetryPolicy(number, backoff)))
+        update(options.copy(retry = RetryPolicy(max.toInt(), backoff)))
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Row(
@@ -379,17 +394,21 @@ private fun AdvancedOptions(
             DurationField(
                 stringResource(R.string.advanced_timeout), initial.timeout,
                 { value ->
-                    if (value is FieldValue.Invalid) onInvalid("timeout", value.message) else {
-                        onInvalid("timeout", null)
-                        update(options.copy(timeout = (value as? FieldValue.Value)?.value as? String))
-                    }
+                    val text = (value as? FieldValue.Value)?.value as? String
+                    val problem = (value as? FieldValue.Invalid)?.message
+                        ?: R.string.field_invalid_duration.takeIf { text != null && splitDuration(text) != null && durationMillisOf(text) == null }
+                    timeoutError = problem
+                    onInvalid("timeout", problem)
+                    if (problem == null) update(options.copy(timeout = text))
                 },
                 supporting = stringResource(R.string.advanced_timeout_hint),
+                error = timeoutError?.let { limitText(it) },
             )
             TemplateTextField(
                 stringResource(R.string.editor_retry_label), retryMax,
                 { retryMax = it; updateRetry() },
                 supporting = stringResource(R.string.advanced_retry_hint), keyboardType = KeyboardType.Number,
+                error = retryError?.let { limitText(it) },
             )
             if (retryMax.isNotBlank()) {
                 DurationField(
@@ -398,9 +417,11 @@ private fun AdvancedOptions(
                         // An entry that is not a duration keeps the last good interval and blocks apply until fixed.
                         val (next, problem) = backoffAfter(backoff, value)
                         backoff = next
+                        backoffError = problem
                         onInvalid("backoff", problem)
                         updateRetry()
                     },
+                    error = backoffError?.let { limitText(it) },
                 )
             }
             TemplateTextField(
@@ -414,6 +435,14 @@ private fun AdvancedOptions(
             IssueLines(issues)
         }
     }
+}
+
+/** A field problem's text; the limit comes from the engine, not from a number written here. */
+@Composable
+private fun limitText(@androidx.annotation.StringRes id: Int): String = when (id) {
+    R.string.field_retry_backoff_too_long -> stringResource(id, (MAX_RETRY_BACKOFF_MILLIS / 3_600_000L).toInt())
+    R.string.field_retry_max_range -> stringResource(id, MAX_RETRIES)
+    else -> stringResource(id)
 }
 
 /** `if` step: the condition text. The branches are edited in the block list. */

@@ -140,3 +140,18 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - "실행 가능한 항목" 목록은 핸들러가 쓰는 표에서 나온다: 앱의 `AndroidActions`/`AndroidConditions`는 id → 처리 함수 맵 하나에서 `ANDROID_*_IDS`와 분기를 모두 얻는다. 엔진은 `BuiltInAction`/`BuiltInCondition` enum에 대한 완전한 `when`이 분기이고 `BuiltIns`가 그 enum에서 나온다. 소스를 정규식으로 읽는 테스트는 없앴다. 목록에 없는 id를 핸들러가 받으면 `ActionFailure`다.
 - (엔진) 값이 빈 문자열인 파라미터도 문장에서 "(설명)"으로 바뀐다(`기록 남기기: "(남길 메시지)"`).
 - `ReviewFixesTest`의 "코드 수정 직후 블록 편집" 테스트는 설정 시트가 실제로 만드는 변경(`applyItemParams`)을 `applyBlockEdit`에 넘겨, 시트가 열린 뒤 코드 탭에서 바뀐 텍스트가 유지되는지 본다. 화면이 낡은 파싱 결과를 쓰도록 되돌려도 이 함수 경로는 바뀌지 않으므로 화면 자체의 되돌림은 이 테스트로 잡지 못한다(화면 전용).
+
+### M2c 3차 리뷰 반영 (2026-11-27)
+
+- 비밀 변수 기본값 노출 차단. (1) 변수 시트 초안 변환이 `secret`을 보존한다(`VarDraft.toDecl`). 문자열이 아닌 타입에서도 스위치는 사용자가 끄기 전에는 풀리지 않는다(스위치는 항상 켜고 끌 수 있다). 사용자가 타입을 바꾸면 비밀은 유지하고 값만 비운다(검증기가 "비밀 변수는 string 타입" 오류를 보여 준다). 건드리지 않은 행은 선언의 기본값을 모양·타입과 무관하게 그대로 돌려주므로(`parsedDefault`) 열었다 닫으면 선언이 같고 묻지 않고 닫힌다(부수 효과로 `default: 1.0`이 `1`로 바뀌던 문제도 사라짐). (2) (엔진) 변수 `default` 아래에서 나는 파서 진단은 비밀 여부·키 순서와 무관하게 키와 값을 문구와 경로에 넣지 않는다: 경로는 `vars.이름.default`, 중복 키 문구는 "기본값에 중복된 키가 있습니다". 더 단순한 규칙을 택했다(비밀 여부를 알려면 `secret` 키가 `default`보다 뒤에 올 때 두 번 읽어야 하기 때문). `default` 아래 하위 경로의 위치는 기록하지 않는다. 검증기는 원래 `default` 값을 문구에 넣지 않는다. 한계: YAML 라이브러리 자체의 문법 오류 문구(`YAML 문법을 확인하세요: ...`)는 라이브러리가 만든 말을 그대로 쓴다. 전수 검사에서 값이 나온 적은 없다.
+- 전수 검사(엔진 `SecretDefaultLeakTest` 200조합, 앱 `SecretLeakSweepTest` 240조합): 변수 타입(레지스트리 타입 전부 + 앱 목록 + 알 수 없는 이름) x 기본값 모양 x `secret` 위치. 검사 대상은 파서 오류, 검증기 문구·경로·detail, 블록 탭 최종 문구(strings.xml로 조립), 변수 시트 폼 모델(`defaultFormOf`: 입력칸 종류·표시·읽어 주는 문자열), 열었다 닫은 선언과 그 검증, 변수 카드 줄. `MacroWriter.write`는 저장 형식이라 제외했다. 이 검사가 새로 찾은 누출: 파서의 중복 키 문구·경로, `default` 아래 오류 경로의 키(위 (2)).
+- (엔진) `parseValue`는 정규 형식을 다시 파싱해 같은 값일 때만 성공한다(예산이 입력 크기에 비례하므로 긴 주석이 붙은 입력이 통과하던 문제).
+- (엔진) `VariableRefs.computedNameUses`: `var.set`/`var.equals`의 `name`이 템플릿인 곳의 수. 변수 시트가 이름 변경·삭제가 있을 때 "이름을 계산해서 쓰는 곳이 N곳 있어요"를 보여 준다(삭제 확인 대화상자에도). 기본값은 건드리지 않는다.
+- 변수 넣기: 앵커·태그(`&n`, `!!str`)를 노드 접두로 읽어 따옴표 스칼라를 찾는다. 더해 삽입 후 조각이 읽히지 않고 다른 쪽이 읽히면 다른 쪽을 쓴다. 둘 다 안 되면 처음 판단대로 넣고 필드 오류로 보인다.
+- 정확한 참조 앞뒤 공백은 목록·맵·아무 값 칸에서 저장 전에 자른다. 참조 후보는 엔진 참조 문법으로 거른다(`old-foo` 제외).
+- 재시도 간격이 엔진 한도(`MAX_RETRY_BACKOFF_MILLIS`)를 넘으면 이전 값을 유지하고 필드 오류를 보이며 적용을 막는다. 앱의 판정은 엔진 `durationMillis`(내부용)를 복제한 작은 함수라서 같은 선을 긋는지 검증기와 비교하는 테스트를 두었다. `retry.max`(0~`MAX_RETRIES`)도 같은 방식으로 바꿨다(이전에는 범위 밖 값이 초안에 들어가고 검증기 오류만 보였다). 재시도 횟수·간격의 오류는 원래 화면에 보이지 않고 적용만 막았는데 이제 필드 아래에 보인다. `timeout`은 엔진에 상한이 없고 숫자가 너무 커서 읽히지 않을 때만 오류다.
+- 끌어서 닫은 시트: 주석 경고에서 취소하거나 편집이 거부되면 시트를 다시 보여 준다(`LocalSheetReshow`). 취소는 `RejectReason.CommentsDeclined`이고 알림 문구는 없다.
+- 문구: `block_issue_when_empty`를 "시작 방법"으로, `block_issue_repeat_either`를 "반복 조건"으로 바꿨다(조건 구역과 혼동 방지). 다른 새 문구에서 같은 혼동은 더 찾지 못했다.
+- 테스트 `aHandlerIdOutsideTheListIsNotRunnable`는 지웠다. `sms.send`가 목록에 없다는 단언은 구현이 없어도 참이었다. 실제 구현(`runsToday`)은 `runnableSetsAreTheHandlerTablesPlusBuiltIns`가 전체 집합 비교로 검사한다.
+- 블록 탭 최종 문구 검사를 되살렸다(`VisibleText`가 strings.xml을 읽어 인자까지 채운 문구를 만든다).
+- (엔진) KDoc: `VariableRefs`는 문법이 아니라 토큰으로 읽는다(`{{vars.old}} ==`는 이름이 바뀌고, 토큰으로 못 읽는 것만 그대로). `availableOutputs`는 `stop` 뒤에 쓴 단계의 `save_as`도 그 뒤 단계에 준다(`namesSetAfterAStopAreStillOfferedToTheStepsBehindIt`).

@@ -67,6 +67,8 @@ class MacroParser {
     private class Reader(inputBytes: Int) {
         private val errors = mutableListOf<ParseError>()
         private val positions = linkedMapOf<String, SourcePosition>()
+        /** Set while a variable's `default` is read: its diagnostics name no key or value, only this path (a secret's default must never be echoed). */
+        private var defaultPath: String? = null
         private var visited = 0
         private var expansionBudget = inputBytes * 4
         private var positionBudget = inputBytes * 32
@@ -78,18 +80,29 @@ class MacroParser {
             .setUseMarks(true)
             .build()
 
-        fun parseValue(text: String): ValueResult {
+        fun parseValue(text: String, checkRoundTrip: Boolean = true): ValueResult {
             val documents = Compose(settings).composeAllFromString(text).iterator()
             if (!documents.hasNext()) return ValueResult.Failure("값이 비어 있습니다")
             val root = documents.next()
             if (documents.hasNext()) return ValueResult.Failure("값은 하나만 넣을 수 있습니다")
             val value = value(root, "")
             errors.firstOrNull()?.let { return ValueResult.Failure(it.message) }
-            // Same rule as a document: a value that cannot be written back in canonical form is not accepted.
-            try {
+            // Same rule as a document: a value that cannot be written back in canonical form, or that
+            // does not read back from it to the same value (the budgets follow the text's own size), is not accepted.
+            val canonical = try {
                 MacroWriter().writeValue(value)
             } catch (_: IllegalArgumentException) {
                 return ValueResult.Failure("정규 형식이 256 KB 제한을 넘었습니다")
+            }
+            if (checkRoundTrip && canonical != text) {
+                val reopened = try {
+                    Reader(canonical.toByteArray(Charsets.UTF_8).size).parseValue(canonical, checkRoundTrip = false)
+                } catch (_: RuntimeException) {
+                    null
+                }
+                if (reopened !is ValueResult.Success || reopened.value != value) {
+                    return ValueResult.Failure("정규 형식으로 쓴 값을 다시 읽을 수 없습니다")
+                }
             }
             return ValueResult.Success(value)
         }
@@ -117,7 +130,13 @@ class MacroParser {
             val variables = frozenList(mapping(top["vars"], "vars").map { (name, node) ->
                 val path = "vars.$name"
                 val fields = mapping(node, path, setOf("type", "default", "secret"))
-                VarDecl(name, string(fields["type"], "$path.type") ?: "", value(fields["default"], "$path.default"),
+                val default = try {
+                    defaultPath = "$path.default"
+                    value(fields["default"], "$path.default")
+                } finally {
+                    defaultPath = null
+                }
+                VarDecl(name, string(fields["type"], "$path.type") ?: "", default,
                     boolean(fields["secret"], "$path.secret") ?: false, location(node))
             })
             val triggers = frozenList(items(top["when"], "when", Kind.TRIGGER).map { (id, params, pos) -> Trigger(id, params, pos) })
@@ -230,7 +249,7 @@ class MacroParser {
                 val keyPath = if (path.isEmpty()) key else "$path.$key"
                 recordPosition(keyPath, keyNode)
                 if (allowed != null && key !in allowed) issue(keyNode, keyPath, "알 수 없는 키 '$key'입니다")
-                if (key in result) issue(keyNode, keyPath, "중복된 키 '$key'입니다")
+                if (key in result) issue(keyNode, keyPath, if (defaultPath != null) "기본값에 중복된 키가 있습니다" else "중복된 키 '$key'입니다")
                 result[key] = tuple.valueNode
             }
             return result
@@ -309,10 +328,11 @@ class MacroParser {
             return number.toInt()
         }
 
-        private fun issue(node: Node, path: String, message: String) { errors += ParseError(location(node), message, path) }
+        private fun issue(node: Node, path: String, message: String) { errors += ParseError(location(node), message, defaultPath ?: path) }
         private fun failure(message: String) = ParseResult.Failure(listOf(ParseError(SourcePosition(), message)))
         private fun location(node: Node) = SourcePosition(node.startMark.map { it.line + 1 }.orElse(1), node.startMark.map { it.column + 1 }.orElse(1))
         private fun recordPosition(path: String, node: Node) {
+            if (defaultPath != null && path != defaultPath) return
             if (path !in positions) {
                 // Each expanded child stores its ancestor names again in its full path.
                 positionBudget -= path.length

@@ -74,8 +74,10 @@ object MacroValidator {
 
     /**
      * The `save_as` names a step at [stepPath] (`do[2]`, `do[0].then[1]`, `on_error[0]`) may
-     * reference, by the same rules [validate] applies: a name set in only one branch of an `if`, or
-     * after a `stop`, is not available. Each name maps to its known output fields, or null when
+     * reference, by the same rules [validate] applies: a name set in only one branch of an `if` is
+     * not available after it, and a branch that ends in `stop` does not limit what follows. Steps
+     * written after a `stop` are still inspected, so their `save_as` names are included for the steps
+     * after them. Each name maps to its known output fields, or null when
      * any field is accepted. Null when no step is at [stepPath].
      */
     fun availableOutputs(doc: MacroDoc, stepPath: String): Map<String, Set<String>?>? =

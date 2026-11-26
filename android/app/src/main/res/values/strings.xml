@@ -217,7 +217,7 @@
     <string name="variable_default">기본값</string>
     <string name="variable_no_default">(없음)</string>
     <string name="variable_secret">비밀 변수</string>
-    <string name="variable_secret_string_only">비밀은 string 타입에서만 켤 수 있어요.</string>
+    <string name="variable_secret_string_only">비밀 변수는 string 타입이어야 해요. 타입을 string으로 바꾸거나 스위치를 꺼 주세요. 비밀은 사용자가 끄기 전에는 풀리지 않아요.</string>
     <string name="variable_remove">%1$s 변수 삭제</string>
 
     <string name="add_search_label">무엇을 할까요?</string>
@@ -274,6 +274,9 @@
     <string name="field_yaml_hint">YAML 조각으로 입력해요. 예: {a: 1} 또는 [1, 2]. 글자만 넣어도 돼요.</string>
     <string name="field_invalid_integer">정수를 입력해 주세요.</string>
     <string name="field_invalid_number">숫자를 입력해 주세요.</string>
+    <string name="field_retry_backoff_too_long">재시도 간격은 %1$d시간 이하로 써 주세요. 이전 값을 그대로 두었어요.</string>
+    <string name="field_retry_max_range">추가 재시도 횟수는 0부터 %1$d 사이여야 해요. 이전 값을 그대로 두었어요.</string>
+    <string name="variable_computed_names">이름을 계산해서 쓰는 곳이 %1$d곳 있어요. 이름을 바꾸거나 지우면 그곳은 따라가지 못하니 직접 확인해 주세요.</string>
     <string name="field_invalid_duration">15s, 5m처럼 숫자와 단위(ms, s, m, h)로 써 주세요.</string>
     <string name="field_invalid_boolean">true 또는 false로 써 주세요.</string>
     <string name="field_invalid_map">이름과 값이 짝인 목록(예: 이름: 값)으로 써 주세요.</string>
@@ -337,14 +340,14 @@
     <string name="type_list">목록</string>
     <string name="type_duration">기간</string>
     <string name="type_any">아무 값</string>
-    <string name="block_issue_when_empty">언제 구역에 시작 조건을 하나 이상 추가해 주세요.</string>
+    <string name="block_issue_when_empty">언제 구역에 시작 방법을 하나 이상 추가해 주세요.</string>
     <string name="block_issue_do_empty">실행 구역에 동작을 하나 이상 추가해 주세요.</string>
     <string name="block_issue_name_empty">매크로 이름을 입력해 주세요.</string>
     <string name="block_issue_version_empty">버전이 비어 있어요. 코드 탭에서 버전을 써 주세요.</string>
     <string name="block_issue_id_invalid">매크로 id는 소문자, 숫자, 하이픈만 쓸 수 있어요. 코드 탭에서 고쳐 주세요.</string>
     <string name="block_issue_id_too_long">매크로 id는 64자 이하여야 해요. 코드 탭에서 고쳐 주세요.</string>
     <string name="block_issue_format_version">지원하지 않는 파일 형식 버전이에요. 코드 탭에서 고쳐 주세요.</string>
-    <string name="block_issue_repeat_either">반복은 횟수와 조건 중 하나만 정해 주세요.</string>
+    <string name="block_issue_repeat_either">반복은 횟수와 반복 조건 중 하나만 정해 주세요.</string>
     <string name="block_issue_repeat_range">반복 횟수는 0부터 %1$d 사이여야 해요.</string>
     <string name="block_issue_variable_duplicate">변수 이름이 겹쳐요: %1$s</string>
     <string name="block_issue_variable_name">변수 이름은 영문자나 밑줄로 시작해야 하고, 예약된 이름은 쓸 수 없어요.</string>

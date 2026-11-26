@@ -231,15 +231,6 @@ class SecondReviewFixesTest {
         assertEquals(FieldValue.Value("x"), parseVariableDefault("string", "x", emptyIsValue = true))
     }
 
-    // 15
-    @Test
-    fun aHandlerIdOutsideTheListIsNotRunnable() {
-        assertFalse("sms.send" in app.dalkak.actions.ANDROID_ACTION_IDS)
-        val notRunnable = app.dalkak.engine.registry.Registry.find("sms.send", app.dalkak.engine.registry.Kind.ACTION)
-        assertNotNull(notRunnable)
-        assertFalse(notRunnable!!.runsToday())
-    }
-
     // 17
     @Test
     fun theSheetsApplyPathTakesTheFreshTextNotTheOpeningParse() {

@@ -2,6 +2,8 @@ package app.dalkak.ui.editor
 
 import androidx.annotation.StringRes
 import app.dalkak.R
+import app.dalkak.engine.model.MAX_RETRIES
+import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.VarDecl
@@ -58,7 +60,8 @@ fun parseFragment(text: String): FieldValue {
     return when (val parsed = MacroParser().parseValue(text)) {
         is ValueResult.Success -> FieldValue.Value(parsed.value)
         is ValueResult.Failure ->
-            if (text.trimStart().startsWith("{{")) FieldValue.Value(text) else FieldValue.Invalid(R.string.field_invalid_yaml)
+            if (text.trimStart().startsWith("{{")) FieldValue.Value(if (isReference(text)) text.trim() else text)
+            else FieldValue.Invalid(R.string.field_invalid_yaml)
     }
 }
 
@@ -77,7 +80,8 @@ private fun hasBlankKey(value: Any?): Boolean = when (value) {
 fun parseMapFragment(text: String, allowReference: Boolean = false): FieldValue = when (val parsed = parseFragment(text)) {
     is FieldValue.Value -> when {
         parsed.value is Map<*, *> -> if (hasBlankKey(parsed.value)) FieldValue.Invalid(R.string.field_invalid_map_key) else parsed
-        allowReference && parsed.value is String && isReference(parsed.value) -> parsed
+        // The engine reads a reference with spaces around it as text, so the spaces are cut before it is saved.
+        allowReference && parsed.value is String && isReference(parsed.value) -> FieldValue.Value(parsed.value.trim())
         else -> FieldValue.Invalid(R.string.field_invalid_map)
     }
     else -> parsed
@@ -87,7 +91,7 @@ fun parseMapFragment(text: String, allowReference: Boolean = false): FieldValue 
 fun parseListFragment(text: String, allowReference: Boolean = false): FieldValue = when (val parsed = parseFragment(text)) {
     is FieldValue.Value -> when {
         parsed.value is List<*> -> if (hasBlankKey(parsed.value)) FieldValue.Invalid(R.string.field_invalid_map_key) else parsed
-        allowReference && parsed.value is String && isReference(parsed.value) -> parsed
+        allowReference && parsed.value is String && isReference(parsed.value) -> FieldValue.Value(parsed.value.trim())
         else -> FieldValue.Invalid(R.string.field_invalid_list)
     }
     else -> parsed
@@ -129,6 +133,8 @@ fun mapFromPairs(pairs: List<Pair<String, String>>): FieldValue {
 fun insideQuotedScalar(text: String, position: Int): Boolean {
     var quote: Char? = null
     var previous: Char? = null
+    // An anchor (`&name`) or tag (`!tag`) in front of a value is part of the value's node, not a value of its own.
+    var property = false
     var index = 0
     while (index < position && index < text.length) {
         val char = text[index]
@@ -139,6 +145,10 @@ fun insideQuotedScalar(text: String, position: Int): Boolean {
                 quote = null
                 previous = char
             }
+        } else if (property) {
+            if (char.isWhitespace()) property = false
+        } else if ((char == '&' || char == '!') && (previous == null || previous in "[{,:-?")) {
+            property = true
         } else if ((char == '"' || char == '\'') && (previous == null || previous in "[{,:-?")) {
             quote = char
         } else if (!char.isWhitespace()) {
@@ -150,8 +160,14 @@ fun insideQuotedScalar(text: String, position: Int): Boolean {
 }
 
 /** Text a "변수 넣기" pick puts in a YAML fragment box: quoted, unless the cursor is already inside a quoted scalar. */
-fun fragmentRefInsert(text: String, start: Int, end: Int, template: String): String =
-    if (insideQuotedScalar(text, start) && insideQuotedScalar(text, end)) template else "\"$template\""
+fun fragmentRefInsert(text: String, start: Int, end: Int, template: String): String {
+    val quoted = "\"$template\""
+    val guess = if (insideQuotedScalar(text, start) && insideQuotedScalar(text, end)) template else quoted
+    // The reading of quotes above is a guess; when the guess does not leave a readable fragment but the other choice does, take that.
+    fun reads(inserted: String) = MacroParser().parseValue(text.replaceRange(start, end, inserted)) is ValueResult.Success
+    val other = if (guess == template) quoted else template
+    return if (!reads(guess) && reads(other)) other else guess
+}
 
 /** Text for a fragment box. Plain words stay plain; anything YAML would read differently is quoted. */
 fun fragmentText(value: Any?): String {
@@ -207,11 +223,34 @@ fun defaultInputFor(type: String, secret: Boolean): DefaultInput = when {
     else -> DefaultInput.Text
 }
 
-/** The backoff after a duration box reports [value]: an invalid entry keeps [previous] and reports the problem. */
+/** Milliseconds of a duration like `15s`, or null when it is not one or does not fit. */
+fun durationMillisOf(text: String): Long? {
+    val parts = splitDuration(text) ?: return null
+    val amount = parts.amount.toLongOrNull() ?: return null
+    val unit = when (parts.unit) { "h" -> 3_600_000L; "m" -> 60_000L; "s" -> 1_000L; else -> 1L }
+    return if (amount <= Long.MAX_VALUE / unit) amount * unit else null
+}
+
+/**
+ * The backoff after a duration box reports [value]: an invalid entry, or an interval over the
+ * engine's limit ([MAX_RETRY_BACKOFF_MILLIS]), keeps [previous] and reports the problem. A
+ * reference (`{{...}}`) is not a number here, so it is left to the validator.
+ */
 fun backoffAfter(previous: String, value: FieldValue): Pair<String, Int?> = when (value) {
     FieldValue.Unset -> "0ms" to null
-    is FieldValue.Value -> ((value.value as? String) ?: previous) to null
+    is FieldValue.Value -> {
+        val text = value.value as? String
+        if (text != null && splitDuration(text) != null && (durationMillisOf(text) ?: Long.MAX_VALUE) > MAX_RETRY_BACKOFF_MILLIS) {
+            previous to R.string.field_retry_backoff_too_long
+        } else (text ?: previous) to null
+    }
     is FieldValue.Invalid -> previous to value.message
+}
+
+/** The problem with a retry count box, or null: not a whole number, or outside 0..[MAX_RETRIES] (the engine's own limit). */
+fun retryMaxProblem(text: String): Int? {
+    val number = text.trim().toIntOrNull() ?: return R.string.field_invalid_integer
+    return if (number in 0..MAX_RETRIES) null else R.string.field_retry_max_range
 }
 
 /** The option a select box shows: what the draft holds now, not what the sheet opened with. */
@@ -250,5 +289,6 @@ fun availableRefs(doc: MacroDoc, at: StepRef?): List<RefChoice> {
     }
     listOf("trigger.text", "run.started_at", "run.id", "macro.name").forEach { refs += RefChoice(RefGroup.Built, it, "{{$it}}") }
     if (at?.list?.root == Root.ON_ERROR) refs += RefChoice(RefGroup.Built, "error.message", "{{error.message}}")
-    return refs
+    // A name the engine's reference syntax does not accept (`old-foo`) cannot be used, so it is not offered.
+    return refs.filter { isReference(it.template) }
 }

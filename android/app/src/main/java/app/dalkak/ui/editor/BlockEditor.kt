@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
+import app.dalkak.engine.model.VariableRefs
 import app.dalkak.engine.registry.BuildVariant
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
@@ -125,6 +126,7 @@ fun BlockEditor(
     var jumpCount by remember { mutableIntStateOf(0) }
     var noticeCount by remember { mutableIntStateOf(0) }
     var sheetError by remember { mutableStateOf<String?>(null) }
+    var sheetReshow by remember { mutableIntStateOf(0) }
     val requesters = remember { mutableMapOf<String, BringIntoViewRequester>() }
     val blockText = rememberBlockText()
     val byOwner = remember(issues, document) { issues.forBlocks(document, blockText).byOwner() }
@@ -138,9 +140,13 @@ fun BlockEditor(
         notice = null
         sheetError = null
         onEdit(change, after) { reason ->
-            val text = resources.getString(rejectionText(reason))
-            sheetError = text
-            notify(text)
+            // The sheet may already be hidden (dragged away before the warning), so it is shown again with its input.
+            sheetReshow++
+            rejectionText(reason)?.let { id ->
+                val text = resources.getString(id)
+                sheetError = text
+                notify(text)
+            }
         }
     }
     LaunchedEffect(sheet) { sheetError = null }
@@ -224,7 +230,7 @@ fun BlockEditor(
     }
     VariablesCard(scope) { sheet = Sheet.Variables }
 
-    CompositionLocalProvider(LocalSheetError provides sheetError) {
+    CompositionLocalProvider(LocalSheetError provides sheetError, LocalSheetReshow provides sheetReshow) {
     when (val current = sheet) {
         is Sheet.Add -> {
             val target = current.target
@@ -256,6 +262,7 @@ fun BlockEditor(
         Sheet.Variables -> VariablesSheet(
             initial = document.variables,
             uses = document::countVariableUses,
+            computedNames = VariableRefs.computedNameUses(document),
             validate = { MacroValidator.validate(document.withVariables(it)) },
             onApply = { decls, renames -> edit(after = { sheet = null }) { it.withVariables(decls).renameVariableRefs(renames) } },
             onDismiss = { sheet = null },
@@ -277,10 +284,12 @@ fun BlockEditor(
     }
 }
 
-private fun rejectionText(reason: RejectReason): Int = when (reason) {
+/** What to tell the user when a block edit was not applied; null when nothing needs saying. */
+internal fun rejectionText(reason: RejectReason): Int? = when (reason) {
     RejectReason.TextUnreadable -> R.string.editor_block_edit_unreadable
     RejectReason.EditNoLongerFits -> R.string.editor_block_edit_changed
     RejectReason.WouldNotReopen -> R.string.editor_block_edit_too_big
+    RejectReason.CommentsDeclined -> null
 }
 
 internal fun newIdSuffix(): String = java.util.UUID.randomUUID().toString().substring(0, 8)

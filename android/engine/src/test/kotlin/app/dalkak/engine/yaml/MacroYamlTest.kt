@@ -460,4 +460,17 @@ class YamlValueTest {
         val small = "\"" + "\t".repeat(100) + "\""
         assertEquals("\t".repeat(100), assertIs<ValueResult.Success>(MacroParser().parseValue(small)).value)
     }
+
+    @Test
+    fun aFragmentWhoseCanonicalFormHitsTheParserLimitsIsRejected() {
+        // The 1,500 character comment makes the text big, so its position budget is big; the 566 byte canonical form is not.
+        val key = "0".repeat(200)
+        val zeros = List(120) { 0L }
+        val canonical = writer.writeValue(mapOf(key to zeros))
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(canonical))
+        val text = "# " + "c".repeat(1500) + "\n{$key: [" + zeros.joinToString(", ") + "]}"
+        assertIs<ValueResult.Failure>(MacroParser().parseValue(text))
+        // The same value without the long comment, and a small one, are unaffected.
+        assertIs<ValueResult.Success>(MacroParser().parseValue("{k: [0, 1]}"))
+    }
 }

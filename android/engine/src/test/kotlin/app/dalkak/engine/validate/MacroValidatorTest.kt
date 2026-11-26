@@ -430,6 +430,19 @@ class MacroValidatorTest {
     }
 
     @Test
+    fun namesSetAfterAStopAreStillOfferedToTheStepsBehindIt() {
+        val doc = parsed("""
+            when: [{manual: {}}]
+            do:
+              - log: {message: a, save_as: before}
+              - stop: {}
+              - log: {message: b, save_as: behind}
+              - log: {message: c}
+        """)
+        assertEquals(setOf("before", "behind"), MacroValidator.availableOutputs(doc, "do[3]")!!.keys)
+    }
+
+    @Test
     fun issuesCarryACodeSoCallersNeedNotReadTheMessage() {
         val doc = parsed("""
             vars:

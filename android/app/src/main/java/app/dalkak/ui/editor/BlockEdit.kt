@@ -19,6 +19,8 @@ enum class RejectReason {
     EditNoLongerFits,
     /** The edited file would not read back to the same macro (a size or nesting limit, say). */
     WouldNotReopen,
+    /** The user cancelled the comment warning, so the edit was not made. Nothing is wrong, and nothing is said. */
+    CommentsDeclined,
 }
 
 /**

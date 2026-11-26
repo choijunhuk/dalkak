@@ -155,4 +155,33 @@ class VariableRefsTest {
         assertEquals("{{ b }} contains \"{{a}}\" and 'x'", Expressions.mapReferences("{{ a }} contains \"{{a}}\" and 'x'") { if (it == "a") "b" else null })
         assertFailsWith<IllegalArgumentException> { Expressions.mapReferences("{{a} == 1") { null } }
     }
+
+    @Test
+    fun aComputedVariableNameIsCountedNotFollowed() {
+        val d = doc("""
+            vars:
+              target: {type: string, default: old}
+              old: {type: string}
+            when: [{manual: {}}]
+            if:
+              - var.equals: {name: "{{vars.target}}", value: x}
+              - var.equals: {name: old, value: x}
+            do:
+              - var.set: {name: "{{vars.target}}", value: a}
+              - var.set: {name: old, value: a}
+              - if: {cond: "1 == 1", then: [{var.set: {name: "n_{{vars.target}}", value: a}}], else: [{repeat: {times: 2, do: [{var.set: {name: "{{vars.target}}", value: b}}]}}]}
+            on_error:
+              - var.set: {name: "{{vars.target}}", value: c}
+        """)
+        assertEquals(5, VariableRefs.computedNameUses(d))
+        // the default `old` is a plain value and is not renamed; the plain names are
+        val renamed = VariableRefs.rename(d, mapOf("old" to "fresh"))
+        assertEquals("old", renamed.variables.first { it.name == "target" }.default)
+        assertEquals(5, VariableRefs.computedNameUses(renamed))
+    }
+
+    @Test
+    fun anExpressionThatTokenizesIsRenamedEvenWhenItIsNotValid() {
+        assertEquals("{{vars.fresh}} ==", Expressions.mapReferences("{{vars.old}} ==") { if (it == "vars.old") "vars.fresh" else null })
+    }
 }
