@@ -30,6 +30,11 @@ class SecretDefaultLeakTest {
         "bad number under key" to "{$marker: 99999999999999999999}",
         "tagged" to "!!binary $marker",
         "tagged map key" to "{!!set $marker: 1}",
+        "undefined alias" to "*$marker",
+        "undefined alias in list" to "[*$marker]",
+        "undefined alias in map" to "{k: *$marker}",
+        "unknown tag handle" to "!$marker!item x",
+        "unknown escape" to "\"$marker\\q\"",
     )
 
     private fun text(type: String, default: String, secretFirst: Boolean): String {

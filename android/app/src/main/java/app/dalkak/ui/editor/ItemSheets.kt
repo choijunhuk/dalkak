@@ -392,7 +392,8 @@ private fun AdvancedOptions(
     if (open) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             DurationField(
-                stringResource(R.string.advanced_timeout), initial.timeout,
+                // The draft, not the opening value: the field is rebuilt when this section is reopened.
+                stringResource(R.string.advanced_timeout), options.timeout,
                 { value ->
                     val text = (value as? FieldValue.Value)?.value as? String
                     val problem = (value as? FieldValue.Invalid)?.message
@@ -412,7 +413,7 @@ private fun AdvancedOptions(
             )
             if (retryMax.isNotBlank()) {
                 DurationField(
-                    stringResource(R.string.advanced_backoff), initial.retry?.backoff?.takeIf { it != "0ms" },
+                    stringResource(R.string.advanced_backoff), backoff.takeIf { it != "0ms" },
                     { value ->
                         // An entry that is not a duration keeps the last good interval and blocks apply until fixed.
                         val (next, problem) = backoffAfter(backoff, value)

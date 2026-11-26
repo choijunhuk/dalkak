@@ -27,6 +27,37 @@ data class ParseError(val position: SourcePosition, val message: String, val pat
     val column: Int get() = position.column
 }
 
+private const val LIMIT_MESSAGE = "YAML 확장 또는 중첩이 너무 큽니다"
+private const val SYNTAX_LEAD_IN = "YAML 문법을 확인하세요"
+
+/**
+ * The YAML library's own wording for a syntax error. Only wording made of fixed text and token
+ * names passes; anything else is dropped, because the library quotes the document in some
+ * messages (an undefined alias name, an unknown tag, an unexpected character) and that text can
+ * be a secret variable's default. Line and column still say where the problem is.
+ */
+private val FIXED_SYNTAX_PROBLEMS = listOf(
+    Regex("""expected ',' or '[\]}]', but got (<[a-z -]+>|[:,?\[\]{}-])"""),
+    Regex("""expected <[a-z -]+>, but found '(<[a-z -]+>|[:,?\[\]{}-])'"""),
+    Regex("""could not find expected ':'"""),
+    Regex("""mapping values are not allowed here"""),
+    Regex("""found unexpected end of stream"""),
+    Regex("""did not find expected key"""),
+    Regex("""expected the node content, but found '(<[a-z -]+>|[:,?\[\]{}-])'"""),
+)
+
+internal fun syntaxMessage(problem: String?): String =
+    if (problem != null && FIXED_SYNTAX_PROBLEMS.any { it.matches(problem) }) "$SYNTAX_LEAD_IN: $problem"
+    else "$SYNTAX_LEAD_IN: 이 위치의 문법을 읽을 수 없습니다"
+
+private const val CANONICAL_LIMIT_MESSAGE = "정규 형식이 256 KB 제한을 넘었습니다"
+
+/** Only the engine's own fixed messages are passed on; a library exception's text may quote the document. */
+private fun unreadableMessage(e: RuntimeException): String {
+    val own = e.message?.takeIf { it == LIMIT_MESSAGE || it == CANONICAL_LIMIT_MESSAGE }
+    return "YAML을 읽을 수 없습니다: ${own ?: "형식을 확인하세요"}"
+}
+
 /** Converts only YAML's standard scalar, sequence, and mapping nodes. */
 class MacroParser {
     fun parse(text: String): ParseResult {
@@ -40,10 +71,10 @@ class MacroParser {
             val mark = e.problemMark.orElse(null)
             ParseResult.Failure(listOf(ParseError(
                 SourcePosition((mark?.line ?: 0) + 1, (mark?.column ?: 0) + 1),
-                "YAML 문법을 확인하세요: ${e.problem ?: e.message}"
+                syntaxMessage(e.problem)
             )))
         } catch (e: RuntimeException) {
-            ParseResult.Failure(listOf(ParseError(SourcePosition(), "YAML을 읽을 수 없습니다: ${e.message ?: "형식을 확인하세요"}")))
+            ParseResult.Failure(listOf(ParseError(SourcePosition(), unreadableMessage(e))))
         } catch (_: StackOverflowError) {
             ParseResult.Failure(listOf(ParseError(SourcePosition(), "YAML 중첩이 너무 깊습니다")))
         }
@@ -56,9 +87,9 @@ class MacroParser {
         return try {
             Reader(inputBytes).parseValue(text)
         } catch (e: MarkedYamlEngineException) {
-            ValueResult.Failure("YAML 문법을 확인하세요: ${e.problem ?: e.message}")
+            ValueResult.Failure(syntaxMessage(e.problem))
         } catch (e: RuntimeException) {
-            ValueResult.Failure("YAML을 읽을 수 없습니다: ${e.message ?: "형식을 확인하세요"}")
+            ValueResult.Failure(unreadableMessage(e))
         } catch (_: StackOverflowError) {
             ValueResult.Failure("YAML 중첩이 너무 깊습니다")
         }
@@ -355,7 +386,7 @@ class MacroParser {
         private fun <T> frozenList(values: List<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
         private fun <K, V> frozenMap(values: Map<K, V>): Map<K, V> = Collections.unmodifiableMap(LinkedHashMap(values))
 
-        private class ParseLimitException : RuntimeException("YAML 확장 또는 중첩이 너무 큽니다")
+        private class ParseLimitException : RuntimeException(LIMIT_MESSAGE)
 
         private companion object {
             val TOP_KEYS = setOf("dalkak", "id", "name", "version", "description", "enabled", "vars", "when", "if", "do", "on_error")
