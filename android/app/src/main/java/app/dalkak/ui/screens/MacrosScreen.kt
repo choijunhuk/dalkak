@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.DalkakSnapshot
@@ -51,6 +52,8 @@ import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.run.RunStatus
+import app.dalkak.store.BrokenMacro
+import app.dalkak.store.BrokenReason
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.components.EmptyState
 import app.dalkak.ui.components.Role
@@ -76,7 +79,9 @@ fun MacrosScreen(
     onEdit: (String) -> Unit,
     onEnabled: (String, Boolean) -> Unit,
     onHistory: (String) -> Unit,
+    onEditBroken: (String) -> Unit = {},
 ) {
+    val nothing = snapshot.macros.isEmpty() && snapshot.broken.isEmpty()
     var filter by rememberSaveable { mutableStateOf(MacroFilter.All) }
     val listState = rememberLazyListState()
     var showAddButton by remember { mutableStateOf(true) }
@@ -105,7 +110,7 @@ fun MacrosScreen(
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0),
         floatingActionButton = {
-            if (snapshot.macros.isNotEmpty() && showAddButton) {
+            if (!nothing && showAddButton) {
                 FloatingActionButton(
                     onClick = onCreate,
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -124,11 +129,11 @@ fun MacrosScreen(
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
-                bottom = if (snapshot.macros.isEmpty()) 24.dp else 128.dp,
+                bottom = if (nothing) 24.dp else 128.dp,
             ),
         ) {
             item { ScreenTitle(stringResource(R.string.tab_macros)) }
-            if (snapshot.macros.isEmpty()) {
+            if (nothing) {
                 item {
                     EmptyState(
                         icon = DalkakIcons.List,
@@ -168,6 +173,18 @@ fun MacrosScreen(
                 items(visible, key = { it.document.metadata.id }) { macro ->
                     val id = macro.document.metadata.id
                     MacroCard(macro.document, latest[id], { onEdit(id) }, { onEnabled(id, it) }, { onHistory(id) })
+                }
+            }
+            if (snapshot.broken.isNotEmpty()) {
+                item(key = "broken-header") {
+                    Text(
+                        stringResource(R.string.macros_broken_section),
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(start = 4.dp, top = 8.dp).semantics { heading() },
+                    )
+                }
+                items(snapshot.broken, key = { "broken-${it.id}" }) { broken ->
+                    BrokenCard(broken) { onEditBroken(broken.id) }
                 }
             }
         }
@@ -219,6 +236,42 @@ private fun MacroCard(
             )
         } else {
             RunLine(latest, modifier = row)
+        }
+    }
+}
+
+@Composable
+private fun BrokenCard(broken: BrokenMacro, onOpen: () -> Unit) {
+    val reason = stringResource(
+        when (broken.reason) {
+            BrokenReason.TOO_LARGE -> R.string.macros_broken_too_large
+            BrokenReason.UNREADABLE -> R.string.macros_broken_unreadable
+            BrokenReason.NOT_PARSEABLE -> R.string.macros_broken_not_parseable
+            BrokenReason.ID_MISMATCH -> R.string.macros_broken_id_mismatch
+            BrokenReason.INVALID -> R.string.macros_broken_invalid
+        },
+    )
+    val openable = broken.yaml != null
+    Card(
+        onClick = onOpen,
+        enabled = openable,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(16.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("${broken.id}.yaml", style = MaterialTheme.typography.titleMedium)
+            Text(
+                broken.detail?.let { stringResource(R.string.macros_broken_detail, reason, it) } ?: reason,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Text(
+                stringResource(if (openable) R.string.macros_broken_body else R.string.macros_broken_unreadable_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

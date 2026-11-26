@@ -152,6 +152,7 @@ fun MacroEditorScreen(
     onDelete: (String) -> Unit,
     onHistory: (String) -> Unit,
     knownMacros: List<MacroRef> = emptyList(),
+    startOnCode: Boolean = false,
 ) {
     val saveFailedText = stringResource(R.string.editor_save_failed)
     val resources = LocalResources.current
@@ -171,7 +172,7 @@ fun MacroEditorScreen(
     var savedId by rememberSaveable { mutableStateOf(initialId) }
     val initialChecked = remember(initialYaml, initialId) { inspectYaml(editor.text, initialId) }
     // A text that does not parse has no blocks to show, so start on the code tab.
-    var isCode by rememberSaveable { mutableStateOf(initialChecked.parsed !is ParseResult.Success) }
+    var isCode by rememberSaveable { mutableStateOf(startOnCode || initialChecked.parsed !is ParseResult.Success) }
     val scroll = if (isCode) codeScroll else blockScroll
     var issues by remember { mutableStateOf(initialChecked.issues) }
     var parsed by remember { mutableStateOf(initialChecked.parsed) }

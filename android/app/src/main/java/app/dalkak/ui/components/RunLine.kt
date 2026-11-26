@@ -14,6 +14,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
+import app.dalkak.engine.registry.Kind
+import app.dalkak.engine.registry.Registry
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.icons.DalkakIcons
@@ -31,12 +33,14 @@ internal fun RunLine(summary: RunSummary, modifier: Modifier = Modifier, title: 
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (title != null) Text(title, style = MaterialTheme.typography.titleMedium)
-            val status = runStatusText(summary.status)
+            val status = runLabelText(summary.kind, summary.status)
+            val trigger = Registry.find(summary.triggerType, Kind.TRIGGER)?.title ?: summary.triggerType
             Text(
                 stringResource(
-                    if (summary.dryRun) R.string.run_line_dry else R.string.run_line,
+                    if (summary.dryRun) R.string.run_line_trigger_dry else R.string.run_line_trigger,
                     status,
                     relativeRunTimeText(summary.endedAt),
+                    trigger,
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

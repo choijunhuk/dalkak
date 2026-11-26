@@ -163,3 +163,102 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 두 전수 검사에 별칭, 태그 핸들, 알 수 없는 이스케이프 모양을 추가했다.
 - 고급 설정을 접었다 펴면 타임아웃과 재시도 간격 입력이 처음 값으로 돌아가 보이던 것을 현재 초안 값으로 고쳤다(적용되는 값은 원래도 초안이었다).
 - 남긴 것: 앱 전수 검사의 표식이 문자열 하나라 숫자·불리언 기본값의 노출은 잡지 못한다. 비밀 입력칸의 실제 렌더링과 접근성 의미는 JVM 테스트로 확인하지 않는다(계측 테스트 과제). `default` 아래의 중첩 위치를 한도에 세지 않게 되어 일부 큰 기본값이 이전과 달리 받아들여진다. 타입 오류와 기본값 오류의 순서가 바뀌는 경우가 있다.
+
+## 2026-11-27 M3a
+
+백그라운드 실행. 이 단계의 기준은 "돌아야 할 때 돌았는가, 못 돌았으면 사용자가 아는가"다. 엔진은 고치지 않았다.
+
+### 구조
+
+- 실행을 화면에서 떼어 냈다. 매크로 읽기, 매크로별 줄 세우기, 엔진 호출, 기록 저장은 프로세스 수명의 `MacroRuntime`(`runtime/`)이 맡고, `DalkakApplication`이 만든다. 화면의 `DalkakState`는 이것의 스냅샷을 읽고 요청을 넘기기만 한다. 수동 실행과 트리거 실행은 같은 큐(`RunPipeline`)와 같은 기록 저장소를 쓴다. 알람, 부팅, 서비스가 액티비티 없이 프로세스를 시작할 수 있기 때문에 ViewModel 범위로는 둘 수 없다.
+- 큐, 일지, 엔진 호출, 기록은 Android 클래스가 없는 `RunPipeline`/`RunJournal`에 두어 JVM에서 시험한다. 트리거 판정은 `triggers/TriggerPlan.kt`, 상태 점검 판정은 `health/HealthCheck.kt`의 순수 함수다.
+- "실행되는 트리거" 목록은 `TriggerPlan.kt`의 바인딩 표(`ANDROID_TRIGGER_IDS`)에서 나온다. 편집기의 "아직 실행되지 않아요" 표시는 이 목록을 쓰므로 이번에 연결한 트리거(`time.at`, `time.every`, `battery.level`, `power.connected`, `power.disconnected`, `boot.completed`, `intent.received`)는 표시가 사라졌다. 액션과 조건이 처리 함수 표에서 목록을 얻는 방식과 같다.
+
+### 포그라운드 서비스
+
+- 켜진 매크로 중 서비스가 필요한 트리거(`boot.completed`를 뺀 나머지)를 쓰는 것이 하나라도 있으면 서비스를 띄우고 없으면 내린다(`BackgroundController`). `boot.completed`만 쓰는 매크로는 기다릴 것이 없어 서비스를 띄우지 않는다. 알림은 채널 중요도 낮음, "매크로 N개 대기 중"이다. N은 서비스가 기다리는 켜진 매크로 수다.
+- 타입은 `specialUse`다. 공식 문서(developer.android.com/develop/background-work/services/fgs/service-types)는 API 34(Android 14) 이상 대상 앱이 포그라운드 서비스마다 타입을 매니페스트에 선언하고 `FOREGROUND_SERVICE`에 더해 타입별 권한을 요청해야 한다고 적는다. `specialUse`는 "다른 타입에 맞지 않는 용도"이고 `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE">`에 용도를 자유 형식으로 적는다. 같은 문서는 이 값과 용도가 Play Console 제출 때 심사된다고 적는다. 즉 Play 출시 때 Play Console에서 `specialUse` 사용을 신고하고 사용 이유(사용자가 만든 매크로의 배터리·전원·시계·방송 트리거를 기다림)를 적어야 한다. 양식의 세부 항목(영상 요구 여부 등)은 이번에 확인하지 못했다. 이 문서의 `systemExempted` 항목은 정확한 알람 권한을 가진 앱도 허용 조건에 넣고 있으나, 그 타입은 시스템 면제 용도라 쓰지 않았다. 다른 타입(`dataSync`, `shortService` 등)은 용도가 달라 심사에서 거절될 가능성이 크다. 이 판단은 문서 읽기에서 나왔고 심사 결과는 확인하지 않았다.
+- 부팅 수신기에서 서비스를 시작할 수 있는지 확인했다(developer.android.com/about/versions/15/behavior-changes-15). Android 15는 `BOOT_COMPLETED` 수신기가 `dataSync`, `camera`, `mediaPlayback`, `phoneCall`, `mediaProjection`, `microphone` 타입을 시작하는 것을 막고, `specialUse`는 목록에 없다. 백그라운드에서 서비스를 시작할 수 있는 예외(developer.android.com/develop/background-work/services/fgs/restrictions-bg-start)에 `ACTION_BOOT_COMPLETED`, `ACTION_MY_PACKAGE_REPLACED`, `ACTION_TIME_CHANGED`, `ACTION_TIMEZONE_CHANGED`, "사용자 요청을 위한 정확한 알람"이 있다. 그 밖의 경로(정확한 알람 권한이 없는 부정확 알람)에서는 시작이 거부될 수 있다. 거부되면 예외를 삼키고 서비스는 멈춘 채로 두며, 상태 점검이 "서비스 멈춤"과 "다시 시작" 버튼을 보인다. 앱을 화면에 열면(`onResume`) 한 번 더 시작을 시도한다.
+- 서비스가 `START_STICKY`로 시스템에 의해 다시 살아나면 디스크의 매크로로 계획을 다시 만들고 수신기를 다시 등록한다. 프로세스가 시작될 때마다(`Application.onCreate`), 기기를 시작했을 때, 앱이 교체됐을 때, 정확한 알람 권한이 바뀌었을 때, 앱 화면이 열릴 때 계획을 다시 적용한다(`BootReceiver`, `onResume`). `boot.completed` 트리거가 없어도 적용된다. 매크로를 저장·삭제·켜기·끄기·복제하면 즉시 다시 적용한다. 적용은 멱등이다.
+- 서비스가 가진 수신기: 배터리(`ACTION_BATTERY_CHANGED`), 전원 연결·분리, 시계·시간대 변경, `intent.received`. 배터리와 전원 방송은 매니페스트에 선언해도 받을 수 없거나 제한돼 서비스 안에서 실행 중에만 받는다. 계획에 쓰는 매크로가 없는 종류는 등록하지 않는다.
+
+### 알람 (`time.at`, `time.every`)
+
+- 공식 문서(developer.android.com/develop/background-work/services/alarms)에서 확인한 것: Android 12 이상 대상 앱은 정확한 알람에 `SCHEDULE_EXACT_ALARM`(사용자가 허용) 또는 `USE_EXACT_ALARM`(자동 허용, 취소 불가, 제한된 용도, Play 정책 대상)을 선언해야 한다. Android 13 이상 대상의 새 설치는 `SCHEDULE_EXACT_ALARM`이 기본 허용되지 않는다. 쓰기 전에 `canScheduleExactAlarms()`로 확인하고, 사용자를 `ACTION_REQUEST_SCHEDULE_EXACT_ALARM` 화면으로 보낼 수 있다. 권한이 취소되면 앱이 멈추고 이후 정확한 알람이 모두 취소된다. 기기를 다시 시작하면 모든 알람이 지워지므로 `RECEIVE_BOOT_COMPLETED`로 다시 걸어야 한다.
+- 결정: `SCHEDULE_EXACT_ALARM`만 선언한다. `USE_EXACT_ALARM`은 알람·캘린더 앱용으로 Play가 제한하므로 쓰지 않는다. `time.at`은 권한이 있으면 `setExactAndAllowWhileIdle`, 없으면 `setAndAllowWhileIdle`(부정확, 몇 분 늦을 수 있음)로 걸고 상태 점검이 "정확한 알람 권한" 항목에 주의와 설정 화면 버튼을 보인다. `time.every`는 항상 부정확 알람이다(간격이 15분 이상이라 분 단위 정확도가 필요하지 않다). 권한 상태가 바뀌면(`ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`) 알람을 다시 건다.
+- `time.every` 최소 간격은 15분이다. 배터리 때문이다. 더 짧게 쓴 매크로는 15분으로 등록하고, 상태 점검이 "트리거를 조정했어요"로 알리며 그 매크로를 열 수 있다. 엔진 검증기는 고치지 않았고 등록 시점에 알린다. 첫 실행은 등록한 시각부터 한 간격 뒤다. 간격은 실행 시각부터 다시 센다(밀림이 쌓일 수 있고 정각 반복이 아니다).
+- 다음 알람 시각 계산(`TriggerTime.nextAt`): 지금보다 엄격히 뒤인 가장 가까운 벽시계 시각. 방금 울린 알람은 다음 날로 간다. 자정을 넘는 경우, 연말, 시간대 변경(시계·시간대 방송을 받으면 다시 계산), 서머타임 건너뜀(없는 시각은 그 뒤 첫 유효 시각)과 겹침(하루에 한 번, 첫 번째 시각)을 시험했다.
+- 알람이 걸린 시각을 `SharedPreferences`에 저장한다. 기기를 다시 시작하면(`Settings.Global.BOOT_COUNT`가 달라진 것으로 판단, 부팅 방송을 받지 못해도 다음 적용 때 잡힌다) 알람이 지워지므로 저장된 시각이 이미 1분 넘게 과거인 `time.at`/`time.every`는 "기기가 꺼져 있어 놓침" 기록(`MISSED`)을 매크로마다 한 번 남긴다. 놓친 실행을 되돌려 실행하지는 않는다.
+- 알람 방송이 오면 `goAsync()`로 실행 요청을 일지에 올릴 때까지 기다리고(최대 9초) 다음 알람을 건다.
+
+### 다른 트리거
+
+- `battery.level`: 두 번 읽은 값 사이에서 기준에 "도착하거나 뛰어넘은" 순간에만 발동한다(`BatteryCrossing.crossed`). 같은 쪽에 머무는 동안, 같은 값이 반복되는 동안, 서비스를 시작해 처음 읽은 값(기준선)에서는 발동하지 않는다. 기준에서 벗어나는 방향(20%에서 19%)도 발동하지 않는다. 20% 근처를 오르내리면 도착할 때마다 발동한다. 한계: 서비스가 꺼져 있던 동안 넘은 경계는 놓친다(기준선은 서비스를 시작할 때마다 다시 잡는다). 계획이 바뀔 때도 기준선이 다시 잡힌다.
+- `power.connected`, `power.disconnected`, `boot.completed`: 위 구조대로.
+- `time.at`의 `at`, `time.every`의 `interval`, `battery.level`의 `percent`, `intent.received`의 `action`이 `{{ }}` 템플릿이거나 허용 범위 밖이면 등록하지 못한다(트리거 값은 발동 전에 풀 수 없다). 조용히 빠뜨리지 않고 상태 점검의 "트리거 N개를 등록하지 못했거나 조정했어요"에 올리고 해당 매크로를 열 수 있게 한다.
+
+### `intent.received`의 방어
+
+`adb shell am broadcast -a <액션>`은 다른 앱도 보낼 수 있으므로 다음을 적용했다.
+
+1. 개발자 설정 스위치("adb 인텐트 트리거 허용", 기본 꺼짐)를 켜야 수신기가 등록된다. 꺼져 있으면 방송은 앱에 도달하지 않고, 그 매크로가 있으면 상태 점검이 주의로 알린다.
+2. 수신기는 매니페스트가 아니라 서비스 안에서 런타임에 등록한다(사용자가 정한 액션은 정적 인텐트 필터에 쓸 수 없다). 그래서 매니페스트의 내보낸 구성요소는 런처 액티비티뿐이다. 매크로가 정한 액션 문자열과 정확히 같은 방송만 필터에 들어가고, 받은 뒤에도 같은지 다시 비교한다.
+3. 액션은 `android.`, `com.android.`, `com.google.android.`로 시작하지 않는 `[A-Za-z][A-Za-z0-9_.]{0,127}`만 허용한다(시스템 방송에 매크로를 묶지 못하게). 맞지 않으면 등록하지 못한 트리거로 알린다.
+4. 방송에 실린 값은 `trigger.extras.<키>`로만 들어간다. 키는 `[A-Za-z_][A-Za-z0-9_]{0,63}`, 값은 문자열(4096자까지, 서로게이트 쌍을 자르지 않음)·숫자·불리언, 최대 20개이고 그 밖의 값(중첩, 목록, 다른 객체)은 버린다. 값을 읽는 중 예외가 나도 무시한다. 엔진은 트리거 값을 한 번 읽을 뿐 템플릿이나 식으로 다시 풀지 않는다(설계서 6절).
+5. 매크로마다 1분에 6번까지만 실행한다. 넘으면 그 창에서 한 번만 "버려짐" 기록을 남긴다(홍수가 실행 기록 200건 보관을 밀어내지 않게).
+
+남는 위험: 스위치가 켜져 있는 동안 이 기기의 어떤 앱이든 액션 문자열을 알면(`adb`로 확인하거나 추측) 그 매크로를 분당 6번까지 실행시킬 수 있다. 액션 문자열은 비밀이 아니다. 발신자를 확인하지 않는다(`getSentFromPackage`는 신뢰할 수 없고 API 34 이상에서만 있다). 그래서 `intent.received` 매크로에는 외부 전송 같은 위험한 동작을 넣지 않는 것이 안전하다. 액션 이름을 길고 예측하기 어렵게 짓는 것이 지금 가능한 유일한 완화다. 이후 단계에서 발신 앱 확인이나 매크로별 허용 목록을 검토한다.
+
+### 트리거가 채우는 `trigger.*` 값
+
+레지스트리는 트리거의 값 필드를 정의하지 않아 여기서 정한다. 모든 트리거가 `fired_at`(발동 시각, ISO-8601 UTC)을 채운다.
+
+| 트리거 | 값 |
+|---|---|
+| `manual` | 없음(이전과 같음) |
+| `time.at` | `at`("HH:mm"), `fired_at` |
+| `time.every` | `interval_ms`(적용된 간격), `fired_at` |
+| `battery.level` | `percent`(지금 잔량), `threshold`(설정값), `fired_at` |
+| `power.connected`, `power.disconnected` | `fired_at` |
+| `boot.completed` | `fired_at` |
+| `intent.received` | `action`, `extras`(맵), `fired_at` |
+
+### 실행 일지: 실행이 빠지지 않게
+
+- 실행 요청이 받아들여지면 곧바로 `files/run-journal/<runId>.json`에 "대기" 항목을 쓰고(원자적 교체), 실제 실행을 시작할 때 "실행 중"으로 바꾼다. 최종 기록을 저장한 뒤에 항목을 지운다. dry-run은 외부 효과가 없어 일지를 쓰지 않는다.
+- 프로세스가 시작할 때(`MacroRuntime.start`, 어떤 실행도 받기 전) 남아 있는 항목마다: 같은 실행 id의 최종 기록이 이미 있으면(기록 저장 후 정리 전에 죽음) 항목만 지우고, 없으면 `INTERRUPTED` 기록을 만든다. 문구는 "실행 중"이었는지("끝까지 실행됐는지 알 수 없어요. 외부로 요청이 이미 나갔을 수 있으니 결과를 직접 확인해 주세요")와 "대기 중"이었는지("실행되지 않았어요")를 구분한다. 매크로가 이미 삭제됐으면 항목만 지운다. 확정에 실패하면(디스크 오류) 항목을 남겨 다음 시작에 다시 시도한다.
+- 엔진의 `RunStatus`에는 "중단됨"이 없다. 엔진을 바꾸지 않고 앱 계층에서 표현했다: 기록은 `FAILED` 상태이고 저장소가 `RunKind`(`NORMAL`, `INTERRUPTED`, `NOT_STARTED`, `DROPPED`, `MISSED`)를 기록 파일과 요약 파일에 따로 둔다. 파일 이름의 상태 글자는 `F`라서 기존 "확인이 필요해요" 목록에 그대로 올라온다. `kind`가 없는 기존 기록은 `NORMAL`이다. 화면은 상태 글자 대신 "중단됨/시작하지 못함/버려짐/놓침"을 보인다.
+- 발동했지만 시작하지 못한 경우: 트리거 실행은 매크로를 큐 차례가 올 때 디스크에서 읽는다. 파일이 없거나(`NOT_STARTED`, "매크로 파일을 찾을 수 없어"), 읽을 수 없거나, 검증에 실패하면(오류의 첫 줄 포함) 그 트리거 종류로 `NOT_STARTED` 기록을 남기고 일지를 정리한다. 매크로 버전은 트리거를 등록한 때의 값이다.
+- 큐: 매크로마다 진행 중과 대기 중을 합쳐 10개까지(`MAX_PENDING_PER_MACRO`). 넘으면 실행하지 않고 `DROPPED` 기록("대기 중인 실행이 10개라 이번 실행은 버렸어요")을 즉시 남긴다. 같은 매크로는 수동·트리거 구분 없이 한 번에 하나씩 순서대로 돈다(설계서 7절의 기본 `queue`). `concurrency` 설정은 아직 없다.
+- 기록은 이미 트리거 종류를 담는다(`triggerType`). 실행 기록 상세는 "언제"에 트리거 이름을 보이고, 목록 줄은 "상태 · 시간 · 트리거"를 보인다.
+- 한계: 일지에 쓰기 전에 프로세스가 죽거나 일지를 쓰지 못하면(디스크 가득) 그 실행은 흔적이 없다. 알람이 울린 뒤 프로세스가 일지에 올리기 전에 죽으면 그 알람도 다시 걸리지 않고 다음 앱 시작에 다시 걸린다. 일지 쓰기 실패는 화면에 알린다.
+
+### 상태 점검과 홈
+
+- 판정은 순수 함수 `HealthCheck.evaluate`: 입력(매크로가 쓰는 트리거, 권한·서비스 상태, 최근 기록) → 항목과 전체 상태(정상/주의/멈춤). 매크로가 쓰는 항목만 나온다: 서비스(서비스가 필요한 트리거가 있을 때), 배터리 최적화(같은 조건), 정확한 알람(`time.at`이 있을 때), 알림 표시(서비스가 필요하거나 `notify` 액션이 있을 때), adb 트리거 설정(`intent.received`가 있을 때), 등록하지 못한 트리거, 열 수 없는 파일, 최근 24시간에 중단·시작 못함·버려짐·놓침(항상 표시, 없으면 정상). 정상 항목은 버튼이 없다. 서비스 멈춤은 "멈춤"(빨강), 나머지는 "주의"(주황)다.
+- 홈의 카드는 이 결과를 쓴다. 서비스가 필요한 매크로가 없으면 "문제 없어요"라고만 하고 서비스에 대해 아무것도 주장하지 않는다. 서비스가 필요하고 모든 것이 정상이면 "백그라운드에서 정상 동작 중"이다. 카드에서 "상태 점검" 화면으로 간다(DESIGN.md 6.1의 "● 켜짐" 알약은 아직 넣지 않았다).
+- 설계서/DESIGN.md 6.6 표의 "알림 접근 권한"(`notification.received`)과 "최근 24시간 누락 의심"은 이번 범위가 아니다. "중단된 실행" 항목이 후자의 일부를 맡는다(서비스가 죽어 놓친 알림 같은 누락은 아직 알 수 없다).
+- 배터리 최적화 예외(공식 문서: developer.android.com/training/monitoring-device-state/doze-standby): 앱이 사용자를 설정으로 보내는 방법은 `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`(대부분의 앱)이고, `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`(권한 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, 설정에 가지 않고 직접 추가)는 "허용되는 사용 사례"에 맞는 앱만 쓸 수 있다. 문서의 표는 "핵심 기능이 예약된 자동 동작인 작업 자동화 앱"을 허용으로 적는다. 그러나 이 앱의 핵심 기능이 Doze 때문에 깨지는지는 Play가 판단하고, 권한을 선언하면 Play가 정책 심사 항목으로 본다. 그래서 이번에는 권한을 추가하지 않고 설정 목록 화면(`ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`)으로 안내만 한다(`isIgnoringBatteryOptimizations`로 상태는 읽는다). 직접 요청은 Play 출시 심사를 거쳐 필요하면 `full` 변형이나 이후 단계에서 연다.
+- "알림 켜기" 버튼은 API 33 이상에서 아직 물은 적이 없으면 권한 요청, 아니면 앱 알림 설정 화면으로 보낸다. 알림이 꺼져 있어도 포그라운드 서비스는 돈다(알림만 보이지 않음).
+
+### 열 수 없는 매크로 파일, 개발자 설정
+
+- `MacroStore.listAll()`이 실행할 수 있는 매크로와 "열 수 없는 파일"(`BrokenMacro`: 이유 `TOO_LARGE`/`UNREADABLE`/`NOT_PARSEABLE`/`ID_MISMATCH`/`INVALID`, 엔진이 알려 주는 첫 문제의 줄과 문구, 읽을 수 있으면 원문)을 나눠 돌려준다. `list()`는 그대로다. 매크로 탭의 맨 아래에 "열 수 없는 파일" 구역이 이유와 "이 파일은 실행되지 않아요"를 보이고, 누르면 코드 탭으로 원문을 연다. 저장은 같은 id의 덮어쓰기를 허용한다(이전에는 로드 가능한 파일만 이전 id로 인정했다). 크기 초과·읽기 불가 파일은 원문을 얻을 수 없어 열 수 없다고만 표시한다. 상태 점검과 홈의 "확인이 필요해요"도 이런 파일을 센다. 이런 파일의 트리거는 실행되지 않는다(계획에서 빠진다).
+- 설정 > 개발자 화면을 처음 만들었다. 지금은 adb 인텐트 트리거 스위치 하나다. 나머지 묶음의 하위 화면은 이전처럼 없다.
+
+### 권한과 내보낸 구성요소
+
+추가한 권한(`play`/`full` 공통):
+
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`: 포그라운드 서비스와 그 타입.
+- `RECEIVE_BOOT_COMPLETED`: 기기 시작 후 알람과 서비스를 다시 걸기, `boot.completed`.
+- `SCHEDULE_EXACT_ALARM`: `time.at`의 정확한 알람. 없으면 부정확 알람으로 동작한다.
+
+내보낸 구성요소는 런처 `MainActivity` 하나다. 새 구성요소 `BackgroundService`, `AlarmReceiver`, `BootReceiver`는 모두 `exported=false`다(`BootReceiver`는 시스템 방송을, `AlarmReceiver`는 앱의 명시적 알람만 받는다). `intent.received`용 내보낸 수신기는 매니페스트에 없고 서비스가 런타임에 등록한다. 병합된 매니페스트에는 라이브러리가 더하는 `ProfileInstallReceiver`(내보냄, 시스템 권한으로 보호), `InitializationProvider`(내보내지 않음)와 `androidx.core`가 런타임 수신기 등록 때문에 더하는 앱 전용 서명 권한 `app.dalkak.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`이 있다. `AppManifestTest`는 권한 집합, 구성요소 집합, 내보낸 것이 런처뿐인지, 모든 구성요소가 `exported`를 명시하는지, 서비스 타입과 용도 설명, 수신기 필터를 검사한다.
+
+### 하지 않은 것, 단순화한 것
+
+- WorkManager, 오프라인 대기열(`retry.when_offline`)은 이번 범위가 아니다. `notification.received`, `wifi.*`, `webhook`, `sms.received`도 아니다.
+- 서비스가 꺼져 있던 동안의 배터리·전원 이벤트는 알 수 없다. 알람 트리거만 "놓침"을 기록한다.
+- 홈 알약 "● 켜짐", 설정의 "실행" 묶음(실패 알림, 동시 실행)은 없다. 실패 알림은 이번에도 없다.
+- 실제 기기·에뮬레이터에서 확인하지 않았다. 서비스, 알람, 방송, 일지 복구는 JVM 단위 테스트와 빌드·lint까지만 확인했다.

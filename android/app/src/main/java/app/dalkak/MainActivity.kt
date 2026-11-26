@@ -11,7 +11,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val state = ViewModelProvider(this)[DalkakState::class.java]
         setContent { DalkakApp(state) }
+    }
+
+    private val state by lazy { ViewModelProvider(this)[DalkakState::class.java] }
+
+    // The status check reads device settings, so look again when the user comes back from them. Coming to
+    // the foreground is also the moment Android lets a stopped service start again.
+    override fun onResume() {
+        super.onResume()
+        state.syncTriggers()
     }
 }

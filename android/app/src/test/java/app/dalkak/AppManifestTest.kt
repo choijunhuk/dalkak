@@ -3,23 +3,74 @@ package app.dalkak
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
+import org.w3c.dom.Element
 
 class AppManifestTest {
+    private val manifest = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        .parse(File("src/main/AndroidManifest.xml"))
+
+    private fun name(element: Element) = element.getAttribute("android:name")
+
     @Test
-    fun appDeclaresOnlyLauncherAndRequestedPermissions() {
-        val manifest = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-            .parse(File("src/main/AndroidManifest.xml"))
+    fun appDeclaresOnlyTheReasonedPermissions() {
         val permissions = manifest.getElementsByTagName("uses-permission")
+        // Every addition needs a reason in docs/DEVLOG.md. A permission nobody asked for must fail this test.
         assertEquals(
-            setOf("android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS"),
-            (0 until permissions.length).map {
-                permissions.item(it).attributes.getNamedItem("android:name").nodeValue
-            }.toSet(),
+            setOf(
+                "android.permission.INTERNET",
+                "android.permission.POST_NOTIFICATIONS",
+                "android.permission.FOREGROUND_SERVICE",
+                "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+                "android.permission.RECEIVE_BOOT_COMPLETED",
+                "android.permission.SCHEDULE_EXACT_ALARM",
+            ),
+            (0 until permissions.length).map { name(permissions.item(it) as Element) }.toSet(),
         )
-        val application = manifest.getElementsByTagName("application").item(0).childNodes
-        assertEquals(listOf("activity"), (0 until application.length).map { application.item(it).nodeName }.filterNot { it == "#text" })
-        assertEquals(".MainActivity", manifest.getElementsByTagName("activity").item(0)
-            .attributes.getNamedItem("android:name").nodeValue)
+    }
+
+    @Test
+    fun onlyTheLauncherActivityIsExported() {
+        val application = manifest.getElementsByTagName("application").item(0) as Element
+        assertEquals(".DalkakApplication", name(application))
+        val components = listOf("activity", "service", "receiver", "provider", "activity-alias")
+            .flatMap { tag -> (0 until manifest.getElementsByTagName(tag).length).map { manifest.getElementsByTagName(tag).item(it) as Element } }
+        assertEquals(
+            setOf(".MainActivity", ".service.BackgroundService", ".triggers.AlarmReceiver", ".triggers.BootReceiver"),
+            components.map(::name).toSet(),
+        )
+        // The intent filter alone must not export a component: every one says exported explicitly.
+        val exported = components.filter { it.getAttribute("android:exported") == "true" }.map(::name)
+        assertEquals(listOf(".MainActivity"), exported)
+        components.forEach { assertEquals(name(it), true, it.hasAttribute("android:exported")) }
+    }
+
+    @Test
+    fun theServiceIsASpecialUseForegroundServiceWithItsReason() {
+        val service = manifest.getElementsByTagName("service").item(0) as Element
+        assertEquals("specialUse", service.getAttribute("android:foregroundServiceType"))
+        val property = service.getElementsByTagName("property").item(0) as Element
+        assertEquals("android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE", property.getAttribute("android:name"))
+        assertEquals(false, property.getAttribute("android:value").isBlank())
+    }
+
+    @Test
+    fun theBootReceiverListensOnlyForBootReplacementAndTheExactAlarmSetting() {
+        val receivers = manifest.getElementsByTagName("receiver")
+        val boot = (0 until receivers.length).map { receivers.item(it) as Element }.first { name(it) == ".triggers.BootReceiver" }
+        val actions = boot.getElementsByTagName("action")
+        assertEquals(
+            setOf(
+                "android.intent.action.BOOT_COMPLETED",
+                "android.intent.action.MY_PACKAGE_REPLACED",
+                "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED",
+            ),
+            (0 until actions.length).map { name(actions.item(it) as Element) }.toSet(),
+        )
+        // The alarm receiver takes explicit intents only.
+        val alarm = (0 until receivers.length).map { receivers.item(it) as Element }.first { name(it) == ".triggers.AlarmReceiver" }
+        assertEquals(0, alarm.getElementsByTagName("intent-filter").length)
+        assertNull(alarm.getAttribute("android:permission").takeIf { it.isNotEmpty() })
     }
 }

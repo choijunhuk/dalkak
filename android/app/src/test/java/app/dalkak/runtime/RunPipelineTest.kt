@@ -1,0 +1,316 @@
+package app.dalkak.runtime
+
+import app.dalkak.engine.run.Executor
+import app.dalkak.engine.run.RunContext
+import app.dalkak.engine.run.RunStatus
+import app.dalkak.engine.run.TriggerEvent
+import app.dalkak.engine.spi.ActionHandler
+import app.dalkak.store.BrokenReason
+import app.dalkak.store.JsonRunStore
+import app.dalkak.store.MacroStore
+import app.dalkak.store.RunKind
+import java.io.File
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class RunPipelineTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    private val messages = object : RunMessages {
+        override fun interrupted(wasRunning: Boolean) = if (wasRunning) "interrupted while running" else "interrupted before start"
+        override fun notStarted(reason: BrokenReason?, detail: String?) = "not started: $reason"
+        override fun queueFull(limit: Int) = "queue full at $limit"
+        override fun tooOften() = "too often"
+        override fun missedWhileOff() = "missed"
+    }
+
+    private val macroYaml = """
+        dalkak: 1
+        id: deposit
+        name: Deposit
+        version: 2.0.0
+        when: [{ power.connected: {} }]
+        do:
+          - notify: { title: t, text: x }
+    """.trimIndent()
+
+    private inner class Rig(
+        maxPending: Int = 10,
+        val handler: ActionHandler = ActionHandler { _, _ -> emptyMap() },
+        dir: File = temporary.root,
+    ) {
+        val macros = MacroStore(File(dir, "macros"))
+        val runs = JsonRunStore(File(dir, "runs"))
+        val journal = RunJournal(File(dir, "journal"))
+        val recorded = AtomicInteger()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val pipeline = RunPipeline(
+            scope = scope, macros = macros, runs = runs, journal = journal,
+            executorFor = { lookup -> Executor(handler, macroLookup = lookup) },
+            messages = messages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
+            onRecorded = { _, _ -> recorded.incrementAndGet() },
+        )
+
+        fun request(trigger: String = "power.connected", dryRun: Boolean = false, id: String = "deposit") =
+            RunRequest(id, RunContext(TriggerEvent(trigger), dryRun = dryRun), null, "2.0.0")
+
+        fun awaitRecords(count: Int) = runBlocking {
+            withTimeout(5_000) { while (recorded.get() < count) delay(10) }
+        }
+
+        fun summaries(id: String = "deposit") = runs.history(id, 0, 50).records
+    }
+
+    @Test
+    fun aTriggerRunIsRecordedWithItsTriggerAndLeavesNoJournalEntry() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        val submission = rig.pipeline.submit(rig.request())
+        assertTrue(submission.accepted)
+        rig.awaitRecords(1)
+        val only = rig.summaries().single()
+        assertEquals(RunStatus.SUCCESS, only.status)
+        assertEquals("power.connected", only.triggerType)
+        assertEquals(RunKind.NORMAL, only.kind)
+        assertEquals("2.0.0", only.macroVersion)
+        assertTrue(rig.journal.list().isEmpty())
+    }
+
+    @Test
+    fun theJournalHasTheRunBeforeItStartsAndItsEntryNamesTheTrigger() {
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        runBlocking { withTimeout(5_000) { started.await() } }
+        val entry = rig.journal.list().single()
+        assertEquals("deposit", entry.macroId)
+        assertEquals("power.connected", entry.triggerType)
+        assertEquals(RunJournal.Stage.RUNNING, entry.stage)
+        assertTrue(rig.summaries().isEmpty())
+        gate.complete(Unit)
+        rig.awaitRecords(1)
+        assertTrue(rig.journal.list().isEmpty())
+    }
+
+    @Test
+    fun aRunThatDiesInTheMiddleIsFinishedAsInterruptedAtTheNextStart() {
+        val dir = temporary.newFolder()
+        val started = CompletableDeferred<Unit>()
+        // The first process: the action never returns, as if the process were killed during the request.
+        val before = Rig(handler = { _, _ -> started.complete(Unit); CompletableDeferred<Unit>().await(); emptyMap() }, dir = dir)
+        before.macros.save(macroYaml)
+        before.pipeline.submit(before.request(trigger = "time.at"))
+        runBlocking { withTimeout(5_000) { started.await() } }
+        assertTrue(before.summaries().isEmpty())
+
+        // The second process starts and finds the entry.
+        val after = Rig(dir = dir)
+        val recovered = after.pipeline.recoverInterrupted(setOf("deposit"))
+        assertEquals(setOf("deposit"), recovered)
+        val record = after.summaries().single()
+        assertEquals(RunKind.INTERRUPTED, record.kind)
+        assertEquals(RunStatus.FAILED, record.status)
+        assertEquals("time.at", record.triggerType)
+        assertEquals("2.0.0", record.macroVersion)
+        assertEquals("interrupted while running", record.failureReason)
+        assertTrue(after.journal.list().isEmpty())
+        // It reaches the "needs a look" list on the home screen.
+        assertEquals(listOf(record.id), after.runs.listUnreviewedFailures(setOf("deposit"), emptySet()).map { it.id })
+        // The next start has nothing left to do.
+        assertTrue(after.pipeline.recoverInterrupted(setOf("deposit")).isEmpty())
+        assertEquals(1, after.summaries().size)
+    }
+
+    @Test
+    fun aRunThatWasOnlyWaitingIsInterruptedWithADifferentSentence() {
+        val rig = Rig()
+        rig.journal.write(RunJournal.Entry("run-1", "deposit", "2.0.0", "intent.received", Instant.parse("2026-11-27T01:00:00Z"), RunJournal.Stage.QUEUED, null))
+        rig.pipeline.recoverInterrupted(setOf("deposit"))
+        val record = rig.summaries().single()
+        assertEquals("interrupted before start", record.failureReason)
+        assertEquals(Instant.parse("2026-11-27T01:00:00Z"), record.startedAt)
+        assertEquals(RunKind.INTERRUPTED, record.kind)
+    }
+
+    @Test
+    fun aRunThatFinishedIsLeftAloneEvenIfItsEntryWasNotCleaned() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(1)
+        val done = rig.summaries().single()
+        // Crash between saving the record and removing the entry.
+        rig.journal.write(RunJournal.Entry(done.id, "deposit", "2.0.0", "power.connected", done.startedAt, RunJournal.Stage.RUNNING, null))
+        assertTrue(rig.pipeline.recoverInterrupted(setOf("deposit")).isEmpty())
+        val after = rig.summaries()
+        assertEquals(1, after.size)
+        assertEquals(RunKind.NORMAL, after.single().kind)
+        assertEquals(RunStatus.SUCCESS, after.single().status)
+        assertTrue(rig.journal.list().isEmpty())
+    }
+
+    @Test
+    fun aDeletedMacrosJournalEntryIsDroppedWithoutARecord() {
+        val rig = Rig()
+        rig.journal.write(RunJournal.Entry("run-9", "gone", "1.0.0", "manual", Instant.now(), RunJournal.Stage.RUNNING, null))
+        assertTrue(rig.pipeline.recoverInterrupted(setOf("deposit")).isEmpty())
+        assertTrue(rig.journal.list().isEmpty())
+        assertTrue(rig.summaries("gone").isEmpty())
+    }
+
+    @Test
+    fun dryRunsAreNotJournaled() {
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        val stored = rig.macros.load("deposit")!!
+        rig.pipeline.submit(RunRequest("deposit", RunContext(TriggerEvent("manual"), dryRun = true), stored, "2.0.0"))
+        rig.awaitRecords(1)
+        assertTrue(rig.journal.list().isEmpty())
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun aTriggerThatFiresForAnUnreadableFileLeavesANotStartedRecord() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        File(temporary.root, "macros/deposit.yaml").writeText("dalkak: 1\nid: deposit\nname: [broken\n")
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(1)
+        val record = rig.summaries().single()
+        assertEquals(RunKind.NOT_STARTED, record.kind)
+        assertEquals(RunStatus.FAILED, record.status)
+        assertEquals("not started: NOT_PARSEABLE", record.failureReason)
+        assertEquals("power.connected", record.triggerType)
+        // The version the trigger was registered with is kept.
+        assertEquals("2.0.0", record.macroVersion)
+        assertTrue(rig.journal.list().isEmpty())
+        assertEquals(1, rig.runs.listUnreviewedFailures(setOf("deposit"), emptySet()).size)
+    }
+
+    @Test
+    fun aTriggerForAFileThatFailsValidationAndAMissingFileAreRecordedToo() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        val file = File(temporary.root, "macros/deposit.yaml")
+        file.writeText(macroYaml.replace("notify: { title: t, text: x }", "no.such.action: {}"))
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(1)
+        assertEquals("not started: INVALID", rig.summaries().single().failureReason)
+
+        file.delete()
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(2)
+        val kinds = rig.summaries().map { it.failureReason }
+        assertTrue(kinds.toString(), "not started: null" in kinds)
+        assertTrue(rig.summaries().all { it.kind == RunKind.NOT_STARTED })
+    }
+
+    @Test
+    fun theQueueRunsOneAtATimeInOrderAndDropsBeyondTheLimitWithARecord() {
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val running = AtomicInteger()
+        val maxRunning = AtomicInteger()
+        val gate = CompletableDeferred<Unit>()
+        val rig = Rig(maxPending = 3, handler = { _, params ->
+            val now = running.incrementAndGet()
+            maxRunning.updateAndGet { maxOf(it, now) }
+            order += params.getValue("title") as String
+            gate.await()
+            running.decrementAndGet()
+            emptyMap()
+        })
+        rig.macros.save(macroYaml.replace("title: t", "title: '{{trigger.n}}'"))
+        fun fire(n: Int) = rig.pipeline.submit(
+            RunRequest("deposit", RunContext(TriggerEvent("intent.received", mapOf("n" to "run-$n"))), null, "2.0.0"),
+        )
+        val results = (1..5).map { fire(it) }
+        assertEquals(listOf(true, true, true, false, false), results.map { it.accepted })
+        // The two that did not fit were recorded at once, as dropped.
+        runBlocking { results.forEach { it.recorded.join() } }
+        rig.awaitRecords(2)
+        val dropped = rig.summaries().filter { it.kind == RunKind.DROPPED }
+        assertEquals(2, dropped.size)
+        assertTrue(dropped.all { it.failureReason == "queue full at 3" && it.status == RunStatus.FAILED && it.triggerType == "intent.received" })
+        gate.complete(Unit)
+        rig.awaitRecords(5)
+        assertEquals(1, maxRunning.get())
+        assertEquals(3, order.size)
+        assertEquals(3, rig.summaries().count { it.kind == RunKind.NORMAL })
+        // Room is free again once the queue has drained.
+        assertTrue(fire(6).accepted)
+    }
+
+    @Test
+    fun differentMacrosHaveSeparateQueues() {
+        val gate = CompletableDeferred<Unit>()
+        val rig = Rig(maxPending = 1, handler = { _, _ -> gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        rig.macros.save(macroYaml.replace("id: deposit", "id: other"))
+        assertTrue(rig.pipeline.submit(rig.request(id = "deposit")).accepted)
+        assertTrue(rig.pipeline.submit(rig.request(id = "other")).accepted)
+        assertFalse(rig.pipeline.submit(rig.request(id = "deposit")).accepted)
+        gate.complete(Unit)
+    }
+
+    @Test
+    fun manualAndTriggerRunsOfOneMacroShareTheQueueAndTheRecords() {
+        val gate = CompletableDeferred<Unit>()
+        val running = AtomicInteger()
+        val maxRunning = AtomicInteger()
+        val rig = Rig(handler = { _, _ ->
+            maxRunning.updateAndGet { maxOf(it, running.incrementAndGet()) }
+            gate.await()
+            running.decrementAndGet()
+            emptyMap()
+        })
+        rig.macros.save(macroYaml)
+        val stored = rig.macros.load("deposit")!!
+        rig.pipeline.submit(RunRequest("deposit", RunContext(TriggerEvent("manual")), stored, "2.0.0"))
+        rig.pipeline.submit(rig.request(trigger = "time.every"))
+        gate.complete(Unit)
+        rig.awaitRecords(2)
+        assertEquals(1, maxRunning.get())
+        assertEquals(setOf("manual", "time.every"), rig.summaries().map { it.triggerType }.toSet())
+    }
+
+    @Test
+    fun systemRecordsCanBeWrittenForMissedRunsAndAreFoundByTheDailyCheck() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        runBlocking { rig.pipeline.recordSystem("deposit", "2.0.0", "time.at", RunKind.MISSED, "missed") }
+        val missed = rig.summaries().single()
+        assertEquals(RunKind.MISSED, missed.kind)
+        assertEquals("time.at", missed.triggerType)
+        val since = Instant.now().minusSeconds(24 * 3600)
+        assertEquals(listOf(missed.id), rig.runs.listSystemIssuesSince("deposit", since).map { it.id })
+        assertTrue(rig.runs.listSystemIssuesSince("deposit", Instant.now().plusSeconds(60)).isEmpty())
+    }
+
+    @Test
+    fun forgettingAMacroClearsItsJournalAndItsQueue() {
+        val rig = Rig()
+        rig.journal.write(RunJournal.Entry("run-1", "deposit", "2.0.0", "manual", Instant.now(), RunJournal.Stage.QUEUED, null))
+        rig.pipeline.forget("deposit")
+        assertNull(rig.journal.list().firstOrNull())
+        assertNotNull(rig.pipeline)
+    }
+}

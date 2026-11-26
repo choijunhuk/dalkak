@@ -2,6 +2,10 @@ package app.dalkak.ui
 
 import android.Manifest
 import android.os.Build
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -19,6 +23,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.core.net.toUri
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -45,9 +50,12 @@ import androidx.navigation.navArgument
 import app.dalkak.DalkakState
 import app.dalkak.R
 import app.dalkak.engine.run.TriggerEvent
+import app.dalkak.health.HealthAction
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.editor.MacroRef
 import app.dalkak.store.StoredRun
+import app.dalkak.ui.screens.DeveloperSettingsScreen
+import app.dalkak.ui.screens.HealthScreen
 import app.dalkak.ui.screens.HomeScreen
 import app.dalkak.ui.screens.MacroEditorScreen
 import app.dalkak.ui.screens.MacrosScreen
@@ -61,6 +69,8 @@ import kotlinx.coroutines.launch
 private const val EDITOR = "editor/{id}?template={template}"
 private const val HISTORY = "history/{id}"
 private const val RUN = "run/{macroId}/{id}"
+private const val HEALTH = "health"
+private const val DEVELOPER = "settings/developer"
 private const val HISTORY_PAGE_SIZE = 20
 
 @Composable
@@ -69,6 +79,8 @@ fun DalkakApp(state: DalkakState) {
         val nav = rememberNavController()
         val current by nav.currentBackStackEntryAsState()
         val snapshot by state.snapshot.collectAsState()
+        val health by state.health.collectAsState()
+        val intentEnabled by state.intentTriggersEnabled.collectAsState()
         val context = LocalContext.current
         val resources = LocalResources.current
         val scope = rememberCoroutineScope()
@@ -133,7 +145,7 @@ fun DalkakApp(state: DalkakState) {
                     if (snapshot.loading) Loading()
                     else {
                         LaunchedEffect(Unit) { state.refreshTodayCounts() }
-                        HomeScreen(snapshot, create, openRun)
+                        HomeScreen(snapshot, health, create, openRun, onHealth = { nav.navigate(HEALTH) })
                     }
                 }
                 composable(Tab.Macros.route) {
@@ -144,10 +156,46 @@ fun DalkakApp(state: DalkakState) {
                         onEdit = { nav.navigate("editor/$it") },
                         onEnabled = state::setEnabled,
                         onHistory = { nav.navigate("history/$it") },
+                        onEditBroken = { nav.navigate("editor/$it") },
                     )
                 }
                 composable(Tab.Market.route) { MarketScreen() }
-                composable(Tab.Settings.route) { SettingsScreen() }
+                composable(Tab.Settings.route) { SettingsScreen(onOpenDeveloper = { nav.navigate(DEVELOPER) }) }
+                composable(DEVELOPER) {
+                    DeveloperSettingsScreen(intentEnabled, state::setIntentTriggersEnabled, back)
+                }
+                composable(HEALTH) {
+                    LaunchedEffect(Unit) { state.refreshHealth() }
+                    HealthScreen(health, back) { item ->
+                        when (item.action) {
+                            HealthAction.RESTART_SERVICE -> state.restartService()
+                            HealthAction.OPEN_BATTERY_SETTINGS ->
+                                openSettings(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            HealthAction.OPEN_EXACT_ALARM_SETTINGS -> if (Build.VERSION.SDK_INT >= 31) {
+                                openSettings(
+                                    context,
+                                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:${context.packageName}".toUri()),
+                                )
+                            }
+                            HealthAction.REQUEST_NOTIFICATIONS -> {
+                                val asked = context.getSharedPreferences("run_ui", Context.MODE_PRIVATE)
+                                    .getBoolean("asked_notifications", false)
+                                if (Build.VERSION.SDK_INT >= 33 && !asked) {
+                                    askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    openSettings(
+                                        context,
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                                    )
+                                }
+                            }
+                            HealthAction.OPEN_DEVELOPER_SETTINGS -> nav.navigate(DEVELOPER)
+                            HealthAction.OPEN_RUNS -> item.target?.let { nav.navigate("history/$it") }
+                            HealthAction.OPEN_EDITOR -> item.target?.let { nav.navigate("editor/$it") }
+                            null -> Unit
+                        }
+                    }
+                }
                 composable(
                     EDITOR,
                     arguments = listOf(navArgument("template") {
@@ -166,14 +214,17 @@ fun DalkakApp(state: DalkakState) {
                         }
                         val template = entry.arguments?.getString("template")?.let(MacroTemplate::valueOf)
                         val initial = snapshot.macros.firstOrNull { it.document.metadata.id == (savedId ?: id) }
+                        // A file that cannot run opens in the code tab with its raw text so it can be fixed.
+                        val broken = if (initial == null) snapshot.broken.firstOrNull { it.id == id } else null
                         val templateYaml = remember(entry) { template?.yaml(context, id) }
-                        val initialYaml = initial?.yaml ?: templateYaml
+                        val initialYaml = initial?.yaml ?: broken?.yaml ?: templateYaml
                         if (initialYaml == null) {
                             MissingFile(back)
                         } else {
                             MacroEditorScreen(
                                 initialYaml = initialYaml,
-                                initialId = initial?.document?.metadata?.id,
+                                initialId = initial?.document?.metadata?.id ?: broken?.id,
+                                startOnCode = broken != null,
                                 onBack = back,
                                 onSave = { yaml, previousId -> state.save(entry.id, yaml, previousId) },
                                 onRun = { macro, dry -> state.requestRun(macro, dry) },
@@ -196,6 +247,7 @@ fun DalkakApp(state: DalkakState) {
                 composable(HISTORY) { entry ->
                     val id = requireNotNull(entry.arguments?.getString("id"))
                     val name = snapshot.macros.firstOrNull { it.document.metadata.id == id }?.document?.metadata?.name
+                        ?: snapshot.broken.firstOrNull { it.id == id }?.id
                     if (snapshot.loading) Loading()
                     else if (name == null) MissingFile(back)
                     else {
@@ -248,6 +300,15 @@ fun DalkakApp(state: DalkakState) {
                 }
             }
         }
+    }
+}
+
+/** The system screens the status check sends the user to. A device without one gets nothing, not a crash. */
+private fun openSettings(context: Context, intent: Intent) {
+    try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: ActivityNotFoundException) {
+        // Some devices do not ship the screen.
     }
 }
 

@@ -13,18 +13,42 @@ import java.time.Instant
 import java.util.Locale
 import java.util.logging.Logger
 
+/**
+ * Why a record exists. [NORMAL] records come from the engine. The others are written by the app when a
+ * run did not complete the normal way, so a trigger that fired always leaves a trace.
+ */
+enum class RunKind {
+    NORMAL,
+
+    /** The process died while the run was waiting or running. */
+    INTERRUPTED,
+
+    /** The trigger fired but the macro could not be started (unreadable, invalid). */
+    NOT_STARTED,
+
+    /** The trigger fired but the macro's queue was full or the trigger came too often. */
+    DROPPED,
+
+    /** The run was due while the device was off. */
+    MISSED,
+}
+
 interface RunStore {
-    fun save(record: RunRecord, yamlHash: String?)
+    fun save(record: RunRecord, yamlHash: String?, kind: RunKind = RunKind.NORMAL)
     fun listSummaries(macroId: String, limit: Int = 10): List<RunSummary>
     fun history(macroId: String, offset: Int, limit: Int): RunPage
     fun load(macroId: String, runId: String): StoredRun?
     fun countStartedBetween(macroId: String, start: Instant, end: Instant): Int
     fun deleteMacro(macroId: String)
+    fun listSystemIssuesSince(macroId: String, since: Instant): List<RunSummary>
 }
 
 private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
 
-data class StoredRun(val record: RunRecord, val yamlHash: String?)
+private fun readKind(json: JSONObject): RunKind =
+    if (json.has("kind")) RunKind.valueOf(json.getString("kind").uppercase()) else RunKind.NORMAL
+
+data class StoredRun(val record: RunRecord, val yamlHash: String?, val kind: RunKind = RunKind.NORMAL)
 data class RunPage(val records: List<RunSummary>, val nextOffset: Int?)
 
 data class RunSummary(
@@ -38,6 +62,7 @@ data class RunSummary(
     val dryRun: Boolean,
     val failureReason: String?,
     val yamlHash: String?,
+    val kind: RunKind = RunKind.NORMAL,
 )
 
 class JsonRunStore(
@@ -50,16 +75,16 @@ class JsonRunStore(
     }
 
     @Synchronized
-    fun save(record: RunRecord) = save(record, null)
+    fun save(record: RunRecord) = save(record, null, RunKind.NORMAL)
 
     @Synchronized
-    override fun save(record: RunRecord, yamlHash: String?) {
+    override fun save(record: RunRecord, yamlHash: String?, kind: RunKind) {
         val folder = folder(record.macroId)
         require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
         val file = File(folder, fileName(record))
-        atomicWrite(file, RunRecordJson.encode(record, yamlHash))
+        atomicWrite(file, RunRecordJson.encode(record, yamlHash, kind))
         try {
-            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash)))
+            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash, kind)))
         } catch (failure: IOException) {
             if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
             throw failure
@@ -117,6 +142,17 @@ class JsonRunStore(
             .sortedWith(compareByDescending<RunSummary> { it.endedAt }.thenByDescending { it.id })
             .toList()
 
+    /** Newest first. Reads only the small summary files, newest back to [since]. */
+    @Synchronized
+    override fun listSystemIssuesSince(macroId: String, since: Instant): List<RunSummary> {
+        val sinceMillis = since.toEpochMilli()
+        return retainedFiles(folder(macroId)).asReversed().asSequence()
+            .takeWhile { (it.name.substringBefore('.').toLongOrNull() ?: 0L) >= sinceMillis }
+            .mapNotNull { readSummary(summaryFile(it)) }
+            .filter { it.kind != RunKind.NORMAL }
+            .toList()
+    }
+
     @Synchronized
     override fun deleteMacro(macroId: String) {
         val folder = folder(macroId)
@@ -152,15 +188,15 @@ class JsonRunStore(
                         if (file.name != "${stored.record.id}.json") return@forEach
                         val safe = stored.record.withoutHttpRequestPayloads()
                         val migrated = File(folder, fileName(safe))
-                        atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
-                        atomicWrite(migrated, RunRecordJson.encode(safe, stored.yamlHash))
-                        atomicWrite(summaryFile(migrated), summaryJson(summary(safe, stored.yamlHash)))
+                        atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                        atomicWrite(migrated, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                        atomicWrite(summaryFile(migrated), summaryJson(summary(safe, stored.yamlHash, stored.kind)))
                         if (!file.delete()) LOGGER.warning("기존 실행 기록 정리에 실패했습니다: ${file.name}")
                     } else if (!summaryFile(file).isFile) {
                         read(file)?.let { stored ->
                             val safe = stored.record.withoutHttpRequestPayloads()
-                            atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
-                            atomicWrite(summaryFile(file), summaryJson(summary(safe, stored.yamlHash)))
+                            atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                            atomicWrite(summaryFile(file), summaryJson(summary(safe, stored.yamlHash, stored.kind)))
                         }
                     }
                 } catch (failure: IOException) {
@@ -204,7 +240,7 @@ class JsonRunStore(
 
     private fun summaryFile(file: File) = File(file.parentFile, file.name.removeSuffix(".json") + ".summary.json")
 
-    private fun summary(record: RunRecord, yamlHash: String?) = RunSummary(
+    private fun summary(record: RunRecord, yamlHash: String?, kind: RunKind) = RunSummary(
         record.id, record.macroId, record.macroVersion, record.triggerType,
         record.startedAt, record.endedAt, record.status, record.dryRun,
         if (record.status == RunStatus.FAILED) record.errorMessage
@@ -212,6 +248,7 @@ class JsonRunStore(
             ?: record.steps.lastOrNull { it.attemptErrors.isNotEmpty() }?.attemptErrors?.lastOrNull()
         else null,
         yamlHash,
+        kind,
     )
 
     private fun summaryJson(summary: RunSummary) = JSONObject().apply {
@@ -225,6 +262,7 @@ class JsonRunStore(
         put("dryRun", summary.dryRun)
         put("failureReason", summary.failureReason ?: JSONObject.NULL)
         put("yamlHash", summary.yamlHash ?: JSONObject.NULL)
+        if (summary.kind != RunKind.NORMAL) put("kind", summary.kind.name.lowercase())
     }.toString()
 
     private fun readSummary(file: File): RunSummary? = try {
@@ -234,6 +272,7 @@ class JsonRunStore(
             json.getString("triggerType"), Instant.parse(json.getString("startedAt")),
             Instant.parse(json.getString("endedAt")), RunStatus.valueOf(json.getString("status").uppercase()),
             json.getBoolean("dryRun"), json.nullableString("failureReason"), json.nullableString("yamlHash"),
+            readKind(json),
         )
         summary.takeIf {
             it.macroId == file.parentFile?.name &&
@@ -259,8 +298,8 @@ class JsonRunStore(
 }
 
 object RunRecordJson {
-    fun encode(record: RunRecord, yamlHash: String? = null): String =
-        encodeRecord(record, preserveNumberTypes = true, yamlHash = yamlHash)
+    fun encode(record: RunRecord, yamlHash: String? = null, kind: RunKind = RunKind.NORMAL): String =
+        encodeRecord(record, preserveNumberTypes = true, yamlHash = yamlHash, kind = kind)
 
     fun forClipboard(record: RunRecord, yamlHash: String? = null): String =
         encodeRecord(record, preserveNumberTypes = false, yamlHash = yamlHash)
@@ -268,7 +307,12 @@ object RunRecordJson {
     fun forClipboardIfSmall(record: RunRecord, yamlHash: String? = null, maxBytes: Int = 256 * 1024): String? =
         forClipboard(record, yamlHash).takeIf { it.toByteArray(Charsets.UTF_8).size <= maxBytes }
 
-    private fun encodeRecord(record: RunRecord, preserveNumberTypes: Boolean, yamlHash: String?): String = JSONObject().apply {
+    private fun encodeRecord(
+        record: RunRecord,
+        preserveNumberTypes: Boolean,
+        yamlHash: String?,
+        kind: RunKind = RunKind.NORMAL,
+    ): String = JSONObject().apply {
         put("id", record.id)
         put("macroId", record.macroId)
         put("macroVersion", record.macroVersion)
@@ -280,6 +324,7 @@ object RunRecordJson {
         put("errorMessage", record.errorMessage ?: JSONObject.NULL)
         put("droppedStepCount", record.droppedStepCount)
         if (yamlHash != null) put("yamlHash", yamlHash)
+        if (kind != RunKind.NORMAL) put("kind", kind.name.lowercase())
         put("steps", JSONArray().apply {
             record.steps.forEach { step ->
                 put(JSONObject().apply {
@@ -328,7 +373,7 @@ object RunRecordJson {
             errorMessage = value.nullableString("errorMessage"),
             droppedStepCount = value.getInt("droppedStepCount"),
         )
-        StoredRun(record, value.nullableString("yamlHash"))
+        StoredRun(record, value.nullableString("yamlHash"), readKind(value))
     }
 
     fun fields(values: Map<String, Any?>): String = jsonMap(values, preserveNumberTypes = false).toString(2)

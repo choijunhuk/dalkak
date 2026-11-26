@@ -11,6 +11,23 @@ import java.io.IOException
 
 data class StoredMacro(val yaml: String, val document: MacroDoc)
 
+enum class BrokenReason { TOO_LARGE, UNREADABLE, NOT_PARSEABLE, ID_MISMATCH, INVALID }
+
+/**
+ * A `<id>.yaml` file that is on disk but cannot run. [yaml] is the raw text when it could be read, so
+ * the code editor can open it. [detail] is the first problem in the engine's words (line included).
+ */
+data class BrokenMacro(val id: String, val yaml: String?, val reason: BrokenReason, val detail: String?)
+
+data class MacroListing(val macros: List<StoredMacro>, val broken: List<BrokenMacro>)
+
+/** What reading one file gave. Triggers use this to say why a macro could not start. */
+sealed interface LoadResult {
+    data class Loaded(val macro: StoredMacro) : LoadResult
+    data class Broken(val broken: BrokenMacro) : LoadResult
+    data object Missing : LoadResult
+}
+
 class MacroStore(private val directory: File) {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("매크로 저장 폴더를 만들 수 없습니다.")
@@ -23,6 +40,17 @@ class MacroStore(private val directory: File) {
         ?.sortedBy { it.document.metadata.name }
         ?.toList()
         ?: emptyList()
+
+    /** Every `<id>.yaml`: the ones that can run and the ones that cannot (with the reason). */
+    fun listAll(): MacroListing {
+        val files = directory.listFiles()?.filter { it.isFile && it.name.endsWith(".yaml") && ID.matches(it.name.removeSuffix(".yaml")) }
+            .orEmpty()
+        val loaded = files.map { inspect(it) }
+        return MacroListing(
+            loaded.filterIsInstance<LoadResult.Loaded>().map { it.macro }.sortedBy { it.document.metadata.name },
+            loaded.filterIsInstance<LoadResult.Broken>().map { it.broken }.sortedBy { it.id },
+        )
+    }
 
     /**
      * Ids of the macro files on disk, or null when the directory could not be read.
@@ -38,6 +66,10 @@ class MacroStore(private val directory: File) {
 
     fun load(id: String): StoredMacro? = loadFile(file(id))
 
+    fun loadResult(id: String): LoadResult = inspect(file(id))
+
+    fun brokenFile(id: String): BrokenMacro? = (inspect(file(id)) as? LoadResult.Broken)?.broken
+
     @Synchronized
     fun save(yaml: String, previousId: String? = null): StoredMacro {
         val parsed = MacroParser().parse(yaml)
@@ -49,7 +81,8 @@ class MacroStore(private val directory: File) {
         val target = file(id)
         if (previousId != null) {
             require(previousId == id) { "저장된 매크로의 id는 바꿀 수 없습니다. 복제를 사용하세요." }
-            require(load(previousId) != null) { "기존 매크로를 찾을 수 없습니다." }
+            // A file that cannot run may be saved over with a fixed text, so the file can be repaired in the editor.
+            require(file(previousId).isFile) { "기존 매크로를 찾을 수 없습니다." }
         }
         require(!target.exists() || previousId == id) { "같은 id의 매크로가 이미 있습니다." }
         atomicWrite(target, yaml)
@@ -98,16 +131,25 @@ class MacroStore(private val directory: File) {
         return File(directory, "$id.yaml")
     }
 
-    private fun loadFile(file: File): StoredMacro? {
-        if (!file.isFile || !file.name.endsWith(".yaml")) return null
+    private fun loadFile(file: File): StoredMacro? = (inspect(file) as? LoadResult.Loaded)?.macro
+
+    private fun inspect(file: File): LoadResult {
+        if (!file.isFile || !file.name.endsWith(".yaml")) return LoadResult.Missing
         val id = file.name.removeSuffix(".yaml")
-        if (!ID.matches(id)) return null
-        if (file.length() > 256L * 1024L) return null
-        val yaml = try { file.readText(Charsets.UTF_8) } catch (_: Exception) { return null }
-        val parsed = MacroParser().parse(yaml) as? ParseResult.Success ?: return null
-        if (parsed.document.metadata.id != id) return null
-        if (MacroValidator.validate(parsed.document).any { it.severity == Severity.ERROR }) return null
-        return StoredMacro(yaml, parsed.document)
+        if (!ID.matches(id)) return LoadResult.Missing
+        fun broken(yaml: String?, reason: BrokenReason, detail: String? = null) =
+            LoadResult.Broken(BrokenMacro(id, yaml, reason, detail))
+        if (file.length() > 256L * 1024L) return broken(null, BrokenReason.TOO_LARGE)
+        val yaml = try { file.readText(Charsets.UTF_8) } catch (_: Exception) { return broken(null, BrokenReason.UNREADABLE) }
+        val parsed = MacroParser().parse(yaml)
+        if (parsed !is ParseResult.Success) {
+            val first = (parsed as ParseResult.Failure).errors.firstOrNull()
+            return broken(yaml, BrokenReason.NOT_PARSEABLE, first?.let { "${it.position.line}행: ${it.message}" })
+        }
+        if (parsed.document.metadata.id != id) return broken(yaml, BrokenReason.ID_MISMATCH, parsed.document.metadata.id)
+        val issue = MacroValidator.validate(parsed.document).firstOrNull { it.severity == Severity.ERROR }
+        if (issue != null) return broken(yaml, BrokenReason.INVALID, "${issue.line}행: ${issue.message}")
+        return LoadResult.Loaded(StoredMacro(yaml, parsed.document))
     }
 
     private companion object {

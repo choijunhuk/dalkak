@@ -1,0 +1,80 @@
+package app.dalkak.runtime
+
+import app.dalkak.store.atomicWrite
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.util.logging.Logger
+
+/**
+ * The write-ahead note of a run. An entry is written before a run is accepted and removed only after
+ * its final record is on disk, so a process that dies in between leaves an entry the next start finds.
+ */
+class RunJournal(private val directory: File) {
+    enum class Stage { QUEUED, RUNNING }
+
+    data class Entry(
+        val runId: String,
+        val macroId: String,
+        val macroVersion: String,
+        val triggerType: String,
+        val acceptedAt: Instant,
+        val stage: Stage,
+        val yamlHash: String?,
+    )
+
+    init {
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("실행 일지 폴더를 만들 수 없습니다.")
+    }
+
+    @Synchronized
+    fun write(entry: Entry) = atomicWrite(file(entry.runId), JSONObject().apply {
+        put("runId", entry.runId)
+        put("macroId", entry.macroId)
+        put("macroVersion", entry.macroVersion)
+        put("triggerType", entry.triggerType)
+        put("acceptedAt", entry.acceptedAt.toString())
+        put("stage", entry.stage.name.lowercase())
+        put("yamlHash", entry.yamlHash ?: JSONObject.NULL)
+    }.toString())
+
+    @Synchronized
+    fun finish(runId: String) {
+        val file = file(runId)
+        if (file.exists() && !file.delete()) throw IOException("실행 일지를 지울 수 없습니다.")
+    }
+
+    @Synchronized
+    fun deleteMacro(macroId: String) {
+        list().filter { it.macroId == macroId }.forEach { finish(it.runId) }
+    }
+
+    @Synchronized
+    fun list(): List<Entry> = directory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
+        .mapNotNull { file ->
+            try {
+                val json = JSONObject(file.readText(Charsets.UTF_8))
+                Entry(
+                    json.getString("runId"), json.getString("macroId"), json.getString("macroVersion"),
+                    json.getString("triggerType"), Instant.parse(json.getString("acceptedAt")),
+                    Stage.valueOf(json.getString("stage").uppercase()),
+                    if (json.isNull("yamlHash")) null else json.getString("yamlHash"),
+                ).takeIf { file.name == "${it.runId}.json" }
+            } catch (failure: Exception) {
+                LOGGER.warning("읽을 수 없는 실행 일지를 건너뜁니다: ${file.name}")
+                null
+            }
+        }
+        .sortedBy { it.acceptedAt }
+
+    private fun file(runId: String): File {
+        require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }
+        return File(directory, "$runId.json")
+    }
+
+    private companion object {
+        val LOGGER: Logger = Logger.getLogger(RunJournal::class.java.name)
+        val RUN_ID = Regex("[A-Za-z0-9-]+")
+    }
+}

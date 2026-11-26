@@ -2,6 +2,7 @@ package app.dalkak.ui.editor
 
 import app.dalkak.actions.ANDROID_ACTION_IDS
 import app.dalkak.actions.ANDROID_CONDITION_IDS
+import app.dalkak.triggers.ANDROID_TRIGGER_IDS
 import app.dalkak.engine.model.Condition
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
@@ -44,9 +45,9 @@ sealed interface AddChoice {
 }
 
 // What the app can really do today: the engine's built-ins plus what the Android handlers run.
-// Those id sets live next to the handlers (actions/AndroidActions.kt, actions/AndroidConditions.kt)
-// and in the engine's BuiltIns; RunnableSetsTest checks they match the handlers' code.
-private val RUNNABLE_TRIGGERS = setOf("manual")
+// Those id sets live next to the handlers (actions/AndroidActions.kt, actions/AndroidConditions.kt,
+// triggers/TriggerPlan.kt) and in the engine's BuiltIns, so a list cannot name something nothing handles.
+private val RUNNABLE_TRIGGERS = ANDROID_TRIGGER_IDS
 private val RUNNABLE_CONDITIONS = ANDROID_CONDITION_IDS + BuiltIns.conditions
 private val RUNNABLE_ACTIONS = ANDROID_ACTION_IDS + BuiltIns.actions
 
