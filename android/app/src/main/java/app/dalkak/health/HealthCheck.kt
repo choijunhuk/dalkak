@@ -10,7 +10,7 @@ enum class HealthLevel { OK, ATTENTION, STOPPED }
 enum class HealthItemId {
     SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
     INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
-    ALARMS_NOT_SET, OUTCOMES_PENDING,
+    ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING,
 }
 
 /** What the button of an item does. Items that are fine have none. */
@@ -67,6 +67,8 @@ data class HealthInput(
     val unarmedAlarms: Int = 0,
     /** Outcomes whose record is not written yet (storage fails; they are written when it works again). */
     val pendingOutcomes: Int = 0,
+    /** Macros the user deleted whose file or records could not be removed yet (they are tried again). */
+    val pendingDeletions: Int = 0,
 )
 
 object HealthCheck {
@@ -117,6 +119,7 @@ object HealthCheck {
             if (input.ledgerDamage > 0) add(HealthItem(HealthItemId.LEDGER_DAMAGE, HealthLevel.ATTENTION, input.ledgerDamage))
             if (input.unarmedAlarms > 0) add(HealthItem(HealthItemId.ALARMS_NOT_SET, HealthLevel.ATTENTION, input.unarmedAlarms))
             if (input.pendingOutcomes > 0) add(HealthItem(HealthItemId.OUTCOMES_PENDING, HealthLevel.ATTENTION, input.pendingOutcomes))
+            if (input.pendingDeletions > 0) add(HealthItem(HealthItemId.DELETIONS_PENDING, HealthLevel.ATTENTION, input.pendingDeletions))
             // Shown even when nothing is wrong: "no interrupted runs" is the fact the user wants to see.
             add(
                 if (input.systemIssuesLast24h > 0) {

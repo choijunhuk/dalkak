@@ -523,26 +523,86 @@ class RunPipelineTest {
     }
 
     @Test
-    fun aRunThatComesWhileADeletionIsCalledOffWaitsForItAndThenRuns() {
-        val entered = java.util.concurrent.CountDownLatch(1)
-        val release = java.util.concurrent.CountDownLatch(1)
+    fun aRunThatComesWhileADeletionHasBegunNeverRunsEvenWhileTheFileCannotGoYet() {
+        val failing = java.util.concurrent.atomic.AtomicBoolean(true)
         val ran = AtomicInteger()
-        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() }, onDelete = {
-            entered.countDown()
-            release.await()
-            throw java.io.IOException("the file cannot go")
-        })
+        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() }, onDelete = { if (failing.get()) throw java.io.IOException("the file cannot go") })
         rig.macros.save(macroYaml)
         val request = rig.request()
-        val deleting = Thread { runCatching { rig.pipeline.deleteMacro("deposit") } }.also(Thread::start)
-        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        // The deletion has begun and is at the file. The run's QUEUED step waits for it instead of seeing it half way.
+        assertTrue(runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // Deleted for good although the file is still there; it is tried again.
+        assertTrue(File(temporary.root, "macros/deposit.yaml").exists())
+        assertTrue("deposit" in rig.ledger.current()!!.deleting)
         rig.pipeline.submit(request)
+        rig.waitIdle()
+        assertEquals(0, ran.get())
+        failing.set(false)
+        rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+        assertFalse(File(temporary.root, "macros/deposit.yaml").exists())
+        assertTrue(rig.firings().isEmpty())
+        assertTrue(rig.summaries().isEmpty())
+        assertFalse(File(temporary.root, "runs/deposit").exists())
+        assertEquals(1L, rig.ledger.current()!!.generation("deposit"))
+        assertEquals(rig.acquired.get(), rig.released.get())
+    }
+
+    @Test
+    fun aRunThatEndsWhileTheFileCannotBeDeletedLeavesNoRecordAndTheDeletionStillEnds() {
+        val failing = java.util.concurrent.atomic.AtomicBoolean(true)
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() }, onDelete = { if (failing.get()) throw java.io.IOException("the file cannot go") })
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        runBlocking { withTimeout(5_000) { started.await() } }
+        assertTrue(runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // The action ends while the deletion is stuck: the outcome is not recorded (the macro is deleted) and leaves the ledger.
+        gate.complete(Unit)
+        rig.waitIdle()
+        rig.waitUntil("outcome out of the ledger") { rig.firings().isEmpty() }
+        assertTrue(rig.summaries().isEmpty())
+        assertTrue("deposit" in rig.ledger.current()!!.deleting)
+        // Storage works again: file and records go, the mark goes last, and still no record exists.
+        failing.set(false)
+        rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+        assertFalse(File(temporary.root, "macros/deposit.yaml").exists())
+        assertFalse(File(temporary.root, "runs/deposit").exists())
+        assertTrue(rig.summaries().isEmpty())
+    }
+
+    @Test
+    fun theMarkIsClearedOnlyWhenFileAndRecordsAreBothGoneAndASecondDeletionChangesNothing() {
+        val fileFails = java.util.concurrent.atomic.AtomicBoolean(true)
+        val rig = Rig(onDelete = { if (fileFails.get()) throw java.io.IOException("the file cannot go") })
+        rig.macros.save(macroYaml)
+        rig.runs.failDelete = true
+        assertTrue(runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // A second deletion while one is going on does nothing at all (it neither fails nor starts another).
+        val writes = rig.ledgerFile.writes.get()
+        rig.pipeline.deleteMacro("deposit")
+        assertEquals(writes, rig.ledgerFile.writes.get())
+        // The file goes, the records still cannot: the mark stays (an earlier attempt must not free the id).
+        fileFails.set(false)
+        rig.waitUntil("file gone") { !File(temporary.root, "macros/deposit.yaml").exists() }
         Thread.sleep(100)
-        assertEquals(Stage.ARRIVED, rig.firings().getValue(request.context.runId).stage)
-        release.countDown()
-        deleting.join()
-        // Called off: the macro lives, and its firing runs once.
+        assertTrue("deposit" in rig.ledger.current()!!.deleting)
+        rig.runs.failDelete = false
+        rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+    }
+
+    @Test
+    fun aDeletionWhoseMarkCannotBeWrittenDoesNotBeginAndTheMacroAndItsFiringStay() {
+        val ran = AtomicInteger()
+        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() })
+        rig.macros.save(macroYaml)
+        val request = rig.request()
+        rig.ledgerFile.failWriteWhen = { "\"deleting\":{\"deposit\"" in it }
+        val failure = runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException && failure !is RunPipeline.DeletionPending)
+        assertTrue(File(temporary.root, "macros/deposit.yaml").exists())
+        assertTrue(rig.ledger.current()!!.deleting.isEmpty())
+        // Nothing was deleted: the firing runs and is recorded.
+        rig.pipeline.submit(request)
         rig.awaitRecords(1)
         assertEquals(1, ran.get())
         assertEquals(listOf(RunKind.NORMAL), rig.summaries().map { it.kind })

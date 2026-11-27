@@ -59,7 +59,7 @@ class RuntimeStressTest {
         @Volatile private var failDelete = false
         private val source = object : app.dalkak.store.MacroSource by macros {
             override fun delete(id: String): Boolean {
-                // A file that cannot be deleted now and then: the deletion is called off and the macro lives on.
+                // A file that cannot be deleted now and then: the macro is deleted all the same and the deletion is tried again.
                 if (failDelete && macros.idsOnDisk()?.contains(id) == true) {
                     // Slow, as a sick disk is: other threads get their chance while the deletion has begun.
                     Thread.sleep(3)
@@ -136,9 +136,12 @@ class RuntimeStressTest {
             }, name).also(Thread::start)
             val ids = listOf("s1", "s2", "s3")
             val versions = ConcurrentHashMap<String, Int>()
+            // The work is a number of editor steps, not a stretch of time: a loaded machine takes longer and does the same work.
+            val steps = AtomicInteger()
             val threads = listOf(
                 // The editor: one at a time, like MacroRuntime's disk lock.
                 worker("editor") { random ->
+                    if (steps.incrementAndGet() >= EDITOR_STEPS) stop.set(true)
                     val id = ids.random(random)
                     when (random.nextInt(12)) {
                         0, 3, 4 -> if (!triggers.deletionPending(id)) runCatching { macros.save(yaml(id, versions.merge(id, 1, Int::plus)!!), id.takeIf { macros.idsOnDisk()!!.contains(it) }) }
@@ -180,9 +183,8 @@ class RuntimeStressTest {
                 },
             )
             start.countDown()
-            Thread.sleep(SECONDS_PER_ROUND * 1_000L)
-            stop.set(true)
-            threads.forEach { it.join(10_000) }
+            threads.forEach { it.join(SETTLE_MILLIS) }
+            assertTrue("a worker is stuck: ${threads.filter { it.isAlive }.map { it.name }}", threads.none { it.isAlive })
             assertTrue("a worker failed: ${failures.firstOrNull()}", failures.isEmpty())
 
             // Settle: storage works, every action ends, the plan is applied once more.
@@ -193,7 +195,7 @@ class RuntimeStressTest {
             relist()
             runBlocking {
                 triggers.applyPlan()
-                withTimeout(20_000) {
+                withTimeout(SETTLE_MILLIS) {
                     while (pipeline.activeRuns() > 0 || ledger.current()!!.firings.isNotEmpty() || ledger.current()!!.deleting.isNotEmpty()) {
                         gates.values.forEach { it.complete(Unit) }
                         delay(20)
@@ -238,6 +240,11 @@ class RuntimeStressTest {
 
     private companion object {
         const val ROUNDS = 3
-        const val SECONDS_PER_ROUND = 2L
+
+        /** About two seconds of editing on an idle machine. */
+        const val EDITOR_STEPS = 400
+
+        /** Settling is bounded only to catch a hang: it is a handful of retries unless something is stuck. */
+        const val SETTLE_MILLIS = 120_000L
     }
 }

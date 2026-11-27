@@ -135,8 +135,23 @@ class TriggerRuntime(
     /** Outcomes in the ledger whose record is not written yet (the status check shows them while storage fails). */
     fun pendingOutcomes(): Int = ledger.current()?.firings?.values?.count { it.stage == Stage.DONE } ?: 0
 
-    /** A deletion of [macroId] began and has not ended: the id cannot be made again yet. */
+    /** A deletion of [macroId] began and has not ended: the macro is deleted already, and the id cannot be made again yet. */
     fun deletionPending(macroId: String): Boolean = macroId in ledger.current()?.deleting.orEmpty()
+
+    /**
+     * False when a deletion of one of [ids] has begun and not ended (its file or records may still be there). Throws
+     * [IOException] while the ledger cannot be read: then it cannot be told, and nothing may be written under that id.
+     */
+    fun idsFree(ids: List<String>): Boolean {
+        if (!ensureKnown(finishStart = false)) throw IOException("발동 장부를 읽을 수 없어 저장하지 않았습니다.")
+        return ids.none(::deletionPending)
+    }
+
+    /** Deletions that began and have not ended (the status check shows them: file or records could not be removed yet). */
+    fun pendingDeletions(): Int = ledger.current()?.deleting?.size ?: 0
+
+    /** Macros whose file cannot be read now, except the ones being deleted: those are gone. */
+    private fun unreadable(): Set<String> = unreadableIds() - ledger.current()?.deleting?.keys.orEmpty()
 
     init {
         // Each call reads the current number inside the lock, so a late "0" cannot take the service down after a newer submission.
@@ -184,7 +199,7 @@ class TriggerRuntime(
 
     /**
      * First step of a start, before the screen's snapshot is made: deletions a process left half done are
-     * finished (or called off), then what a process that died left is settled, then the generations of macros
+     * finished (tried again by themselves if they cannot be now), then what a process that died left is settled, then the generations of macros
      * that are gone are dropped. Nothing of this runs while the ledger or the macro folder is unknown.
      */
     fun recoverStale(liveMacroIds: Set<String>?) {
@@ -212,6 +227,10 @@ class TriggerRuntime(
         ready.complete(Unit)
     }
 
+    /** The plan of the macros on the screen, without the ones whose deletion has begun (they are deleted, whatever the list says). */
+    private fun planOf(state: LedgerState?): TriggerPlan =
+        planTriggers(docs().filter { it.metadata.id !in state?.deleting.orEmpty() })
+
     // ---- plan and alarms ----------------------------------------------------------------------
 
     /**
@@ -226,8 +245,13 @@ class TriggerRuntime(
         planLock.withLock {
             // A deletion holds this lock too, so the macros and the generations read here belong together.
             val known = ensureKnown(finishStart = false)
-            val next = planTriggers(docs().toList())
-            publish(next, ledger.current())
+            val first = !recovered.isCompleted
+            // What a dead process left (deletions first) is settled before the plan is made: a macro whose deletion ends
+            // here must not be in it. A macro whose deletion has begun is not in the plan whatever the list says.
+            if (known && first && listingKnown()) recoverStale(macros.idsOnDisk())
+            val state = ledger.current()
+            val next = planOf(state)
+            publish(next, state)
             if (!known) return@withLock
             if (!listingKnown()) {
                 // Nothing is changed or cancelled with an unknown inventory, but the slots already on disk get their
@@ -235,14 +259,10 @@ class TriggerRuntime(
                 armSlots()
                 return@withLock
             }
-            val first = !recovered.isCompleted
-            if (first) {
-                recoverStale(macros.idsOnDisk())
-                // The folder could not be listed just now: recovery has not run, so nothing of this process may run yet.
-                if (!staleSettled.get()) {
-                    armSlots()
-                    return@withLock
-                }
+            // The folder could not be listed just now: recovery has not run, so nothing of this process may run yet.
+            if (first && !staleSettled.get()) {
+                armSlots()
+                return@withLock
             }
             val claimed = updateSlots(plan, rearm || first, clockChanged)
             claimed.forEach { pipeline.settleDone(it) }
@@ -260,7 +280,7 @@ class TriggerRuntime(
         val exactNow = alarms.canScheduleExact()
         val timed = next.registrations.filter { it.spec is TriggerSpec.At || it.spec is TriggerSpec.Every }
         val wanted = timed.map { it.key }.toSet()
-        val unreadable = unreadableIds()
+        val unreadable = unreadable()
         val armedNow = HashMap(armed)
         class Change(val claimed: List<String>, val toSet: List<AlarmSlot>, val toCancel: List<String>)
         return try {
@@ -447,9 +467,8 @@ class TriggerRuntime(
             ledger.transact({ state ->
                 val slot = state.slots[firing.key]
                 if (slot == null || slot.firingId != firing.firingId) return@transact state to null
-                // Its macro is being deleted: not accepted, the slot keeps the firing; if the deletion is called off,
-                // the retry brings it back (if it is not, the slot goes with the macro and the retry finds nothing).
-                if (slot.macroId in state.deleting) return@transact state to WAIT
+                // Its macro is being deleted, and a deletion is final: the alarm is not accepted (the slot goes with the macro).
+                if (slot.macroId in state.deleting) return@transact state to null
                 val arrived = Firing(
                     firing.firingId, slot.macroId, state.generation(slot.macroId), slot.macroVersion, slot.typeId, slot.revision,
                     Stage.ARRIVED, nowMillis, session, slot.dueMillis,
@@ -457,18 +476,11 @@ class TriggerRuntime(
                 val next = slot.after(nowMillis, zoneNow, exactNow)
                 state.copy(slots = state.slots + (slot.key to next), firings = state.firings + (arrived.id to arrived)) to next
             }) { state, next ->
-                if (next != null && next !== WAIT) setAlarm(next)
+                if (next != null) setAlarm(next)
                 // Every chance is used to set an alarm this process has not set (Android refused it before).
                 state.slots.values.filter { it.key in unarmed && armed[it.key] != it.firingId }.forEach { setAlarm(it) }
             }.let { next ->
-                when {
-                    next == null -> null
-                    next === WAIT -> {
-                        retryLater(firing, nowMillis)
-                        null
-                    }
-                    else -> AlarmTicket(firing)
-                }
+                if (next == null) null else AlarmTicket(firing)
             }
         } catch (failure: IOException) {
             // Not accepted: nothing on disk changed. The same firing is tried again a little later.
@@ -481,8 +493,15 @@ class TriggerRuntime(
 
     /** An alarm of its own identity for the same firing, so it cannot replace the slot's alarm. */
     private fun retryLater(firing: AlarmFiring, nowMillis: Long) {
-        ledger.current()?.slots?.get(firing.key)?.takeIf { it.firingId == firing.firingId }?.let {
-            setAlarm(it.copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false), retry = true)
+        try {
+            // Under the ledger lock with the committed slot, like every other alarm: a cancel cannot fall between the check and the set.
+            ledger.transact({ it to Unit }) { committed, _ ->
+                committed.slots[firing.key]?.takeIf { it.firingId == firing.firingId }?.let {
+                    setAlarm(it.copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false), retry = true)
+                }
+            }
+        } catch (failure: IOException) {
+            // The ledger is unknown: no slot is known to set an alarm for. A transaction that changes nothing writes nothing.
         }
     }
 
@@ -498,7 +517,7 @@ class TriggerRuntime(
                 recovered.await()
                 val firing = ticket.firing
                 val registration = plan.registrations.firstOrNull { it.key == firing.key }
-                if (registration == null && firing.macroId in unreadableIds()) {
+                if (registration == null && firing.macroId in unreadable()) {
                     // Its file cannot be read now (its slot was kept for that): the queue reads it and says what it found.
                     val event = TriggerEvent(firing.typeId, mapOf("fired_at" to clock.now().toString()))
                     pipeline.submit(RunRequest(firing.macroId, RunContext(event, runId = firing.firingId), null, firing.macroVersion)).recorded.join()
@@ -530,7 +549,7 @@ class TriggerRuntime(
      * One that is not accepted: the ledger is held or the write failed (nothing on disk names it, so there is
      * nothing to record; the user is told), the ledger is full of outcomes that cannot be recorded (told too),
      * the id is already there, or the macro was deleted since the plan was made or is being deleted (nothing
-     * to tell: the macro is going).
+     * to tell: the macro is gone).
      */
     private fun acceptAll(firings: List<Firing>): List<Firing> {
         if (firings.isEmpty()) return emptyList()
@@ -623,9 +642,9 @@ class TriggerRuntime(
 
     /**
      * Deletes a macro under the plan lock (no plan is applied in between), in the steps of
-     * [RunPipeline.deleteMacro]; the plan is made again afterwards. Throws [IOException] when the macro is still
-     * there (nothing was deleted) and [RunPipeline.DeletionPending] when its file is gone but the deletion
-     * could not end yet (it ends by itself later).
+     * [RunPipeline.deleteMacro]; the plan is made again afterwards. Throws [IOException] when the deletion could
+     * not begin (nothing was deleted) and [RunPipeline.DeletionPending] when it began (the macro is deleted) but
+     * file or records could not go yet (it is tried again by itself).
      */
     suspend fun deleteMacro(id: String) {
         if (!ensureKnown()) throw IOException("발동 장부를 읽을 수 없어 매크로를 지우지 않았습니다.")
@@ -633,7 +652,7 @@ class TriggerRuntime(
             try {
                 pipeline.deleteMacro(id) { keys -> keys.forEach(::cancelAlarm) }
             } finally {
-                publish(planTriggers(docs().toList()), ledger.current())
+                ledger.current().let { publish(planOf(it), it) }
             }
         }
     }
@@ -687,7 +706,7 @@ class TriggerRuntime(
     private fun checkBoot(next: TriggerPlan) {
         val count = bootCount() ?: return
         val registrations = next.matching { it is TriggerSpec.Boot }
-        val unreadable = unreadableIds()
+        val unreadable = unreadable()
         val made = try {
             ledger.transact({ state ->
                 when (state.bootCount) {
@@ -726,7 +745,7 @@ class TriggerRuntime(
         val state = ledger.current() ?: return
         val waiting = state.firings.values.filter { it.provisional }
         if (waiting.isEmpty()) return
-        val unreadable = unreadableIds()
+        val unreadable = unreadable()
         val onDisk = macros.idsOnDisk() ?: return
         val bootMacros = next.matching { it is TriggerSpec.Boot }.associateBy { it.macroId }
         for (firing in waiting) {
@@ -761,9 +780,6 @@ class TriggerRuntime(
     companion object {
         const val ALARM_WAIT_MILLIS = 9_000L
         private const val UNKNOWN_GENERATION = -1L
-
-        /** The commit's answer for an alarm whose macro is being deleted: not now, ask again. */
-        private val WAIT = AlarmSlot("", "", 0, "", "", "", 0, 0, 0L, 0L, "", false)
         private const val RETRY_MILLIS = 60_000L
         private const val DAY_MILLIS = 24L * 3_600_000L
         private val LOGGER: Logger = Logger.getLogger(TriggerRuntime::class.java.name)

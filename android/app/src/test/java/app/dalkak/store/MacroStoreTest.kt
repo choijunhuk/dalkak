@@ -164,6 +164,23 @@ class MacroStoreTest {
         }
     }
 
+    @Test
+    fun aListingWithoutDeletedIdsKeepsOnlyTheOthersWhateverTheirFilesStillSay() {
+        val root = Files.createTempDirectory("macros").toFile()
+        try {
+            val store = MacroStore(root)
+            store.save(yaml("alive", "살아 있음"))
+            store.save(yaml("going", "지우는 중"))
+            root.resolve("broken-going.yaml").writeText("not: [valid")
+            root.resolve("broken-kept.yaml").writeText("not: [valid")
+            val listing = store.listAll().without { it == "going" || it == "broken-going" }
+            assertEquals(listOf("alive"), listing.macros.map { it.document.metadata.id })
+            assertEquals(listOf("broken-kept"), listing.broken.map { it.id })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun yaml(id: String, name: String) = """
         dalkak: 1
         id: $id

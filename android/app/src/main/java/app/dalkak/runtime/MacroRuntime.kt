@@ -28,6 +28,7 @@ import app.dalkak.service.ServiceStatus
 import app.dalkak.service.ServiceSupervisor
 import app.dalkak.store.BrokenReason
 import app.dalkak.store.JsonRunStore
+import app.dalkak.store.MacroListing
 import app.dalkak.store.MacroStore
 import app.dalkak.store.RunKind
 import app.dalkak.store.RunPage
@@ -143,11 +144,12 @@ class MacroRuntime(private val app: Application) {
         scope.launch { ServiceStatus.running.collect { refreshHealth() } }
         scope.launch(Dispatchers.IO) {
             val initial = guarded(R.string.storage_read_failed) {
-                // Throws when the folder cannot be listed: then nothing below runs and the start leaves alarms alone.
-                val listing = macros.listAll()
-                val onDisk = macros.idsOnDisk()
                 // First thing after a start: deletions and firings a process that died left in the ledger.
-                triggers.recoverStale(onDisk)
+                triggers.recoverStale(macros.idsOnDisk())
+                // The folder is read after that, so a macro whose deletion just ended is not in the snapshot (nor in the first plan).
+                // Throws when the folder cannot be listed: then nothing below runs and the start leaves alarms alone.
+                val listing = macros.listAll().withoutDeleted()
+                val onDisk = macros.idsOnDisk()
                 // Cleanups that remove by absence run only when both the ledger and the macro folder are known.
                 if (onDisk != null && triggers.ledgerKnown()) {
                     runs.deleteOrphans(onDisk)
@@ -190,24 +192,21 @@ class MacroRuntime(private val app: Application) {
     suspend fun save(editorId: String, yaml: String, previousId: String?): StoredMacro? =
         scope.async {
             val id = (MacroParser().parse(yaml) as? ParseResult.Success)?.document?.metadata?.id
-            if (id != null && deletionPending(id)) null
-            else writeMacro(editorId) { macros.save(yaml, previousId ?: mutableSnapshot.value.savedEditorIds[editorId]) }
+            writeMacro(editorId, listOfNotNull(id)) { macros.save(yaml, previousId ?: mutableSnapshot.value.savedEditorIds[editorId]) }
         }.await()
 
     suspend fun duplicate(id: String, newId: String, newName: String): StoredMacro? =
-        if (deletionPending(newId)) null else writeMacro { macros.duplicate(id, newId, newName) }
-
-    /** A deletion of [id] has not ended (its records are still being removed): the id cannot be used yet. */
-    private fun deletionPending(id: String): Boolean =
-        triggers.deletionPending(id).also { if (it) messages.trySend(R.string.storage_id_being_deleted) }
+        writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName) }
 
     fun setEnabled(id: String, enabled: Boolean) {
-        scope.launch { writeMacro { macros.setEnabled(id, enabled) } }
+        scope.launch { writeMacro(ids = listOf(id)) { macros.setEnabled(id, enabled) } }
     }
 
     /**
-     * The macro leaves the screen first (a plan made from then on does not see it), then the ledger forgets it,
-     * its file and its records go ([TriggerRuntime.deleteMacro]). When that fails the screen reads the disk again.
+     * The macro leaves the screen first (a plan made from then on does not see it), then the ledger takes the
+     * deletion ([TriggerRuntime.deleteMacro]): from the moment that is written the macro is deleted for good, and
+     * its file and records go, tried again until they do. When the deletion could not be written, nothing was
+     * deleted and the screen reads the disk again.
      */
     fun delete(id: String) {
         scope.launch {
@@ -225,12 +224,12 @@ class MacroRuntime(private val app: Application) {
                 val deleted = try {
                     guarded(R.string.storage_delete_failed) { withContext(Dispatchers.IO) { triggers.deleteMacro(id) } }
                 } catch (pending: RunPipeline.DeletionPending) {
-                    // The file is gone; the records could not go yet. It ends by itself, and the id is not free until then.
+                    // The macro is deleted; its file or records could not go yet. It ends by itself, and the id is not free until then.
                     messages.trySend(R.string.storage_delete_pending)
                     null
                 }
                 if (deleted == null) guarded(R.string.storage_read_failed) {
-                    val listing = withContext(Dispatchers.IO) { macros.listAll() }
+                    val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }
                     mutableSnapshot.update { it.copy(macros = listing.macros, broken = listing.broken) }
                 }
             }
@@ -238,11 +237,20 @@ class MacroRuntime(private val app: Application) {
         }
     }
 
-    private suspend fun writeMacro(editorId: String? = null, write: () -> StoredMacro): StoredMacro? {
+    /**
+     * [ids] are the ids [write] touches. They are checked here, under the lock that [delete] holds for the whole
+     * deletion, with the ledger read: an id whose deletion has begun and not ended (file or records may still be
+     * there) is refused. A ledger that cannot be read cannot say, so nothing is written then.
+     */
+    private suspend fun writeMacro(editorId: String? = null, ids: List<String>, write: () -> StoredMacro): StoredMacro? {
         val saved = disk.withLock {
             guarded(R.string.storage_write_failed) {
+                if (!withContext(Dispatchers.IO) { triggers.idsFree(ids) }) {
+                    messages.trySend(R.string.storage_id_being_deleted)
+                    return@guarded null
+                }
                 val saved = withContext(Dispatchers.IO) { write() }
-                val listing = withContext(Dispatchers.IO) { macros.listAll() }
+                val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }
                 listingRead = true
                 mutableSnapshot.update { state ->
                     val editors = if (editorId == null) state.savedEditorIds else state.savedEditorIds + (editorId to saved.document.metadata.id)
@@ -347,7 +355,7 @@ class MacroRuntime(private val app: Application) {
         // (its slots and provisional boot firings are settled by that), and a folder that could not be listed may list.
         // While it cannot be listed the plan is not applied and accepted firings wait.
         disk.withLock {
-            val listing = guarded(R.string.storage_read_failed) { withContext(Dispatchers.IO) { macros.listAll() } }
+            val listing = guarded(R.string.storage_read_failed) { withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() } }
             if (listing != null) mutableSnapshot.update { it.copy(macros = listing.macros, broken = listing.broken) }
             listingRead = listing != null
         }
@@ -414,11 +422,15 @@ class MacroRuntime(private val app: Application) {
                 ledgerUnreadable = triggers.ledgerUnreadable,
                 unarmedAlarms = triggers.unarmedAlarms,
                 pendingOutcomes = triggers.pendingOutcomes(),
+                pendingDeletions = triggers.pendingDeletions(),
             ),
         )
     }
 
     // ---- helpers ------------------------------------------------------------------------------
+
+    /** A macro whose deletion has begun is deleted, whatever its file still says: it is not listed and not planned. */
+    private fun MacroListing.withoutDeleted() = without(triggers::deletionPending)
 
     private fun reviewedIds() = uiPreferences.getStringSet(REVIEWED_FAILURES, null).orEmpty()
 

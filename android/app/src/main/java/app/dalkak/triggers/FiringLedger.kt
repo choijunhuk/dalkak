@@ -116,9 +116,10 @@ data class LedgerState(
     /** When a damaged ledger file was put aside (shown by the status check for a day). */
     val damagedAtMillis: Long? = null,
     /**
-     * Macros whose deletion has begun and not ended (id to the generation being deleted). Their firings are
-     * neither accepted nor started, their records are not written, and the id is not made again, until the
-     * deletion ends (file and records gone) or is called off (the file could not be deleted).
+     * Macros whose deletion has begun and not ended (id to the generation being deleted). Once written the mark
+     * is final: the macro counts as deleted (not listed, no plan, its firings neither accepted nor started, its
+     * records not written, the id not made again) and file and records are removed, tried again until they go.
+     * The mark is cleared only by the transition that sees both gone ([forgetMacro]).
      */
     val deleting: Map<String, Long> = emptyMap(),
 ) {
@@ -165,11 +166,8 @@ data class LedgerState(
     /** The firing leaves: its record is on disk, or its macro is gone. */
     fun remove(id: String): LedgerState? = if (id in firings) copy(firings = firings - id) else null
 
-    /** The first step of a deletion: from now on the macro's firings wait and nothing new of it is accepted. */
+    /** The first step of a deletion, and a final one: from now on the macro is deleted as far as everything else is concerned. */
     fun beginDeletion(macroId: String): LedgerState = copy(deleting = deleting + (macroId to generation(macroId)))
-
-    /** The macro file could not be deleted: the macro lives on, and so do its firings. */
-    fun cancelDeletion(macroId: String): LedgerState? = if (macroId in deleting) copy(deleting = deleting - macroId) else null
 
     /**
      * The last step of a deletion (file and records are gone): its slots and the firings that did not start

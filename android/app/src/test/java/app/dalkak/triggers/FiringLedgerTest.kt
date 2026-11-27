@@ -162,17 +162,16 @@ class FiringLedgerTest {
     }
 
     @Test
-    fun aDeletionInProgressStopsEverythingOfTheMacroAndCanBeCalledOff() {
+    fun aDeletionInProgressStopsEverythingOfTheMacroAndOnlyItsEndClearsTheMark() {
         val state = LedgerState(slots = mapOf(slot.key to slot)).accept(firing("waiting"))!!
         val deleting = state.beginDeletion("m")
         // Nothing new is accepted, nothing starts; the firing that waits stays as it is.
         assertNull(deleting.accept(firing("new")))
         assertNull(deleting.advance("waiting", Stage.QUEUED))
         assertEquals(setOf("waiting"), deleting.firings.keys)
-        // Called off (the file could not go): the macro lives on with its firing.
-        val back = deleting.cancelDeletion("m")!!
-        assertNotNull(back.advance("waiting", Stage.QUEUED))
-        assertNull(back.cancelDeletion("m"))
+        // Beginning again changes nothing. The mark stays through everything else a firing can do.
+        assertEquals(deleting, deleting.beginDeletion("m"))
+        assertEquals(setOf("m"), deleting.remove("waiting")!!.deleting.keys)
         // Ended: one transition takes slots and firings, moves the generation on and ends the deletion.
         val ended = deleting.forgetMacro("m", "s")
         assertTrue(ended.deleting.isEmpty() && ended.slots.isEmpty() && ended.firings.isEmpty())

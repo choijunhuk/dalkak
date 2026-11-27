@@ -407,7 +407,8 @@ class RunPipeline(
      */
     fun recover(liveMacroIds: Set<String>) {
         val state = ledger.current() ?: return
-        // A macro whose deletion is going on is finished by the deletion; a provisional boot firing waits for its file.
+        // A macro whose deletion is going on: the deletion's last transition removes every firing of it, so nothing is
+        // left to settle here. A provisional boot firing waits for its file (settled at every plan application).
         val left = state.firings.values.filter { it.session != session && it.macroId !in state.deleting && !it.provisional }
         for (firing in left.sortedBy { it.arrivedAtMillis }) {
             when {
@@ -443,53 +444,45 @@ class RunPipeline(
 
     /**
      * Deletes a macro in steps the ledger knows, all under the macro's record lock: (1) the deletion is written
-     * as begun (from then on its firings are neither accepted nor started nor recorded); (2) the file goes; if it
-     * cannot, the deletion is called off and every firing stays as it was (an accepted outcome never goes with a
-     * macro that lives on); (3) its records go; (4) one transition takes its slots and the firings that did not
-     * start, moves its generation on and ends the deletion. A failure after (2) leaves the deletion begun: it is
-     * finished by a retry in this process or at the next start ([resumeDeletions]), and until then the id cannot
-     * be made again. [slotsGone] runs under the ledger lock right after (4) with the keys of the slots that went.
-     * Throws [IOException] when (1) or (2) failed (the macro is still there) and [DeletionPending] after that.
+     * as begun; from then on the macro is deleted as far as everything else is concerned (its firings are neither
+     * accepted nor started nor recorded, its queue is dropped) and the deletion is never taken back; (2) the file
+     * goes; (3) its records go; (4) one transition takes its slots and the firings that did not start, moves its
+     * generation on and ends the deletion. A failure of (2) or (3) is tried again after a pause, in this process
+     * until it works and at every start ([resumeDeletions]); until then the id cannot be made again.
+     * [slotsGone] runs under the ledger lock right after (4) with the keys of the slots that went. A deletion that
+     * is going on already is left alone. Throws [IOException] when (1) failed (nothing was deleted) and
+     * [DeletionPending] when (2) or (3) failed (the deletion goes on by itself).
      */
     fun deleteMacro(macroId: String, slotsGone: (List<String>) -> Unit = {}) {
         synchronized(recordLock(macroId)) {
-            ledger.transact({ it.beginDeletion(macroId) to Unit })
-            try {
-                macros.delete(macroId)
-            } catch (failure: Exception) {
-                // Called off only for a macro that is still there; a file confirmed gone (an earlier attempt took it) goes on.
-                if (macros.idsOnDisk()?.contains(macroId) != false) {
-                    LOGGER.warning("매크로 파일을 지우지 못해 삭제를 취소합니다: $macroId")
-                    callOff(macroId)
-                    throw failure as? IOException ?: IOException("매크로 파일을 지울 수 없습니다.", failure)
-                }
-            }
-            forget(macroId)
-            try {
-                finishDeletion(macroId, slotsGone)
-            } catch (failure: IOException) {
-                LOGGER.warning("삭제를 끝내지 못했습니다. 잠시 뒤 다시 시도합니다: $macroId")
-                onWriteFailed()
-                scope.launch(io) { retrying("삭제") { synchronized(recordLock(macroId)) { finishDeletion(macroId, slotsGone) } } }
-                throw DeletionPending(macroId)
-            }
+            val begun = ledger.transact({ if (macroId in it.deleting) it to false else it.beginDeletion(macroId) to true })
+            if (begun) proceed(macroId, slotsGone)
         }
     }
 
-    /** The deletion of [macroId] began and has not ended: its file is gone (or going), so the id is not free yet. */
+    /** The deletion of [macroId] began and has not ended: its file or records are still there, so the id is not free yet. */
     class DeletionPending(macroId: String) : IOException("삭제가 아직 끝나지 않았습니다: $macroId")
 
-    private fun callOff(macroId: String) {
+    /** Steps (2) to (4) for a deletion the ledger has begun; the record lock is held. */
+    private fun proceed(macroId: String, slotsGone: (List<String>) -> Unit) {
+        forget(macroId)
         try {
-            ledger.transact({ (it.cancelDeletion(macroId) ?: it) to Unit })
+            finishDeletion(macroId, slotsGone)
         } catch (failure: IOException) {
-            // The ledger still says "deleting": the next start tries the file again and calls it off if it still cannot go.
-            scope.launch(io) { retrying("삭제 취소") { synchronized(recordLock(macroId)) { ledger.transact({ (it.cancelDeletion(macroId) ?: it) to Unit }) } } }
+            LOGGER.warning("삭제를 끝내지 못했습니다. 잠시 뒤 다시 시도합니다: $macroId: ${failure.message}")
+            onWriteFailed()
+            scope.launch(io) { retrying("삭제") { synchronized(recordLock(macroId)) { finishDeletion(macroId, slotsGone) } } }
+            throw DeletionPending(macroId)
         }
     }
 
     private fun finishDeletion(macroId: String, slotsGone: (List<String>) -> Unit) {
         if (macroId !in ledger.current()?.deleting.orEmpty()) return
+        try {
+            macros.delete(macroId)
+        } catch (failure: RuntimeException) {
+            throw IOException("매크로 파일을 지울 수 없습니다.", failure)
+        }
         runs.deleteMacro(macroId)
         ledger.transact({ state -> state.forgetMacro(macroId, session) to state.slots.values.filter { it.macroId == macroId }.map { it.key } }) { _, keys ->
             slotsGone(keys)
@@ -497,15 +490,15 @@ class RunPipeline(
     }
 
     /**
-     * At a start, before anything else is settled: deletions a process left half done. The file is tried again
-     * (gone already is fine); if it still cannot be deleted the deletion is called off.
+     * At a start, before anything else is settled: deletions a process left half done are finished. What cannot
+     * be finished now is tried again after a pause; the macro stays deleted meanwhile.
      */
     fun resumeDeletions(slotsGone: (List<String>) -> Unit = {}) {
         for (macroId in ledger.current()?.deleting?.keys.orEmpty()) {
             try {
-                deleteMacro(macroId, slotsGone)
-            } catch (failure: IOException) {
-                LOGGER.warning("남은 삭제를 끝내지 못했습니다: $macroId: ${failure.message}")
+                synchronized(recordLock(macroId)) { proceed(macroId, slotsGone) }
+            } catch (pending: DeletionPending) {
+                LOGGER.warning("남은 삭제를 아직 끝내지 못했습니다: $macroId")
             }
         }
     }

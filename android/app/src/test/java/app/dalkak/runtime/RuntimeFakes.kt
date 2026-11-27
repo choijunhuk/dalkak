@@ -42,7 +42,11 @@ class FakeAlarms : AlarmPort {
 
     @Volatile var exact = true
 
+    /** Runs at the start of every set (a test can hold one here). */
+    @Volatile var beforeSet: (AlarmSlot, Boolean) -> Unit = { _, _ -> }
+
     override fun set(slot: AlarmSlot, retry: Boolean) {
+        beforeSet(slot, retry)
         if (refuseSet) throw SecurityException("alarm refused")
         if (retry) {
             retries += slot

@@ -1186,7 +1186,7 @@ class TriggerRuntimeTest {
     // ---- M3a sixth review ----
 
     @Test
-    fun aDeletionWhoseFileCannotGoIsCalledOffAndTheAcceptedOutcomesKeepTheirRecords() {
+    fun aDeletionWhoseFileCannotGoStaysDeletedAnOutcomeThatEndsMeanwhileLeavesNoRecordAndTheDeletionEnds() {
         val device = Device()
         val ran = AtomicInteger()
         val process = device.process(handler = countingHandler(ran))
@@ -1197,58 +1197,202 @@ class TriggerRuntimeTest {
         assertTrue(triggerRun(process))
         process.waitUntil("outcome") { process.firings().values.singleOrNull()?.stage == Stage.DONE }
         process.source.failDelete = true
-        assertTrue(runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull() is IOException)
-        // The macro lives on, so does its outcome; once storage works, its record is written.
+        assertTrue(runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // Deleted for good although its file is still there: not in the plan, nothing of it is accepted, the status check says so.
         assertTrue(File(device.dir, "macros/pc.yaml").exists())
-        assertFalse(process.triggers.deletionPending("pc"))
+        assertTrue(process.triggers.deletionPending("pc"))
+        assertEquals(1, process.triggers.pendingDeletions())
+        assertTrue(process.triggers.plan.registrations.isEmpty())
+        assertFalse(triggerRun(process))
+        // Storage works for the record again: the outcome of the deleted macro leaves without one.
         process.runs.failNextSaves.set(0)
-        process.idle()
-        assertEquals(listOf(RunKind.NORMAL), process.records("pc").map { it.kind })
+        process.waitUntil("outcome gone") { process.firings().isEmpty() }
+        assertTrue(process.records("pc").isEmpty())
+        assertTrue(process.triggers.deletionPending("pc"))
+        // The file can go: the deletion ends by itself, the mark last.
+        process.source.failDelete = false
+        process.waitUntil("deletion ended") { !process.triggers.deletionPending("pc") }
+        assertFalse(File(device.dir, "macros/pc.yaml").exists())
+        assertFalse(File(device.dir, "runs/pc").exists())
+        assertEquals(1L, process.state().generation("pc"))
+        assertEquals(0, process.triggers.pendingDeletions())
         assertEquals(1, ran.get())
     }
 
     @Test
-    fun aDeletionWhoseRecordsCannotGoStaysPendingKeepsTheIdAndEndsByItself() {
+    fun aSecondDeletionSaveOrCopyWhileOneGoesOnIsRefusedAndTheMacroMadeAgainInheritsNoRecords() {
         val device = Device()
         val process = device.process()
         process.macros.save(intentYaml)
         process.start()
         assertTrue(triggerRun(process))
         process.idle()
+        val old = process.records("pc").single()
+        process.source.failDelete = true
+        assertTrue(runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // A second deletion does nothing; the id is not free for a save or a copy (MacroRuntime asks idsFree under its write lock).
+        runBlocking { process.triggers.deleteMacro("pc") }
+        assertFalse(process.triggers.idsFree(listOf("pc")))
+        assertFalse(process.triggers.idsFree(listOf("other", "pc")))
+        assertTrue(process.triggers.idsFree(listOf("other")))
+        // The file goes while the records cannot: the id is still not free (the earlier attempt must not clear the mark).
         process.runs.failDelete = true
-        val failure = runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull()
-        assertTrue(failure is RunPipeline.DeletionPending)
-        assertFalse(File(device.dir, "macros/pc.yaml").exists())
-        // The id cannot be made again while the old records are there, and nothing of the macro is accepted.
-        assertTrue(process.triggers.deletionPending("pc"))
-        assertFalse(triggerRun(process))
+        process.source.failDelete = false
+        process.waitUntil("file gone") { !File(device.dir, "macros/pc.yaml").exists() }
+        assertFalse(process.triggers.idsFree(listOf("pc")))
+        assertTrue(File(device.dir, "runs/pc").exists())
+        runBlocking { process.triggers.deleteMacro("pc") }
+        assertFalse(process.triggers.idsFree(listOf("pc")))
         process.runs.failDelete = false
-        process.waitUntil("deletion ended") { !process.triggers.deletionPending("pc") }
-        assertFalse(File(device.dir, "runs/pc").exists())
-        assertEquals(1L, process.state().generation("pc"))
+        process.waitUntil("deletion ended") { process.triggers.idsFree(listOf("pc")) }
+        // Made again under the same id: none of the old records, and its own run is recorded.
+        process.macros.save(intentYaml)
+        runBlocking { process.triggers.applyPlan() }
+        assertTrue(process.records("pc").isEmpty())
+        assertTrue(process.triggers.fire(process.triggers.plan.registrations.single(), TriggerEvent("intent.received", mapOf("n" to "run-1"))))
+        process.idle()
+        val now = process.records("pc").single()
+        assertTrue(now.id != old.id)
+        assertEquals(RunKind.NORMAL, now.kind)
     }
 
     @Test
-    fun aDeletionCutShortByAKillIsFinishedOrCalledOffAtTheNextStart() {
+    fun aDeletionWhoseMarkCannotBeWrittenNeverBeginsAndTheMacroKeepsItsPlanAndItsRuns() {
+        val device = Device()
+        val ran = AtomicInteger()
+        val process = device.process(handler = countingHandler(ran))
+        process.macros.save(intentYaml)
+        process.start()
+        device.ledgerFile.failWriteWhen = { "\"deleting\":{\"pc\"" in it }
+        val failure = runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull()
+        assertTrue(failure is IOException && failure !is RunPipeline.DeletionPending)
+        assertTrue(File(device.dir, "macros/pc.yaml").exists())
+        assertFalse(process.triggers.deletionPending("pc"))
+        assertTrue(process.triggers.idsFree(listOf("pc")))
+        assertEquals(1, process.triggers.plan.registrations.size)
+        assertTrue(triggerRun(process))
+        process.idle()
+        assertEquals(listOf(RunKind.NORMAL), process.records("pc").map { it.kind })
+        assertEquals(1, ran.get())
+    }
+
+    /** A process that died with a deletion begun and one run still in the ledger; [point]: 0 right after the mark, 1 after the file went, 2 after the records went. */
+    private fun deletionKilledAt(point: Int): Device {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("pc", "[{ time.at: { at: \"08:30\" } }, { intent.received: { action: app.test.GO } }]"))
+        first.start()
+        assertTrue(triggerRun(first))
+        first.idle()
+        assertEquals(1, first.records("pc").size)
+        val slot = first.slot()
+        val state = first.state()
+        device.leave(state.beginDeletion("pc").copy(firings = state.firings + ("dead-run" to deadFiring(slot, Stage.RUNNING).copy(id = "dead-run"))))
+        if (point >= 1) assertTrue(File(device.dir, "macros/pc.yaml").delete())
+        if (point >= 2) assertTrue(File(device.dir, "runs/pc").deleteRecursively())
+        return device
+    }
+
+    private fun assertDeletionEnded(device: Device, next: Process) {
+        assertFalse(File(device.dir, "macros/pc.yaml").exists())
+        assertFalse(File(device.dir, "runs/pc").exists())
+        val state = next.state()
+        assertTrue(state.deleting.isEmpty() && state.slots.isEmpty() && state.firings.isEmpty())
+        assertTrue("pc#0" in next.alarms.cancels)
+        assertTrue(next.triggers.plan.registrations.isEmpty())
+        assertEquals(0, next.triggers.pendingDeletions())
+        assertTrue(next.triggers.idsFree(listOf("pc")))
+    }
+
+    @Test
+    fun aDeletionKilledRightAfterTheMarkIsFinishedAtTheNextStart() {
+        val device = deletionKilledAt(0)
+        val next = device.process()
+        next.start()
+        assertDeletionEnded(device, next)
+    }
+
+    @Test
+    fun aDeletionKilledAfterTheFileWentIsFinishedAtTheNextStart() {
+        val device = deletionKilledAt(1)
+        val next = device.process()
+        next.start()
+        assertDeletionEnded(device, next)
+    }
+
+    @Test
+    fun aDeletionKilledAfterTheRecordsWentIsFinishedAtTheNextStart() {
+        val device = deletionKilledAt(2)
+        val next = device.process()
+        next.start()
+        assertDeletionEnded(device, next)
+    }
+
+    @Test
+    fun aDeletionThatStillCannotEndAtTheNextStartKeepsTheMacroDeletedAndLeavesNothingBehindWhenItEnds() {
+        val device = deletionKilledAt(0)
+        val next = device.process()
+        next.source.failDelete = true
+        next.start()
+        // Not ended, not called off: the macro is not in the plan, the dead process's run waits for the end (it never gets a record).
+        assertTrue(next.triggers.deletionPending("pc"))
+        assertEquals(1, next.triggers.pendingDeletions())
+        assertTrue(File(device.dir, "macros/pc.yaml").exists())
+        assertTrue(next.triggers.plan.registrations.isEmpty())
+        assertTrue("dead-run" in next.firings())
+        next.source.failDelete = false
+        next.waitUntil("deletion ended") { !next.triggers.deletionPending("pc") }
+        // The run it skipped is not left until the process after: the end took it, with no record.
+        assertTrue(next.firings().isEmpty())
+        assertTrue(next.records("pc").isEmpty())
+        assertDeletionEnded(device, next)
+    }
+
+    @Test
+    fun aDeletionFoundWhileTheFolderWasUnknownAtStartIsFinishedBeforeThePlanIsMadeSoItsAlarmDoesNotComeBack() {
         val device = Device()
         val first = device.process()
         first.macros.save(alarmYaml())
         first.start()
-        val slot = first.slot()
-        // Killed right after "deletion begun" was written: the file is still there.
         device.leave(first.state().beginDeletion("alarm"))
-        val blocked = device.process()
-        blocked.source.failDelete = true
-        blocked.start()
-        // The file still cannot go: the deletion is called off and the macro keeps its slot.
-        assertFalse(blocked.triggers.deletionPending("alarm"))
-        assertEquals(slot.firingId, blocked.slot().firingId)
-        device.leave(blocked.state().beginDeletion("alarm"))
+        // The screen's list still has the macro (its file is there); recovery runs inside the plan application.
         val next = device.process()
-        next.start()
+        runBlocking { next.triggers.releaseStart() }
         assertFalse(File(device.dir, "macros/alarm.yaml").exists())
-        assertTrue(next.state().slots.isEmpty() && next.state().deleting.isEmpty())
-        assertTrue("alarm#0" in next.alarms.cancels)
+        assertTrue(next.state().slots.isEmpty())
+        assertFalse(next.alarms.pending.containsKey("alarm#0"))
+        assertTrue(next.triggers.plan.registrations.isEmpty())
+    }
+
+    @Test
+    fun aRetryAlarmIsSetUnderTheLedgerLockSoADeletionCannotLeaveOneBehind() {
+        var known = true
+        val device = Device()
+        val process = device.process(listingKnown = { known })
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.slot()
+        device.clock.wallMillis = dueToday
+        known = false
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        process.alarms.beforeSet = { _, retry ->
+            if (retry) {
+                entered.countDown()
+                release.await()
+            }
+        }
+        val commit = Thread { process.triggers.commitAlarm(firing(slot)) }.also(Thread::start)
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // The slot was checked and its retry alarm is being set; the macro is deleted at the same moment.
+        val deleting = Thread { runBlocking { process.triggers.deleteMacro("alarm") } }.also(Thread::start)
+        Thread.sleep(200)
+        release.countDown()
+        commit.join()
+        deleting.join()
+        assertTrue(process.state().slots.isEmpty())
+        assertTrue("a retry alarm of a deleted macro is left: ${process.alarms.pendingRetries}", process.alarms.pendingRetries.isEmpty())
+        assertTrue(process.alarms.pending.isEmpty())
     }
 
     @Test

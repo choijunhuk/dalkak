@@ -75,8 +75,8 @@ class FiringSimulationTest {
         // The sequences must reach the paths they are for, or passing says nothing.
         check(stats.recordKinds.keys.containsAll(RunKind.entries)) { "some record kinds never happened: $stats" }
         check(stats.events.keys.containsAll(Simulation.EVENT_NAMES)) { "some events never happened: ${Simulation.EVENT_NAMES - stats.events.keys}" }
-        check(listOf(stats.ignoredDeliveries, stats.pruned, stats.orphaned, stats.retried, stats.held, stats.calledOff,
-            stats.deletionPending, stats.refusedAlarms, stats.provisional, stats.versionChanged).all { it > 0 }) { "a path was never taken: $stats" }
+        check(listOf(stats.ignoredDeliveries, stats.pruned, stats.orphaned, stats.retried, stats.held, stats.deletionNotBegun,
+            stats.deletionPending, stats.refusedWhileDeleting, stats.refusedAlarms, stats.provisional, stats.versionChanged).all { it > 0 }) { "a path was never taken: $stats" }
     }
 
     companion object {
@@ -97,15 +97,16 @@ class Stats {
     var orphaned = 0
     var retried = 0
     var held = 0
-    var calledOff = 0
+    var deletionNotBegun = 0
     var deletionPending = 0
+    var refusedWhileDeleting = 0
     var refusedAlarms = 0
     var provisional = 0
     var versionChanged = 0
 
     override fun toString() = "accepted $accepted, actions $actions, records $recordKinds, repeated deliveries ignored $ignoredDeliveries, " +
         "pruned $pruned, deleted while running $orphaned, write retries $retried, starts with the ledger unreadable $held, " +
-        "deletions called off $calledOff, deletions left pending $deletionPending, alarms Android refused $refusedAlarms, " +
+        "deletions that could not begin $deletionNotBegun, deletions left pending $deletionPending, saves refused while deleting $refusedWhileDeleting, alarms Android refused $refusedAlarms, " +
         "provisional boot firings $provisional, runs of another version than accepted $versionChanged, events $events"
 }
 
@@ -139,6 +140,12 @@ private class SimRunStore : RunStore {
     var failDelete = false
     var protect: () -> (String) -> Boolean = { { false } }
 
+    /** Whether the macro's deletion has begun: no record may be written for it from then on. */
+    var isDeleting: (String) -> Boolean = { false }
+
+    /** A rule broken inside a write (reported by the next check). */
+    var violation: String? = null
+
     fun records(id: String): List<Saved> = folders.values.flatten().filter { it.record.id == id }
 
     override fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult {
@@ -146,6 +153,7 @@ private class SimRunStore : RunStore {
         val folder = folders[record.macroId]
         if (folder?.any { it.record.id == record.id } == true) return SaveResult.ALREADY_EXISTED
         if (failWrite) throw IOException("record folder full")
+        if (isDeleting(record.macroId) && violation == null) violation = "a record ${record.id} (${kind}) was written for ${record.macroId} after its deletion began"
         val list = folders.getOrPut(record.macroId) { mutableListOf() }
         list += Saved(record, kind)
         saves.merge(record.id, 1, Int::plus)
@@ -291,6 +299,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
                 if (it.orphaned) orphanedIds += it.id
             }
         }
+        store.isDeleting = { id -> ::process.isInitialized && id in process.ledger.current()?.deleting.orEmpty() }
         store.protect = {
             val state = process.ledger.current() ?: throw IOException("ledger unknown")
             val ids = state.firings.keys + state.slots.values.map { it.firingId }
@@ -347,8 +356,9 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         /** MacroStore.listAll into the snapshot; false when the folder cannot be listed (the snapshot stays). */
         fun relist(): Boolean = try {
             val (readable, broken) = macros.listAll()
-            docs = readable
-            unreadable = broken
+            // A macro whose deletion has begun is deleted, whatever its file still says (MacroListing.without).
+            docs = readable.filterNot { triggers.deletionPending(it.metadata.id) }
+            unreadable = broken.filterNot { triggers.deletionPending(it) }.toSet()
             listingKnown = true
             true
         } catch (failure: IOException) {
@@ -358,9 +368,10 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         /** The steps of MacroRuntime.start. */
         fun start() {
             if (ledgerFile.failRead) stats.held++
+            // Recovery first (it ends the deletions a dead process left), then the folder is read for the snapshot.
+            triggers.recoverStale(macros.idsOnDisk())
             val listed = relist()
             val onDisk = if (listed) macros.idsOnDisk() else null
-            triggers.recoverStale(onDisk)
             if (onDisk != null && triggers.ledgerKnown() && !store.failDelete && !store.failWrite) {
                 store.folders.keys.filter { it !in onDisk }.forEach { store.folders.remove(it) }
             }
@@ -601,16 +612,24 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         p.pump()
     }
 
-    /** MacroRuntime.save: refused while a deletion of the id has not ended; then the file, the snapshot, the plan. */
+    /** MacroRuntime.save: refused while a deletion of the id has not ended (or the ledger cannot say); then the file, the snapshot, the plan. */
     private fun save(id: String, n: Int) {
         val p = process
-        if (p.triggers.deletionPending(id)) return
+        val free = try {
+            p.triggers.idsFree(listOf(id))
+        } catch (failure: IOException) {
+            return
+        }
+        if (!free) {
+            stats.refusedWhileDeleting++
+            return
+        }
         put(id, n)
         p.relist()
         p.launch { p.triggers.applyPlan() }
     }
 
-    /** MacroRuntime.delete: off the screen first, then the deletion; the screen reads the folder again when the macro is still there. */
+    /** MacroRuntime.delete: off the screen first, then the deletion; the screen reads the folder again when the deletion could not begin. */
     private fun delete(id: String) {
         val p = process
         p.docs = p.docs.filter { it.metadata.id != id }
@@ -620,7 +639,8 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             } catch (pending: RunPipeline.DeletionPending) {
                 stats.deletionPending++
             } catch (failure: IOException) {
-                if (id in macros.files) stats.calledOff++
+                // The mark could not be written: nothing was deleted.
+                if (id in macros.files) stats.deletionNotBegun++
                 p.relist()
             }
             p.triggers.applyPlan()
@@ -709,6 +729,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
 
     private fun checkAlways() {
         violation?.let { error(it) }
+        store.violation?.let { error(it) }
         executions.forEach { (id, n) -> check(n <= 1) { "firing $id ran its action $n times" } }
         store.saves.forEach { (id, n) -> check(n <= 1) { "firing $id got $n records" } }
         val state = process.ledger.current()
@@ -743,6 +764,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         val state = checkNotNull(process.ledger.current()) { "$`when`: the ledger is still unknown" }
         check(state.firings.isEmpty()) { "$`when`: firings left in the ledger (this process ${process.pipeline.session}, parked ${process.parked.size}, store ${store.failWrite}/${store.failRead}): ${state.firings.values.map { "${it.id.take(8)} ${it.macroId} ${it.stage} ${it.session.take(8)} ${stages[it.id]}" }}" }
         check(state.deleting.isEmpty()) { "$`when`: deletions left: ${state.deleting}" }
+        check(state.slots.values.all { it.macroId in macros.files }) { "$`when`: slots of macros that are gone: ${state.slots.keys.filter { state.slots.getValue(it).macroId !in macros.files }}" }
         for ((id, owner) in owners) {
             val (macroId, generation) = owner
             // A firing of a macro that was deleted (gone, or made again since) has no record; every other one has one.

@@ -70,6 +70,7 @@ private fun healthMessage(item: HealthItem): String {
         HealthItemId.LEDGER_DAMAGE -> stringResource(R.string.health_ledger_attention)
         HealthItemId.ALARMS_NOT_SET -> stringResource(R.string.health_alarms_not_set, item.count)
         HealthItemId.OUTCOMES_PENDING -> stringResource(R.string.health_outcomes_pending, item.count)
+        HealthItemId.DELETIONS_PENDING -> stringResource(R.string.health_deletions_pending, item.count)
     }
 }
 

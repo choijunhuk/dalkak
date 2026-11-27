@@ -19,7 +19,11 @@ enum class BrokenReason { TOO_LARGE, UNREADABLE, NOT_PARSEABLE, ID_MISMATCH, INV
  */
 data class BrokenMacro(val id: String, val yaml: String?, val reason: BrokenReason, val detail: String?)
 
-data class MacroListing(val macros: List<StoredMacro>, val broken: List<BrokenMacro>)
+data class MacroListing(val macros: List<StoredMacro>, val broken: List<BrokenMacro>) {
+    /** The listing without the ids [isDeleted] says are deleted (a file of a deletion that is not finished may still be on disk). */
+    fun without(isDeleted: (String) -> Boolean) =
+        MacroListing(macros.filterNot { isDeleted(it.document.metadata.id) }, broken.filterNot { isDeleted(it.id) })
+}
 
 /** What reading one file gave. Triggers use this to say why a macro could not start. */
 sealed interface LoadResult {
