@@ -14,7 +14,42 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
+
+/** Preferences in memory: [LauncherBindings] only needs the interface. */
+private class MemoryPreferences : android.content.SharedPreferences {
+    val values = mutableMapOf<String, Any?>()
+
+    override fun getAll(): MutableMap<String, *> = values.toMutableMap()
+    override fun getString(key: String, defValue: String?): String? = values[key] as String? ?: defValue
+    override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+    override fun getInt(key: String, defValue: Int) = defValue
+    override fun getLong(key: String, defValue: Long) = defValue
+    override fun getFloat(key: String, defValue: Float) = defValue
+    override fun getBoolean(key: String, defValue: Boolean) = defValue
+    override fun contains(key: String) = key in values
+    override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+    override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+    override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+        private val puts = mutableMapOf<String, Any?>()
+        private val removes = mutableSetOf<String>()
+        override fun putString(key: String, value: String?) = apply { puts[key] = value }
+        override fun putStringSet(key: String, values: MutableSet<String>?) = apply { puts[key] = values }
+        override fun putInt(key: String, value: Int) = apply { puts[key] = value }
+        override fun putLong(key: String, value: Long) = apply { puts[key] = value }
+        override fun putFloat(key: String, value: Float) = apply { puts[key] = value }
+        override fun putBoolean(key: String, value: Boolean) = apply { puts[key] = value }
+        override fun remove(key: String) = apply { removes += key }
+        override fun clear() = apply { values.clear() }
+        override fun commit(): Boolean { apply(); return true }
+        override fun apply() {
+            removes.forEach(values::remove)
+            values.putAll(puts)
+        }
+    }
+}
 
 class LauncherRulesTest {
     private fun doc(id: String, enabled: Boolean = true, vararg triggers: Trigger) =
@@ -98,25 +133,139 @@ class LauncherRulesTest {
 
     private val ownTile = "app.dalkak/.launchers.LauncherTileService"
 
+    private fun request(action: String?, widgetId: Int = 0, tile: String? = null) =
+        pickerRequestOf(action, { widgetId }, { tile }, ownTile)
+
     @Test
     fun theWidgetConfigureIntentNeedsARealWidgetId() {
-        assertEquals(PickerRequest.Widget(7), pickerRequestOf(ACTION_WIDGET_CONFIGURE, 7, null, ownTile))
-        assertNull(pickerRequestOf(ACTION_WIDGET_CONFIGURE, 0, null, ownTile))
-        assertNull(pickerRequestOf(ACTION_WIDGET_CONFIGURE, -3, null, ownTile))
+        assertEquals(PickerRequest.Widget(7), request(ACTION_WIDGET_CONFIGURE, 7))
+        assertNull(request(ACTION_WIDGET_CONFIGURE, 0))
+        assertNull(request(ACTION_WIDGET_CONFIGURE, -3))
     }
 
     @Test
     fun theTilePreferencesIntentMayNameOnlyThisAppsTile() {
-        assertEquals(PickerRequest.Tile, pickerRequestOf(ACTION_TILE_PREFERENCES, 0, null, ownTile))
-        assertEquals(PickerRequest.Tile, pickerRequestOf(ACTION_TILE_PREFERENCES, 0, ownTile, ownTile))
-        assertNull(pickerRequestOf(ACTION_TILE_PREFERENCES, 0, "other.app/.Tile", ownTile))
-        assertNull(pickerRequestOf(ACTION_TILE_PREFERENCES, 0, "?", ownTile))
+        assertEquals(PickerRequest.Tile, request(ACTION_TILE_PREFERENCES))
+        assertEquals(PickerRequest.Tile, request(ACTION_TILE_PREFERENCES, tile = ownTile))
+        assertNull(request(ACTION_TILE_PREFERENCES, tile = "other.app/.Tile"))
+        assertNull(request(ACTION_TILE_PREFERENCES, tile = "?"))
     }
 
     @Test
     fun anyOtherIntentIsRefused() {
-        assertNull(pickerRequestOf(null, 7, null, ownTile))
-        assertNull(pickerRequestOf("android.intent.action.VIEW", 7, ownTile, ownTile))
+        assertNull(request(null, 7))
+        assertNull(request("android.intent.action.VIEW", 7, ownTile))
+    }
+
+    // What another app sends can be damaged: reading the extras throws (BadParcelableException is a RuntimeException).
+    private class Damaged : RuntimeException("damaged extras")
+
+    @Test
+    fun damagedExtrasRefuseTheRequestInsteadOfCrashingThePicker() {
+        assertNull(pickerRequestOf(ACTION_WIDGET_CONFIGURE, { throw Damaged() }, { null }, ownTile))
+        assertNull(pickerRequestOf(ACTION_TILE_PREFERENCES, { 0 }, { throw Damaged() }, ownTile))
+    }
+
+    @Test
+    fun onlyTheExtrasOfTheActionAreRead() {
+        // A tile request never touches the widget id, and a widget request never touches the tile component.
+        assertEquals(PickerRequest.Tile, pickerRequestOf(ACTION_TILE_PREFERENCES, { throw Damaged() }, { null }, ownTile))
+        assertEquals(PickerRequest.Widget(4), pickerRequestOf(ACTION_WIDGET_CONFIGURE, { 4 }, { throw Damaged() }, ownTile))
+        // An action that is neither reads nothing at all.
+        assertNull(pickerRequestOf("android.intent.action.VIEW", { throw Damaged() }, { throw Damaged() }, ownTile))
+        assertNull(pickerRequestOf(null, { throw Damaged() }, { throw Damaged() }, ownTile))
+    }
+
+    // ---- a widget's press and its pick ----
+
+    @Test
+    fun aPressStartsOnlyTheMacroTheWidgetWasDrawnWith() {
+        assertEquals("a", tapTarget("a", "a"))
+        // The pick changed after the widget was drawn: the old press starts nothing.
+        assertNull(tapTarget("a", "b"))
+        assertNull(tapTarget(null, "b"))
+        assertNull(tapTarget("a", null))
+    }
+
+    @Test
+    fun aDrawThatOverlapsAPickNeverPutsTheOldMacroBackAndTheOldPressRunsNothing() {
+        val bindings = LauncherBindings(MemoryPreferences())
+        bindings.bindWidget(1, "old", "Old")
+        // A draw reads the binding; the pick stores another one before the draw ends. The draw only reads.
+        val drawnWith = bindings.widgetMacro(1)
+        bindings.bindWidget(1, "new", "New")
+        assertEquals("new", bindings.widgetMacro(1))
+        // A press from the old draw does nothing; a press from the new draw runs the new macro.
+        assertNull(tapTarget(drawnWith, bindings.widgetMacro(1)))
+        assertEquals("new", tapTarget("new", bindings.widgetMacro(1)))
+    }
+
+    // ---- deleting a macro ----
+
+    @Test
+    fun aDeletedMacroLeavesNoWidgetOrTilePointingAtItSoTheSameIdMadeAgainIsNotRunByThem() {
+        val bindings = LauncherBindings(MemoryPreferences())
+        bindings.bindWidget(1, "deposit", "Deposit")
+        bindings.bindWidget(2, "other", "Other")
+        bindings.bindWidget(3, "deposit", "Deposit")
+        bindings.bindTile("deposit", "Deposit")
+        bindings.forgetMacro("deposit")
+        assertNull(bindings.widgetMacro(1))
+        assertNull(bindings.widgetName(1))
+        assertNull(bindings.widgetMacro(3))
+        assertNull(bindings.tileMacro())
+        assertNull(bindings.tileName())
+        assertEquals("other", bindings.widgetMacro(2))
+        assertEquals("Other", bindings.widgetName(2))
+        // The old widget says "cannot be found"; the tile asks for a choice.
+        val remade = listOf(doc("deposit", true, manual()))
+        assertEquals(LauncherState.Unset, launcherState(bindings.widgetMacro(1), LauncherSource.WIDGET, remade, emptySet(), emptyList(), false))
+        assertEquals(LauncherState.Unset, launcherState(bindings.tileMacro(), LauncherSource.TILE, remade, emptySet(), emptyList(), false))
+    }
+
+    @Test
+    fun aMacroOtherThanTheTilesIsLeftWhenAnotherIsForgotten() {
+        val bindings = LauncherBindings(MemoryPreferences())
+        bindings.bindTile("keep", "Keep")
+        bindings.forgetMacro("other")
+        assertEquals("keep", bindings.tileMacro())
+    }
+
+    // ---- what the surfaces show after a change ----
+
+    @Test
+    fun aRenameTurnOffOrTriggerChangeShowsOnTheSurfaceAtTheNextDraw() {
+        val none = emptyList<RunSummary>()
+        val renamed = MacroDoc(MacroMetadata("a", "New name", "1.0.1"), triggers = listOf(manual()))
+        assertEquals(LauncherState.Ready("New name", false, null), launcherState("a", LauncherSource.WIDGET, listOf(renamed), emptySet(), none, false))
+        assertEquals(LauncherState.Missing, launcherState("a", LauncherSource.WIDGET, listOf(doc("a", false, manual())), emptySet(), none, false))
+        assertEquals(LauncherState.Missing, launcherState("a", LauncherSource.TILE, listOf(doc("a", true, timer)), emptySet(), none, false))
+        // A new record shows as the last result.
+        val ready = launcherState("a", LauncherSource.WIDGET, listOf(doc("a", true, manual())), emptySet(), listOf(summary("a", RunStatus.FAILED, 40)), false)
+        assertEquals(LastRun(RunStatus.FAILED, RunKind.NORMAL, Instant.ofEpochSecond(40)), (ready as LauncherState.Ready).last)
+    }
+
+    @Test
+    fun aRefusedPressShowsUntilTheNextPressOrTheTimeIsOut() {
+        var now = 0L
+        val runs = LauncherRuns { now }
+        runs.refuse("a")
+        assertTrue(runs.refused("a"))
+        now = LauncherRuns.REFUSED_MILLIS + 1
+        assertFalse(runs.refused("a"))
+        runs.refuse("a")
+        runs.begin("r", "a")
+        assertFalse(runs.refused("a"))
+        val state = launcherState("a", LauncherSource.WIDGET, listOf(doc("a", true, manual())), emptySet(), emptyList(), running = false, refused = true)
+        assertEquals(LauncherState.Ready("Name of a", false, null, refused = true), state)
+    }
+
+    @Test
+    fun onlyTheWidgetAndTheTileAreLauncherSources() {
+        assertTrue(isLauncherSource("widget"))
+        assertTrue(isLauncherSource("tile"))
+        assertFalse(isLauncherSource("app"))
+        assertFalse(isLauncherSource(null))
     }
 
     @Test
@@ -134,11 +283,21 @@ class LauncherRulesTest {
         val runs = LauncherRuns()
         val submitted = mutableListOf<Triple<String, TriggerEvent, String>>()
         var deleting = emptySet<String>()
-        val tapper = LauncherTapper(
-            macros = { macros }, deleting = { it in deleting }, runs = runs,
+        var ledgerReady = true
+
+        /** Files read for presses: only the chosen one is ever asked for. */
+        val loaded = mutableListOf<String>()
+        private val real = LauncherTapper(
+            load = { id -> loaded += id; macros.firstOrNull { it.document.metadata.id == id } },
+            deleting = { it in deleting }, runs = runs, ledgerReady = { ledgerReady },
             submit = { macro, event, runId -> submitted += Triple(macro.document.metadata.id, event, runId); result },
             newRunId = { "run-${submitted.size + 1}" },
         )
+        val tapper = Blocking(real)
+    }
+
+    private class Blocking(private val real: LauncherTapper) {
+        fun tap(macroId: String, source: LauncherSource) = runBlocking { real.tap(macroId, source) }
     }
 
     private fun stored(id: String, vararg triggers: Trigger) = StoredMacro("", doc(id, true, *triggers))
@@ -190,6 +349,32 @@ class LauncherRulesTest {
         val rig = Rig(listOf(stored("a", manual())), TriggerRuntime.Manual.QUEUE_FULL)
         assertEquals(TapResult.QUEUE_FULL, rig.tapper.tap("a", LauncherSource.WIDGET))
         assertTrue(rig.runs.isLauncherRun("run-1"))
+    }
+
+    @Test
+    fun aPressReadsOnlyTheChosenMacroFileSoALoadingHistoryOrListDoesNotHoldIt() {
+        // The rig has no list of macros and no run history at all: the press needs the one file and the ledger.
+        val rig = Rig(listOf(stored("a", manual()), stored("b", manual())))
+        assertEquals(TapResult.STARTED, rig.tapper.tap("b", LauncherSource.TILE))
+        assertEquals(listOf("b"), rig.loaded)
+        assertEquals("b", rig.submitted.single().first)
+    }
+
+    @Test
+    fun aPressThatTheLedgerIsNotReadyForInTimeIsRefusedAndShownAsSuchNeverLost() {
+        val rig = Rig(listOf(stored("a", manual())))
+        rig.ledgerReady = false
+        assertEquals(TapResult.NOT_READY, rig.tapper.tap("a", LauncherSource.WIDGET))
+        assertTrue(rig.submitted.isEmpty())
+        assertTrue(rig.runs.refused("a"))
+        assertFalse(rig.runs.running("a"))
+    }
+
+    @Test
+    fun aPressTheLedgerDidNotAcceptIsShownAsCouldNotRun() {
+        val rig = Rig(listOf(stored("a", manual())), TriggerRuntime.Manual.NOT_ACCEPTED)
+        rig.tapper.tap("a", LauncherSource.WIDGET)
+        assertTrue(rig.runs.refused("a"))
     }
 
     @Test

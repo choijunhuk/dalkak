@@ -545,6 +545,7 @@
     <string name="widget_description">매크로 하나를 앱을 열지 않고 한 번 눌러 실행해요.</string>
     <string name="widget_running">실행 중…</string>
     <string name="widget_never_run">아직 실행하지 않았어요</string>
+    <string name="widget_refused">실행하지 못했어요</string>
     <string name="widget_last_ok">✓ %1$s · %2$s</string>
     <string name="widget_last_bad">✕ %1$s · %2$s</string>
     <string name="widget_missing">매크로를 찾을 수 없어요</string>

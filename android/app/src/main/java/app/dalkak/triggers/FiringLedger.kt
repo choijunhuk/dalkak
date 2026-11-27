@@ -101,6 +101,8 @@ data class Firing(
      * known. It waits; once the file can be read it is settled ("not started" if it is an enabled boot macro, gone otherwise).
      */
     val provisional: Boolean = false,
+    /** The `source` of a `manual` trigger (`widget`, `tile`): where a one-tap run came from. Survives a restart, so a recovered firing still tells. */
+    val source: String? = null,
 )
 
 /**
@@ -396,6 +398,7 @@ internal object LedgerJson {
         put("yamlHash", firing.yamlHash ?: JSONObject.NULL)
         put("orphaned", firing.orphaned)
         put("provisional", firing.provisional)
+        put("source", firing.source ?: JSONObject.NULL)
         put("outcome", firing.outcome?.let { outcome ->
             JSONObject().apply {
                 put("kind", outcome.kind.name)
@@ -466,7 +469,10 @@ internal object LedgerJson {
             json.getString("typeId"), json.optNullableString("revision"), stage, json.getLong("arrivedAt"),
             json.getString("session"), json.optNullableLong("dueMillis"), json.optNullableString("yamlHash"), outcome,
             json.getBoolean("orphaned"), json.getBoolean("provisional"),
+            // A ledger written before this field has none.
+            json.optNullableString("source"),
         )
+        check(firing.source == null || firing.source.length <= 32)
         check(LedgerState.ID.matches(firing.id) && LedgerState.MACRO_ID.matches(firing.macroId) && firing.generation >= 0)
         check((stage == Stage.DONE) == (outcome != null))
         check(!firing.orphaned || stage == Stage.RUNNING)

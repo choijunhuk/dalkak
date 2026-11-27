@@ -36,6 +36,8 @@ import app.dalkak.DalkakApplication
 import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.ui.theme.DalkakTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Where a macro is chosen for a widget (the home screen starts it with the widget's configuration intent) or for the
@@ -69,11 +71,16 @@ class LauncherPickerActivity : ComponentActivity() {
         }
     }
 
+    // Extras another app sent can be damaged: [pickerRequestOf] checks the action first and reads only that action's extras, and refuses when a read throws.
+    @Suppress("DEPRECATION")
     private fun requestOf(intent: Intent): PickerRequest? {
         val request = pickerRequestOf(
             action = intent.action,
-            widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 0),
-            tileComponent = tileComponentOf(intent),
+            widgetId = { intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 0) },
+            tileComponent = {
+                (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_COMPONENT_NAME, ComponentName::class.java)
+                else intent.getParcelableExtra<ComponentName>(Intent.EXTRA_COMPONENT_NAME))?.flattenToShortString()
+            },
             ownTile = ComponentName(this, LauncherTileService::class.java).flattenToShortString(),
         )
         if (request is PickerRequest.Widget) {
@@ -84,36 +91,34 @@ class LauncherPickerActivity : ComponentActivity() {
         return request
     }
 
-    @Suppress("DEPRECATION")
-    private fun tileComponentOf(intent: Intent): String? {
-        val extra = try {
-            if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_COMPONENT_NAME, ComponentName::class.java)
-            else intent.getParcelableExtra<ComponentName>(Intent.EXTRA_COMPONENT_NAME)
-        } catch (_: RuntimeException) {
-            // Not a component name: it does not name this app's tile.
-            return "?"
-        }
-        return extra?.flattenToShortString()
-    }
+    private var picked = false
 
     private fun pick(request: PickerRequest, macroId: String, source: LauncherSource) {
+        if (picked) return
         val runtime = (application as DalkakApplication).runtime
         val offered = launchables(runtime.snapshot.value.macros.map { it.document }, emptySet(), source)
         val id = pickedMacroId(macroId, offered) ?: return
         val name = offered.first { it.metadata.id == id }.metadata.name
-        when (request) {
-            is PickerRequest.Widget -> {
-                runtime.launcherBindings.bindWidget(request.widgetId, id, name)
-                // Drawn before the host is told it is done, so it never shows an empty widget.
-                LauncherSurfaces.drawWidget(applicationContext, request.widgetId)
-                setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, request.widgetId))
+        picked = true
+        val app = applicationContext
+        // The preferences are written (and first read) from disk: off the main thread. The result is set after the widget is drawn.
+        runtime.scope.launch(Dispatchers.IO) {
+            when (request) {
+                is PickerRequest.Widget -> {
+                    runtime.launcherBindings.bindWidget(request.widgetId, id, name)
+                    // Drawn before the host is told it is done, so it never shows an empty widget.
+                    LauncherSurfaces.drawWidget(app, request.widgetId)
+                }
+                PickerRequest.Tile -> {
+                    runtime.launcherBindings.bindTile(id, name)
+                    LauncherSurfaces.refresh(app)
+                }
             }
-            PickerRequest.Tile -> {
-                runtime.launcherBindings.bindTile(id, name)
-                LauncherSurfaces.refresh(applicationContext)
+            runOnUiThread {
+                if (request is PickerRequest.Widget) setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, request.widgetId))
+                finish()
             }
         }
-        finish()
     }
 }
 

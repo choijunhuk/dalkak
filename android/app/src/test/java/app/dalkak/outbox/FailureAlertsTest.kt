@@ -15,10 +15,7 @@ class FailureAlertsTest {
     private var enabled = true
     private val daily = mutableSetOf<String>()
 
-    private val away = mutableSetOf<String>()
-
     private val alerts = FailureAlerts(
-        startedAway = { it in away },
         enabled = { enabled },
         poster = object : AlertPoster {
             override fun post(tag: String, title: String, text: String, macroId: String, runId: String) {
@@ -73,21 +70,19 @@ class FailureAlertsTest {
 
     @Test
     fun aManualRunStartedFromTheWidgetOrTheTileNotifiesWhenItFailsAndANormalManualRunStillDoesNot() {
-        away += "from-widget"
-        alerts.runRecorded(record(id = "from-widget", trigger = "manual"), RunKind.NORMAL)
+        alerts.runRecorded(record(id = "from-widget", trigger = "manual"), RunKind.NORMAL, startedAway = true)
         alerts.runRecorded(record(id = "from-screen", trigger = "manual"), RunKind.NORMAL)
         assertEquals(listOf("from-widget"), posted.map { it.runId })
         // A success of such a run ends the count like any other.
-        alerts.runRecorded(record(id = "ok", trigger = "manual", status = RunStatus.SUCCESS).also { away += "ok" }, RunKind.NORMAL)
-        alerts.runRecorded(record(id = "again", trigger = "manual").also { away += "again" }, RunKind.NORMAL)
+        alerts.runRecorded(record(id = "ok", trigger = "manual", status = RunStatus.SUCCESS), RunKind.NORMAL, startedAway = true)
+        alerts.runRecorded(record(id = "again", trigger = "manual"), RunKind.NORMAL, startedAway = true)
         assertEquals("Name of deposit failed x1", posted.last().title)
     }
 
     @Test
     fun aWidgetRunThatWasDroppedForAFullQueueNotifiesOnceADay() {
-        away += setOf("d1", "d2")
-        alerts.runRecorded(record(id = "d1", trigger = "manual"), RunKind.DROPPED)
-        alerts.runRecorded(record(id = "d2", trigger = "manual"), RunKind.DROPPED)
+        alerts.runRecorded(record(id = "d1", trigger = "manual"), RunKind.DROPPED, startedAway = true)
+        alerts.runRecorded(record(id = "d2", trigger = "manual"), RunKind.DROPPED, startedAway = true)
         assertEquals(listOf("dropped:deposit"), posted.map { it.tag })
     }
 

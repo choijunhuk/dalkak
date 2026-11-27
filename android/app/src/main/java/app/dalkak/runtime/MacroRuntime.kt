@@ -62,6 +62,7 @@ import app.dalkak.launchers.LauncherState
 import app.dalkak.launchers.LauncherSurfaces
 import app.dalkak.launchers.LauncherTapper
 import app.dalkak.launchers.TapResult
+import app.dalkak.launchers.isLauncherSource
 import app.dalkak.launchers.launcherState
 import app.dalkak.triggers.AndroidAlarmPort
 import app.dalkak.triggers.BootReceiver
@@ -80,6 +81,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -138,7 +140,6 @@ class MacroRuntime(private val app: Application) {
             text = AndroidAlertText(app),
             nameOf = { id -> mutableSnapshot.value.macros.firstOrNull { it.document.metadata.id == id }?.document?.metadata?.name ?: id },
             dailyAllowed = noticeGate::allow,
-            startedAway = launcherRuns::isLauncherRun,
         )
     }
 
@@ -202,12 +203,17 @@ class MacroRuntime(private val app: Application) {
             messages = AndroidRunMessages(app),
             hashOf = ::macroYamlHash,
             onRecorded = ::afterRecorded,
-            onRecordSaved = { record, kind ->
-                alerts.runRecorded(record, kind)
+            onRecordSaved = { record, kind, source ->
+                // The source comes from the firing in the ledger, not from memory: a restart's recovered record keeps it.
+                alerts.runRecorded(record, kind, startedAway = isLauncherSource(source))
                 // The record is in the snapshot already (onRecorded came first): the widget and the tile show the result.
                 if (launcherRuns.finish(record.id) != null) LauncherSurfaces.refresh(app)
             },
             deleteQueued = { outbox.deleteMacro(it) },
+            forgetLaunchers = {
+                launcherBindings.forgetMacro(it)
+                LauncherSurfaces.refresh(app)
+            },
             onWriteFailed = { messages.trySend(R.string.run_record_write_failed) },
             wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
         )
@@ -503,6 +509,8 @@ class MacroRuntime(private val app: Application) {
             }
         }
         refreshHealth()
+        // A record of the macro changes what its widget and the tile show (last result).
+        LauncherSurfaces.refresh(app)
     }
 
     // ---- running ------------------------------------------------------------------------------
@@ -527,24 +535,54 @@ class MacroRuntime(private val app: Application) {
 
     private val launcherTapper by lazy {
         LauncherTapper(
-            macros = { mutableSnapshot.value.macros },
+            // The one macro file that was chosen: the list of macros and the run history (slow on a first start) are not waited for.
+            load = macros::load,
             deleting = triggers::deletionPending,
             runs = launcherRuns,
+            ledgerReady = {
+                withTimeoutOrNull(LEDGER_WAIT_MILLIS) {
+                    while (!triggers.canAccept()) delay(LEDGER_POLL_MILLIS)
+                    true
+                } == true
+            },
             submit = { macro, event, runId ->
                 val id = macro.document.metadata.id
-                triggers.submitManual(macro, false, event, runId) { mutableSnapshot.value.macros.any { it.document.metadata.id == id } }
+                // The file read for this press is still the macro's file (a deletion and a new macro under the same id between would differ).
+                triggers.submitManual(macro, false, event, runId) { macros.load(id)?.yaml == macro.yaml }
             },
         )
     }
 
     /**
-     * A press on the widget or the tile. Waits for the macros to be read (a press can start the process), then
-     * accepts the firing in the ledger like a run from the screen does; the run itself waits for the start in
-     * [TriggerRuntime]. Off the main thread: accepting writes the ledger.
+     * A press on the widget or the tile. Reads the chosen macro's file and accepts the firing in the ledger like a run
+     * from the screen does, without waiting for the macro list or the run history; the run itself waits for the start
+     * in [TriggerRuntime]. A press that cannot be accepted by the deadline is noted ([launcherRefused]): the widget says
+     * "could not run". Off the main thread: it reads the file and writes the ledger.
      */
     suspend fun tapLauncher(macroId: String, source: LauncherSource): TapResult = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(SNAPSHOT_WAIT_MILLIS) { mutableSnapshot.first { !it.loading } }
-        launcherTapper.tap(macroId, source).also { LauncherSurfaces.refresh(app) }
+        launcherTapper.tap(macroId, source).also {
+            LauncherSurfaces.refresh(app)
+            when (it) {
+                TapResult.STARTED, TapResult.QUEUE_FULL -> redrawLater(LauncherRuns.STALE_MILLIS)
+                TapResult.NOT_ACCEPTED, TapResult.NOT_READY -> redrawLater(LauncherRuns.REFUSED_MILLIS)
+                TapResult.NOT_FOUND -> Unit
+            }
+        }
+    }
+
+    /** A press that did not finish in time: the widget says it could not run (and is drawn again when that ends). */
+    fun launcherRefused(macroId: String) {
+        launcherRuns.refuse(macroId)
+        LauncherSurfaces.refresh(app)
+        redrawLater(LauncherRuns.REFUSED_MILLIS)
+    }
+
+    /** "Running" and "could not run" end by the clock: the surfaces are drawn again just after, so neither stays on for good. */
+    private fun redrawLater(afterMillis: Long) {
+        scope.launch {
+            delay(afterMillis + 1_000L)
+            LauncherSurfaces.refresh(app)
+        }
     }
 
     /** What a widget or the tile shows now; null while the macros are not read yet. */
@@ -555,6 +593,7 @@ class MacroRuntime(private val app: Application) {
         return launcherState(
             macroId, source, snapshot.macros.map { it.document }, deleting, snapshot.records,
             running = macroId != null && launcherRuns.running(macroId),
+            refused = macroId != null && launcherRuns.refused(macroId),
         )
     }
 
@@ -577,6 +616,8 @@ class MacroRuntime(private val app: Application) {
         }
         triggers.applyPlan()
         refreshHealth()
+        // Every save, switch, delete and trigger change ends here: the widgets and the tile follow the macros.
+        LauncherSurfaces.refresh(app)
     }
 
     fun setIntentTriggersEnabled(enabled: Boolean) {
@@ -696,7 +737,9 @@ class MacroRuntime(private val app: Application) {
         private const val FAILURE_ALERTS = "failure_alerts_enabled"
         private const val REVIEWED_DELIVERIES = "reviewed_deliveries"
         private const val WAKE_LIMIT_MILLIS = 10L * 60_000L
-        private const val SNAPSHOT_WAIT_MILLIS = 8_000L
+        // Less than the time a broadcast may be held ([LauncherTapReceiver]).
+        private const val LEDGER_WAIT_MILLIS = 6_000L
+        private const val LEDGER_POLL_MILLIS = 250L
     }
 }
 

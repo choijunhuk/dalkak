@@ -58,7 +58,9 @@ class RunPipelineTest {
         val onDelete: () -> Unit = {},
         /** Removes the macro's waiting requests of the delivery queue. */
         val deleteQueued: (String) -> Unit = {},
-        val onRecordSaved: (RunRecord, RunKind) -> Unit = { _, _ -> },
+        val onRecordSaved: (RunRecord, RunKind, String?) -> Unit = { _, _, _ -> },
+        /** Removes what the widget and the tile hold about the macro. */
+        val forgetLaunchers: (String) -> Unit = {},
     ) {
         val macros = MacroStore(File(dir, "macros"))
         private val source = object : app.dalkak.store.MacroSource by macros {
@@ -84,7 +86,7 @@ class RunPipelineTest {
             executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
-            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued,
+            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued, forgetLaunchers = forgetLaunchers,
             wake = object : WakePort {
                 override fun acquire() { acquired.incrementAndGet() }
                 override fun release() { released.incrementAndGet() }
@@ -626,9 +628,28 @@ class RunPipelineTest {
     }
 
     @Test
+    fun theWidgetsAndTheTileAreClearedOfTheMacroOnlyWhenTheDeletionIsAboutToEndAndBeforeTheLedgerEndsIt() {
+        val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val failing = java.util.concurrent.atomic.AtomicBoolean(true)
+        val ledgerOf = java.util.concurrent.atomic.AtomicReference<FiringLedger>()
+        val rig = Rig(
+            // The first try fails before that step (the queue cannot be cleared): nothing is cleared until it works.
+            forgetLaunchers = { id -> seen += "$id:markStillThere=" + (id in ledgerOf.get().current()!!.deleting) },
+            deleteQueued = { if (failing.get()) throw java.io.IOException("the queue file cannot go") },
+        )
+        ledgerOf.set(rig.ledger)
+        rig.macros.save(macroYaml)
+        assertTrue(runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull() is RunPipeline.DeletionPending)
+        failing.set(false)
+        rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+        // Cleared while the mark is still there: the id is not free yet, so no macro made under it later is found by an old widget.
+        assertEquals(listOf("deposit:markStillThere=true"), seen.toList())
+    }
+
+    @Test
     fun theSavedRecordIsReportedOnceWithItsKind() {
         val seen = java.util.Collections.synchronizedList(mutableListOf<Pair<RunStatus, RunKind>>())
-        val rig = Rig(onRecordSaved = { record, kind -> seen += record.status to kind })
+        val rig = Rig(onRecordSaved = { record, kind, _ -> seen += record.status to kind })
         rig.macros.save(macroYaml)
         rig.pipeline.submit(rig.request())
         rig.awaitRecords(1)

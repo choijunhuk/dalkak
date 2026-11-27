@@ -22,6 +22,23 @@ class LauncherBindings(private val prefs: SharedPreferences) {
         remove("widget.$widgetId.name")
     }
 
+    /**
+     * The macro was deleted: every widget and the tile that pointed at it point at nothing from now on. A macro made
+     * again under the same id is another macro, and no old widget may run it.
+     */
+    fun forgetMacro(macroId: String) = prefs.edit {
+        prefs.all.forEach { (key, value) ->
+            if (value != macroId) return@forEach
+            if (key == "tile.macro") {
+                remove("tile.macro")
+                remove("tile.name")
+            } else if (key.startsWith("widget.") && key.endsWith(".macro")) {
+                remove(key)
+                remove(key.removeSuffix(".macro") + ".name")
+            }
+        }
+    }
+
     fun tileMacro(): String? = prefs.getString("tile.macro", null)
 
     fun tileName(): String? = prefs.getString("tile.name", null)

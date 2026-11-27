@@ -94,11 +94,15 @@ class TriggerRuntimeTest {
         val wake = FakeWake()
         val serviceRunning = MutableStateFlow(false)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        /** What the pipeline reported for each saved record: the record, its kind and the source its firing carried. */
+        val savedWithSource: MutableList<Triple<RunRecord, RunKind, String?>> = Collections.synchronizedList(mutableListOf())
         val pipeline = RunPipeline(
             scope = scope, macros = source, runs = runs, ledger = ledger,
             executorFor = { lookup -> Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash" }, clock = { clock.now() }, maxPending = maxPending, wake = wake,
             retryPause = { delay(20) },
+            onRecordSaved = { record, kind, source -> savedWithSource += Triple(record, kind, source) },
         )
         val triggers = TriggerRuntime(
             scope, source, pipeline, ledger, alarms, ServiceSupervisor(service, notices, serviceRunning), notices, TestMessages, clock,
@@ -638,11 +642,15 @@ class TriggerRuntimeTest {
 
     // ---- widget and tile presses ----
 
-    private fun tapperOf(process: Process, runs: app.dalkak.launchers.LauncherRuns = app.dalkak.launchers.LauncherRuns()) =
-        app.dalkak.launchers.LauncherTapper(
-            macros = { process.macros.listAll().macros }, deleting = process.triggers::deletionPending, runs = runs,
+    private fun tapperOf(process: Process, runs: app.dalkak.launchers.LauncherRuns = app.dalkak.launchers.LauncherRuns()) = object {
+        // Only the chosen macro's file is read, as in the app: no list of macros, no run history.
+        private val real = app.dalkak.launchers.LauncherTapper(
+            load = process.macros::load, deleting = process.triggers::deletionPending, runs = runs,
             submit = { macro, event, runId -> process.triggers.submitManual(macro, false, event, runId) { true } },
         )
+
+        fun tap(macroId: String, source: app.dalkak.launchers.LauncherSource) = runBlocking { real.tap(macroId, source) }
+    }
 
     @Test
     fun aWidgetPressIsAcceptedInTheLedgerAndTheRunSeesTheSourceInItsTriggerValues() {
@@ -674,6 +682,60 @@ class TriggerRuntimeTest {
         process.start()
         process.idle()
         assertEquals(listOf("tile"), seen.toList())
+    }
+
+    @Test
+    fun aWidgetRunRecoveredAfterARestartStillNotifiesWhenItFailedToStartBecauseTheLedgerKeptWhereItCameFrom() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("hello", "[{ manual: { source: widget } }]"))
+        // Accepted in the ledger (ARRIVED), then the process dies before the run: nothing about it is left in memory.
+        assertEquals(app.dalkak.launchers.TapResult.STARTED, tapperOf(first).tap("hello", app.dalkak.launchers.LauncherSource.WIDGET))
+        assertEquals("widget", first.firings().values.single().source)
+        device.leave(first.state())
+        val second = device.process()
+        second.start()
+        second.waitUntil("the recovered record") { second.savedWithSource.isNotEmpty() }
+        val (record, kind, source) = second.savedWithSource.single()
+        assertEquals(RunStatus.FAILED, record.status)
+        assertEquals("manual", record.triggerType)
+        assertTrue(kind != RunKind.NORMAL)
+        assertEquals("widget", source)
+        // The failure alert decides from that value.
+        val posted = mutableListOf<String>()
+        val alerts = app.dalkak.outbox.FailureAlerts(
+            enabled = { true },
+            poster = object : app.dalkak.outbox.AlertPoster {
+                override fun post(tag: String, title: String, text: String, macroId: String, runId: String) { posted += tag }
+            },
+            text = object : app.dalkak.outbox.AlertText {
+                override fun runFailed(macroName: String, consecutive: Int) = macroName
+                override fun runFailedBody(reason: String?) = reason.orEmpty()
+                override fun dropped(macroName: String) = macroName
+                override fun droppedBody() = ""
+                override fun deliveryFailed(macroName: String) = macroName
+                override fun deliveryFailedBody(method: String, host: String, reason: app.dalkak.outbox.FailReason?) = ""
+            },
+            nameOf = { it },
+            dailyAllowed = { true },
+        )
+        alerts.runRecorded(record, kind, startedAway = app.dalkak.launchers.isLauncherSource(source))
+        assertEquals(listOf("run:hello"), posted)
+    }
+
+    @Test
+    fun aRunFromTheScreenCarriesNoSourceAndItsRecoveredFailureStaysQuiet() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("hello", "[{ manual: {} }]"))
+        val stored = checkNotNull(first.macros.load("hello"))
+        assertEquals(TriggerRuntime.Manual.REQUESTED, first.triggers.submitManual(stored, false, TriggerEvent("manual")) { true })
+        assertNull(first.firings().values.single().source)
+        device.leave(first.state())
+        val second = device.process()
+        second.start()
+        second.waitUntil("the recovered record") { second.savedWithSource.isNotEmpty() }
+        assertNull(second.savedWithSource.single().third)
     }
 
     @Test

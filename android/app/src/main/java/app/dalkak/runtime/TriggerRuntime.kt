@@ -214,6 +214,9 @@ class TriggerRuntime(
         return true
     }
 
+    /** True when the ledger is known, so a firing can be accepted (reading is tried at each call, like [acceptAll] does). */
+    fun canAccept(): Boolean = ensureKnown()
+
     /** True when the ledger can be read: the start may clean up what depends on it (orphaned records, old files). */
     fun ledgerKnown(): Boolean = ensureKnown(finishStart = false)
 
@@ -604,8 +607,8 @@ class TriggerRuntime(
         }
     }
 
-    private fun arrival(id: String, macroId: String, generation: Long, version: String, typeId: String) =
-        Firing(id, macroId, generation, version, typeId, null, Stage.ARRIVED, clock.now().toEpochMilli(), session)
+    private fun arrival(id: String, macroId: String, generation: Long, version: String, typeId: String, source: String? = null) =
+        Firing(id, macroId, generation, version, typeId, null, Stage.ARRIVED, clock.now().toEpochMilli(), session, source = source)
 
     /** Runs an accepted firing once the start is finished (at once when it is). False when the queue refused it at once. */
     private fun submitWhenRecovered(request: RunRequest): Boolean {
@@ -664,7 +667,9 @@ class TriggerRuntime(
         val context = RunContext(trigger, dryRun = dryRun, runId = runId)
         val request = RunRequest(id, context, macro, macro.document.metadata.version)
         val queued = if (dryRun) pipeline.submit(request).accepted else {
-            if (acceptAll(listOf(arrival(context.runId, id, generation, macro.document.metadata.version, trigger.typeId))).isEmpty()) return Manual.NOT_ACCEPTED
+            // The source is kept in the ledger: after a restart the recovered record still knows it came from the widget or the tile.
+            val source = (trigger.values["source"] as? String)?.takeIf { it.length <= 32 }
+            if (acceptAll(listOf(arrival(context.runId, id, generation, macro.document.metadata.version, trigger.typeId, source))).isEmpty()) return Manual.NOT_ACCEPTED
             submitWhenRecovered(request)
         }
         return if (queued) Manual.REQUESTED else Manual.QUEUE_FULL

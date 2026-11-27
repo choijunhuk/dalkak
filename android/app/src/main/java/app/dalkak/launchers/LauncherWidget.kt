@@ -33,23 +33,33 @@ class LauncherWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
-        val bindings = (context.applicationContext as DalkakApplication).runtime.launcherBindings
-        appWidgetIds.forEach(bindings::forgetWidget)
+        val runtime = (context.applicationContext as DalkakApplication).runtime
+        // The preferences are read from disk: not on the main thread.
+        val pending = goAsync()
+        runtime.scope.launch(Dispatchers.IO) {
+            try {
+                appWidgetIds.forEach(runtime.launcherBindings::forgetWidget)
+            } finally {
+                pending.finish()
+            }
+        }
     }
 }
 
 /**
  * A press on the widget. Not exported: only the pending intent this app puts on the widget reaches it, and it is
- * immutable. The macro is read from the widget's own binding, never from the intent. The broadcast is held
- * ([goAsync]) until the firing is accepted in the ledger, and the ledger is written off the main thread.
+ * immutable. The macro is read from the widget's own binding; the intent only says which macro the widget was drawn
+ * with, and a press drawn with another one than the binding now has starts nothing (the widget is drawn again).
+ * The broadcast is held ([goAsync]) until the firing is accepted in the ledger, and the bindings and the ledger are
+ * read and written off the main thread.
  */
 class LauncherTapReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != LauncherSurfaces.ACTION_TAP) return
         val widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 0).takeIf { it > 0 } ?: return
-        val runtime = (context.applicationContext as DalkakApplication).runtime
-        // At once, before anything is read from disk: the user sees the press.
-        LauncherSurfaces.drawWidget(context.applicationContext, widgetId, forceRunning = true)
+        val drawnWith = intent.getStringExtra(LauncherSurfaces.EXTRA_MACRO)
+        val app = context.applicationContext
+        val runtime = (app as DalkakApplication).runtime
         val pending = goAsync()
         val finished = AtomicBoolean()
         val finish = { if (finished.compareAndSet(false, true)) pending.finish() }
@@ -57,10 +67,12 @@ class LauncherTapReceiver : BroadcastReceiver() {
         Handler(Looper.getMainLooper()).postDelayed(finish, HOLD_MILLIS)
         runtime.scope.launch(Dispatchers.IO) {
             try {
-                val macroId = runtime.launcherBindings.widgetMacro(widgetId)
-                if (macroId != null) withTimeoutOrNull(HOLD_MILLIS) { runtime.tapLauncher(macroId, LauncherSource.WIDGET) }
+                val macroId = tapTarget(drawnWith, runtime.launcherBindings.widgetMacro(widgetId)) ?: return@launch
+                // As soon as the binding is read: the user sees the press.
+                LauncherSurfaces.drawWidget(app, widgetId, forceRunning = true)
+                if (withTimeoutOrNull(HOLD_MILLIS) { runtime.tapLauncher(macroId, LauncherSource.WIDGET) } == null) runtime.launcherRefused(macroId)
             } finally {
-                LauncherSurfaces.refresh(context.applicationContext)
+                LauncherSurfaces.refresh(app)
                 finish()
             }
         }
@@ -75,14 +87,26 @@ class LauncherTapReceiver : BroadcastReceiver() {
 object LauncherSurfaces {
     const val ACTION_TAP = "app.dalkak.action.LAUNCHER_TAP"
 
-    /** Draws every widget and asks the tile to draw itself. Safe from any thread. */
+    /** The macro a widget was drawn with, carried by its press. */
+    const val EXTRA_MACRO = "app.dalkak.extra.LAUNCHER_MACRO"
+
+    // One at a time and in the order asked, so the last draw is the one that read the newest state.
+    private val drawing = Dispatchers.IO.limitedParallelism(1)
+
+    /** Draws every widget and asks the tile to draw itself, off the calling thread (the bindings are read from disk). Safe from any thread. */
     fun refresh(context: Context) {
         val app = context.applicationContext
-        val manager = AppWidgetManager.getInstance(app)
-        manager.getAppWidgetIds(ComponentName(app, LauncherWidgetProvider::class.java)).forEach { drawWidget(app, it) }
-        LauncherTileService.refresh(app)
+        (app as DalkakApplication).runtime.scope.launch(drawing) {
+            val manager = AppWidgetManager.getInstance(app)
+            manager.getAppWidgetIds(ComponentName(app, LauncherWidgetProvider::class.java)).forEach { drawWidget(app, it) }
+            LauncherTileService.refresh(app)
+        }
     }
 
+    /**
+     * Draws one widget. Only reads the binding, never writes it: a draw that ran while the picker stored another
+     * macro must not put the old one back. Reads from disk: call it off the main thread.
+     */
     fun drawWidget(app: Context, widgetId: Int, forceRunning: Boolean = false) {
         val runtime = (app.applicationContext as DalkakApplication).runtime
         val bindings = runtime.launcherBindings
@@ -90,21 +114,18 @@ object LauncherSurfaces {
         val state = runtime.launcherStateOf(macroId, LauncherSource.WIDGET)
         // The macros are not read yet (a press started the process): the remembered name stands in.
         val shown = state ?: if (macroId == null) LauncherState.Unset else LauncherState.Ready(bindings.widgetName(widgetId).orEmpty(), false, null)
-        if (shown is LauncherState.Ready && state != null && shown.name != bindings.widgetName(widgetId)) {
-            bindings.bindWidget(widgetId, macroId!!, shown.name)
-        }
-        AppWidgetManager.getInstance(app).updateAppWidget(widgetId, views(app, widgetId, shown, forceRunning))
+        AppWidgetManager.getInstance(app).updateAppWidget(widgetId, views(app, widgetId, macroId, shown, forceRunning))
     }
 
-    private fun views(context: Context, widgetId: Int, state: LauncherState, forceRunning: Boolean): RemoteViews {
+    private fun views(context: Context, widgetId: Int, macroId: String?, state: LauncherState, forceRunning: Boolean): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.launcher_widget)
         when (state) {
             is LauncherState.Ready -> {
-                val status = statusText(context, state.last, state.running || forceRunning)
+                val status = statusText(context, state.last, state.running || forceRunning, state.refused)
                 views.setTextViewText(R.id.widget_name, state.name)
                 views.setTextViewText(R.id.widget_status, status)
                 views.setContentDescription(R.id.widget_root, context.getString(R.string.widget_cd_ready, state.name, status))
-                views.setOnClickPendingIntent(R.id.widget_root, tapIntent(context, widgetId))
+                views.setOnClickPendingIntent(R.id.widget_root, tapIntent(context, widgetId, macroId))
             }
             LauncherState.Missing, LauncherState.Unset -> {
                 views.setTextViewText(R.id.widget_name, context.getString(R.string.widget_missing))
@@ -116,8 +137,9 @@ object LauncherSurfaces {
         return views
     }
 
-    internal fun statusText(context: Context, last: LastRun?, running: Boolean): String = when {
+    internal fun statusText(context: Context, last: LastRun?, running: Boolean, refused: Boolean = false): String = when {
         running -> context.getString(R.string.widget_running)
+        refused -> context.getString(R.string.widget_refused)
         last == null -> context.getString(R.string.widget_never_run)
         else -> {
             val word = when {
@@ -148,12 +170,16 @@ object LauncherSurfaces {
         }
     }
 
-    /** Explicit, immutable, and different for each widget (the data differs; the extras do not make two intents differ). */
-    private fun tapIntent(context: Context, widgetId: Int): PendingIntent {
+    /**
+     * Explicit, immutable, and different for each widget (the data differs; the extras do not make two intents differ,
+     * and a new draw replaces the extras of the old one). It carries the macro it was drawn with.
+     */
+    private fun tapIntent(context: Context, widgetId: Int, macroId: String?): PendingIntent {
         val intent = Intent(context, LauncherTapReceiver::class.java)
             .setAction(ACTION_TAP)
             .setData(Uri.parse("dalkak-launcher://widget/$widgetId"))
             .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+            .putExtra(EXTRA_MACRO, macroId)
         return PendingIntent.getBroadcast(context, widgetId, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 

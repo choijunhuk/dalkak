@@ -34,13 +34,15 @@ class FailureAlerts(
     private val nameOf: (String) -> String,
     /** True when the once-a-day notice for [key] may be shown now (and notes that it was). */
     private val dailyAllowed: (String) -> Boolean,
-    /** True for a run the widget or the tile started: a manual run too, but the user is not looking at the app, so it notifies. */
-    private val startedAway: (String) -> Boolean = { false },
 ) {
     private val streak = ConcurrentHashMap<String, Int>()
 
-    fun runRecorded(record: RunRecord, kind: RunKind) {
-        if (record.dryRun || (record.triggerType == "manual" && !startedAway(record.id))) return
+    /**
+     * [startedAway] is true for a run the widget or the tile started (read from the firing's `source` in the ledger, so
+     * it holds after a restart too): a manual run as well, but the user is not looking at the app, so it notifies.
+     */
+    fun runRecorded(record: RunRecord, kind: RunKind, startedAway: Boolean = false) {
+        if (record.dryRun || (record.triggerType == "manual" && !startedAway)) return
         when (record.status) {
             RunStatus.SUCCESS -> streak.remove(record.macroId)
             RunStatus.SKIPPED, RunStatus.CANCELLED -> Unit

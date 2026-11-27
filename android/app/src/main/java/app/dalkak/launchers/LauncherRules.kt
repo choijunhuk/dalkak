@@ -34,6 +34,15 @@ fun launchables(docs: List<MacroDoc>, deleting: Set<String>, source: LauncherSou
 
 fun launcherEvent(source: LauncherSource) = TriggerEvent("manual", mapOf("source" to source.value))
 
+/** True for the `source` of a run the widget or the tile started (the failure alert is for those). */
+fun isLauncherSource(source: String?): Boolean = LauncherSource.entries.any { it.value == source }
+
+/**
+ * The macro a press may start: the one the widget points at now, and only when it is the one the press was drawn
+ * with. A press drawn before the pick was stored (or by an older draw) starts nothing; the widget is drawn again.
+ */
+fun tapTarget(drawnWith: String?, current: String?): String? = current?.takeIf { it == drawnWith }
+
 /** What a widget or the tile shows. */
 sealed interface LauncherState {
     /** The tile has no macro yet. */
@@ -42,7 +51,8 @@ sealed interface LauncherState {
     /** The macro was deleted, turned off, or lost its `manual` trigger for this place. */
     data object Missing : LauncherState
 
-    data class Ready(val name: String, val running: Boolean, val last: LastRun?) : LauncherState
+    /** [refused]: the last press could not be started (it was not accepted, or the start took too long). */
+    data class Ready(val name: String, val running: Boolean, val last: LastRun?, val refused: Boolean = false) : LauncherState
 }
 
 data class LastRun(val status: RunStatus, val kind: RunKind, val endedAt: Instant) {
@@ -56,12 +66,13 @@ fun launcherState(
     deleting: Set<String>,
     records: List<RunSummary>,
     running: Boolean,
+    refused: Boolean = false,
 ): LauncherState {
     if (macroId == null) return LauncherState.Unset
     val doc = launchables(docs, deleting, source).firstOrNull { it.metadata.id == macroId } ?: return LauncherState.Missing
     val last = records.filter { it.macroId == macroId && !it.dryRun }.maxByOrNull { it.endedAt }
         ?.let { LastRun(it.status, it.kind, it.endedAt) }
-    return LauncherState.Ready(doc.metadata.name, running, last)
+    return LauncherState.Ready(doc.metadata.name, running, last, refused)
 }
 
 /** What opened the picker. The picker's activity is exported: only these two shapes are accepted. */
@@ -74,13 +85,20 @@ const val ACTION_WIDGET_CONFIGURE = "android.appwidget.action.APPWIDGET_CONFIGUR
 const val ACTION_TILE_PREFERENCES = "android.service.quicksettings.action.QS_TILE_PREFERENCES"
 
 /**
- * The request in an intent, or null. A widget needs a real widget id (above 0). A tile request may name the tile
- * component (the system does) and then it must be this app's own tile. Any other action is refused.
+ * The request in an intent, or null. The action is checked first, and only then are the extras of that action read
+ * ([widgetId], [tileComponent]): extras another app sent can be damaged, and reading them can throw (below API 33 a
+ * damaged one surfaces as a [RuntimeException], `BadParcelableException`); a failed read refuses the request.
+ * A widget needs a real widget id (above 0). A tile request may name the tile component (the system does) and then
+ * it must be this app's own tile. Any other action is refused.
  */
-fun pickerRequestOf(action: String?, widgetId: Int, tileComponent: String?, ownTile: String): PickerRequest? = when (action) {
-    ACTION_WIDGET_CONFIGURE -> if (widgetId > 0) PickerRequest.Widget(widgetId) else null
-    ACTION_TILE_PREFERENCES -> if (tileComponent == null || tileComponent == ownTile) PickerRequest.Tile else null
-    else -> null
+fun pickerRequestOf(action: String?, widgetId: () -> Int, tileComponent: () -> String?, ownTile: String): PickerRequest? = try {
+    when (action) {
+        ACTION_WIDGET_CONFIGURE -> widgetId().let { if (it > 0) PickerRequest.Widget(it) else null }
+        ACTION_TILE_PREFERENCES -> tileComponent().let { if (it == null || it == ownTile) PickerRequest.Tile else null }
+        else -> null
+    }
+} catch (_: RuntimeException) {
+    null
 }
 
 /** The id a picker may store: one of the macros it offers now. */
@@ -88,15 +106,24 @@ fun pickedMacroId(raw: String?, offered: List<MacroDoc>): String? = offered.firs
 
 /**
  * The runs the widget and the tile started that have no record yet (in memory only). They tell the widget and tile
- * "running", and the failure alert that a `manual` run was one the user started away from the app. An entry
- * older than [STALE_MILLIS] is ignored, so a record that never came cannot keep "running" for good.
+ * "running". An entry older than [STALE_MILLIS] is ignored, so a record that never came cannot keep "running" for
+ * good (the surfaces are drawn again at that time). A press that could not be started is noted too ([refuse]): the
+ * surface says "could not run" for [REFUSED_MILLIS] or until the next press.
  */
 class LauncherRuns(private val now: () -> Long = System::currentTimeMillis) {
     private val started = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val refusedAt = ConcurrentHashMap<String, Long>()
 
     fun begin(runId: String, macroId: String) {
         started[runId] = macroId to now()
+        refusedAt.remove(macroId)
     }
+
+    fun refuse(macroId: String) {
+        refusedAt[macroId] = now()
+    }
+
+    fun refused(macroId: String): Boolean = refusedAt[macroId]?.let { now() - it < REFUSED_MILLIS } == true
 
     fun isLauncherRun(runId: String): Boolean = started.containsKey(runId)
 
@@ -105,27 +132,36 @@ class LauncherRuns(private val now: () -> Long = System::currentTimeMillis) {
 
     fun running(macroId: String): Boolean = started.values.any { it.first == macroId && now() - it.second < STALE_MILLIS }
 
-    private companion object {
+    companion object {
         const val STALE_MILLIS = 15 * 60_000L
+        const val REFUSED_MILLIS = 2 * 60_000L
     }
 }
 
-enum class TapResult { STARTED, QUEUE_FULL, NOT_FOUND, NOT_ACCEPTED }
+enum class TapResult { STARTED, QUEUE_FULL, NOT_FOUND, NOT_ACCEPTED, NOT_READY }
 
 /**
  * A press on the widget or the tile: the same way a run from the screen goes in (the firing is accepted in the ledger,
- * then queued per macro), with `source` in the trigger values. Blocking: call it off the main thread.
+ * then queued per macro), with `source` in the trigger values. It reads the one macro file that was chosen
+ * ([load]) and never the list of macros or their run history, so a slow first start does not hold it. Only the
+ * ledger must be ready before the firing is accepted ([ledgerReady] waits for it up to a deadline and says false
+ * after that: the press is refused and noted, never lost silently). Blocking in [load] and [submit]: call it off the main thread.
  */
 class LauncherTapper(
-    private val macros: () -> List<StoredMacro>,
+    private val load: (String) -> StoredMacro?,
     private val deleting: (String) -> Boolean,
     private val runs: LauncherRuns,
+    private val ledgerReady: suspend () -> Boolean = { true },
     private val submit: (StoredMacro, TriggerEvent, String) -> TriggerRuntime.Manual,
     private val newRunId: () -> String = { UUID.randomUUID().toString() },
 ) {
-    fun tap(macroId: String, source: LauncherSource): TapResult {
-        val macro = macros().firstOrNull { it.document.metadata.id == macroId }
-        if (macro == null || deleting(macroId) || !launchableFrom(macro.document, source)) return TapResult.NOT_FOUND
+    suspend fun tap(macroId: String, source: LauncherSource): TapResult {
+        val macro = load(macroId)
+        if (macro == null || macro.document.metadata.id != macroId || deleting(macroId) || !launchableFrom(macro.document, source)) return TapResult.NOT_FOUND
+        if (!ledgerReady()) {
+            runs.refuse(macroId)
+            return TapResult.NOT_READY
+        }
         val runId = newRunId()
         runs.begin(runId, macroId)
         return when (submit(macro, launcherEvent(source), runId)) {
@@ -134,6 +170,7 @@ class LauncherTapper(
             TriggerRuntime.Manual.QUEUE_FULL -> TapResult.QUEUE_FULL
             TriggerRuntime.Manual.NOT_ACCEPTED -> {
                 runs.finish(runId)
+                runs.refuse(macroId)
                 TapResult.NOT_ACCEPTED
             }
         }
