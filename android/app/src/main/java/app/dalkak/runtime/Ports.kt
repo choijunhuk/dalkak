@@ -40,6 +40,9 @@ interface Notices {
 
     /** The ledger could not be read: what it holds is unknown, so nothing runs or is settled until it can be read. */
     fun ledgerUnreadable()
+
+    /** A message or notification was thrown away because the intake queue was full (the implementation tells it once a day). */
+    fun intakeDropped()
 }
 
 /**

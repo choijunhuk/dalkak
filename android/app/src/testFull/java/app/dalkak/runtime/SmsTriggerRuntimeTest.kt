@@ -100,5 +100,15 @@ class SmsTriggerRuntimeTest : TriggerRuntimeHarness() {
         // Not started: the first ones wait, the rest are refused and end at once.
         repeat(TriggerRuntime.SMS_QUEUE_LIMIT + 5) { process.triggers.receiveSms(listOf(sms())) { ended.incrementAndGet() } }
         assertEquals(5, ended.get())
+        // The user is told about the messages thrown away.
+        assertEquals(5, process.notices.intakeDropped.get())
+    }
+
+    @Test
+    fun aQueueThatNeverFillsRaisesNoNotice() {
+        val process = Device().process()
+        process.macros.save(yaml("q", "[{ sms.received: {} }]"))
+        repeat(TriggerRuntime.SMS_QUEUE_LIMIT) { process.triggers.receiveSms(listOf(sms())) { } }
+        assertEquals(0, process.notices.intakeDropped.get())
     }
 }

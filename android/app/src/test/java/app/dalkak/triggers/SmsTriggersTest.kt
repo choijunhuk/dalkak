@@ -42,6 +42,25 @@ class SmsTriggersTest {
     }
 
     @Test
+    fun aNumberThatOnlyEndsLikeTheFilterIsAnotherNumber() {
+        // The old rule (one ends with the other) let the last digits of a number stand for the whole number.
+        assertFalse(matches("12345678", "+82 10 1234 5678"))
+        assertFalse(matches("+8212345678", "010-1234-5678"))
+        assertFalse(matches("010-1234-5678", "+82 10 1234 5678 9"))
+        assertFalse(matches("010-1234-5678", "5678"))
+        assertFalse(matches("01012345678", "99901012345678"))
+        // The national form needs its own leading 0 and the other side its +.
+        assertFalse(matches("1012345678", "+821012345678"))
+        assertFalse(matches("01012345678", "821012345678"))
+        assertFalse(matches("+8210123456", "+821012345678"))
+        // The same digits are the same number.
+        assertTrue(matches("+82-10-1234-5678", "+82 10 1234 5678"))
+        // A country code of 1 or 3 digits is tried too.
+        assertTrue(matches("0212-555-0100", "+353 212 555 0100"))
+        assertTrue(matches("0212-555-0100", "+1 212-555-0100"))
+    }
+
+    @Test
     fun aServiceCodeMustBeTheSameDigitsExactly() {
         assertTrue(matches("1588-1234", "15881234"))
         assertFalse(matches("114", "1114"))

@@ -50,6 +50,8 @@ import androidx.navigation.navArgument
 import app.dalkak.DalkakState
 import app.dalkak.R
 import app.dalkak.actions.SmsPermissions
+import app.dalkak.actions.mayHaveSentText
+import app.dalkak.engine.run.RunRecord
 import app.dalkak.health.HealthItemId
 import app.dalkak.ui.editor.SmsRisk
 import app.dalkak.engine.run.TriggerEvent
@@ -365,12 +367,30 @@ fun DalkakApp(state: DalkakState) {
                             value = state.deliveries(macroId, id)
                         }
                         LaunchedEffect(record.id) { state.markReviewed(record) }
+                        val unknownSmsText = stringResource(R.string.fail_sms_unknown)
+                        var confirmRerun by remember(record.id) { mutableStateOf<RunRecord?>(null) }
+                        confirmRerun?.let { previous ->
+                            AlertDialog(
+                                onDismissRequest = { confirmRerun = null },
+                                title = { Text(stringResource(R.string.sms_rerun_title)) },
+                                text = { Text(stringResource(R.string.sms_rerun_body)) },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        confirmRerun = null
+                                        if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
+                                    }) { Text(stringResource(R.string.sms_rerun_confirm)) }
+                                },
+                                dismissButton = { TextButton(onClick = { confirmRerun = null }) { Text(stringResource(R.string.editor_cancel)) } },
+                            )
+                        }
                         RunDetailScreen(
                             stored = stored,
                             macro = macro,
                             onBack = back,
                             onRerun = { previous ->
-                                if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
+                                // A message that may already have gone out is not sent again without asking (a dry run sends nothing).
+                                if (!previous.dryRun && previous.mayHaveSentText(unknownSmsText)) confirmRerun = previous
+                                else if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
                             },
                             canRerun = macro != null && record.triggerType == "manual",
                             deliveries = deliveries,

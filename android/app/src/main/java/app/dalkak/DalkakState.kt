@@ -86,15 +86,26 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
         if (missing.isNotEmpty()) smsExplain.value = missing
     }
 
+    /** Runs started by hand that wait for the answer about the send permission; they run after it whatever it is (a refusal fails the step with the text that points to the settings). */
+    private val pendingSmsRuns = mutableListOf<ManualRun>()
+
     fun smsPermissionResult() {
         preferences.edit { putBoolean(ASKED_SMS, true) }
         smsExplain.value = null
         runtime.refreshHealth()
+        runPendingSms()
     }
 
     fun dismissSmsExplain() {
         preferences.edit { putBoolean(ASKED_SMS, true) }
         smsExplain.value = null
+        runPendingSms()
+    }
+
+    private fun runPendingSms() {
+        val requests = pendingSmsRuns.toList()
+        pendingSmsRuns.clear()
+        requests.forEach(::enqueue)
     }
 
     suspend fun save(editorId: String, yaml: String, previousId: String?): StoredMacro? =
@@ -143,9 +154,17 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
                 app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                 !preferences.getBoolean(ASKED_NOTIFICATIONS, false) &&
                 requiresNotifications(document, lookup)
+            // A disabled macro run by hand has no status-check entry to send the user to, so the permission is asked here.
+            val smsMissing = SmsPermissions.missingBeforeManualRun(
+                permissionsOf(document, lookup), { app.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED },
+                dryRun, preferences.getBoolean(ASKED_SMS, false), BuildConfig.IS_FULL,
+            )
             if (requiresPermission) {
                 pendingPermission += request
                 if (!permissionPromptInFlight) explain.value = true
+            } else if (smsMissing.isNotEmpty()) {
+                pendingSmsRuns += request
+                smsExplain.value = smsMissing
             } else {
                 enqueue(request)
             }
@@ -172,13 +191,13 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
     }
 
     @RequiresApi(33)
-    private suspend fun requiresNotifications(document: MacroDoc, lookup: MacroLookup): Boolean {
-        val permissions = try {
-            MacroValidator.permissions(document, lookup)
-        } catch (_: IllegalArgumentException) {
-            MacroValidator.permissions(document)
-        }
-        return Manifest.permission.POST_NOTIFICATIONS in permissions
+    private suspend fun requiresNotifications(document: MacroDoc, lookup: MacroLookup): Boolean =
+        Manifest.permission.POST_NOTIFICATIONS in permissionsOf(document, lookup)
+
+    private suspend fun permissionsOf(document: MacroDoc, lookup: MacroLookup): Set<String> = try {
+        MacroValidator.permissions(document, lookup)
+    } catch (_: IllegalArgumentException) {
+        MacroValidator.permissions(document)
     }
 
     private fun enqueue(request: ManualRun) =

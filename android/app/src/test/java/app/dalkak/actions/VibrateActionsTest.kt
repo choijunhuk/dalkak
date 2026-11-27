@@ -74,6 +74,28 @@ class VibrateActionsTest {
     }
 
     @Test
+    fun aDurationThatIsNotOneFailsWithTheFixedTextInsteadOfBuzzingForTheDefault() {
+        // A template or a variable can fill in anything; the validator only saw the written text.
+        listOf("soon", "", "1.5s", "5 s", "-1s", "1d").forEach { bad ->
+            val vibrator = FakeVibrator()
+            try {
+                runBlocking { actions(vibrator).vibrate(mapOf("for" to bad)) }
+                fail("an ActionFailure was expected for '$bad'")
+            } catch (failure: ActionFailure) {
+                assertEquals(bad, Failure.VIBRATE_DURATION_INVALID.name, failure.message)
+            }
+            assertTrue(vibrator.started.isEmpty())
+        }
+        val vibrator = FakeVibrator()
+        try {
+            runBlocking { actions(vibrator).vibrate(mapOf("for" to 500)) }
+            fail("an ActionFailure was expected for a number")
+        } catch (failure: ActionFailure) {
+            assertEquals(Failure.VIBRATE_DURATION_INVALID.name, failure.message)
+        }
+    }
+
+    @Test
     fun zeroTimeBuzzesNothingAndTheLimitIsTenSeconds() = runBlocking {
         val vibrator = FakeVibrator()
         assertEquals(mapOf("duration_ms" to 0L, "capped" to false), actions(vibrator).vibrate(mapOf("for" to "0ms")))

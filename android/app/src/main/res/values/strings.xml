@@ -526,8 +526,16 @@
     <string name="fail_sms_number_invalid">받는 번호 형식이 올바르지 않아요. 숫자와 맨 앞의 +만 쓸 수 있어요.</string>
     <string name="fail_sms_text_empty">보낼 문자 내용이 비어 있어요.</string>
     <string name="fail_sms_too_long">문자가 너무 길어요. 여러 개로 나누어 보내 주세요.</string>
-    <string name="fail_sms_no_permission">문자를 보내려면 문자 보내기 권한이 필요해요. 상태 점검에서 허용해 주세요.</string>
-    <string name="fail_sms_radio_off">무선이 꺼져 있어 문자를 보내지 못했어요. 비행기 모드를 확인해 주세요.</string>
+    <string name="fail_sms_no_permission">문자를 보내려면 문자 보내기 권한이 필요해요. 설정 &gt; 앱 &gt; 딸깍 &gt; 권한에서 문자를 허용해 주세요.</string>
+    <string name="fail_sms_partial_counted">일부만 보냈을 수 있어요(%2$d조각 중 %1$d조각). 같은 문자가 두 번 가지 않도록 다시 시도하지 않았어요.</string>
+    <string name="fail_sms_partial">일부만 보냈을 수 있어요. 같은 문자가 두 번 가지 않도록 다시 시도하지 않았어요.</string>
+    <string name="fail_sms_rate_limited">이 매크로가 10분 안에 문자를 5통 보내서 더 보내지 않았어요. 서로 문자를 주고받는 반복이 아닌지 확인해 주세요.</string>
+    <string name="fail_vibrate_duration_invalid">진동 시간 형식이 올바르지 않아요. 500ms, 2s처럼 써 주세요.</string>
+    <string name="sms_rerun_title">문자를 다시 보낼까요?</string>
+    <string name="sms_rerun_body">이 문자는 이미 갔을 수 있어요. 다시 보낼까요?</string>
+    <string name="sms_rerun_confirm">다시 보내기</string>
+    <string name="notice_intake_dropped">받은 문자나 알림을 일부 놓쳤어요</string>
+    <string name="notice_intake_dropped_body">한꺼번에 너무 많이 와서 일부를 버렸어요. 문자나 알림으로 실행되는 매크로가 실행되지 않았을 수 있어요.</string>    <string name="fail_sms_radio_off">무선이 꺼져 있어 문자를 보내지 못했어요. 비행기 모드를 확인해 주세요.</string>
     <string name="fail_sms_no_service">통신 서비스가 없어 문자를 보내지 못했어요.</string>
     <string name="fail_sms_refused">기기나 통신사가 이 문자를 막았어요.</string>
     <string name="fail_sms_failed">문자를 보내지 못했어요.</string>

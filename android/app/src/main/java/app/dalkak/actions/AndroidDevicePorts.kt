@@ -14,6 +14,7 @@ import android.content.Intent
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -21,6 +22,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -64,6 +66,11 @@ object AppVisibility : Application.ActivityLifecycleCallbacks {
 }
 
 internal class AndroidFailureText(private val context: Context) : FailureText {
+    override fun counted(failure: Failure, first: Int, second: Int): String = when (failure) {
+        Failure.SMS_PARTIAL -> context.getString(R.string.fail_sms_partial_counted, first, second)
+        else -> of(failure)
+    }
+
     override fun of(failure: Failure): String = context.getString(
         when (failure) {
             Failure.APP_NOT_INSTALLED -> R.string.fail_app_not_installed
@@ -93,6 +100,9 @@ internal class AndroidFailureText(private val context: Context) : FailureText {
             Failure.WIFI_UNREADABLE -> R.string.fail_wifi_unreadable
             Failure.WIFI_SSID_UNSUPPORTED -> R.string.fail_wifi_ssid_unsupported
             Failure.VIBRATE_NONE -> R.string.fail_vibrate_none
+            Failure.VIBRATE_DURATION_INVALID -> R.string.fail_vibrate_duration_invalid
+            Failure.SMS_PARTIAL -> R.string.fail_sms_partial
+            Failure.SMS_RATE_LIMITED -> R.string.fail_sms_rate_limited
             Failure.SMS_NUMBER_INVALID -> R.string.fail_sms_number_invalid
             Failure.SMS_TEXT_EMPTY -> R.string.fail_sms_text_empty
             Failure.SMS_TOO_LONG -> R.string.fail_sms_too_long
@@ -258,8 +268,20 @@ internal class AndroidVibratorPort(private val context: Context) : VibratorPort 
     }
 
     override fun available() = vibrator?.hasVibrator() == true
+    // Vibrator documentation: "The app should be in the foreground for the vibration to happen. Background apps should
+    // specify a ringtone, notification or alarm usage in order to vibrate." Macros run in the background, so every
+    // vibration says it is a notification (VibrationAttributes from API 33, AudioAttributes below that).
+    @Suppress("DEPRECATION")
     override fun start(millis: Long) {
-        vibrator?.vibrate(VibrationEffect.createOneShot(millis, VibrationEffect.DEFAULT_AMPLITUDE))
+        val effect = VibrationEffect.createOneShot(millis, VibrationEffect.DEFAULT_AMPLITUDE)
+        if (Build.VERSION.SDK_INT >= 33) {
+            vibrator?.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_NOTIFICATION))
+        } else {
+            vibrator?.vibrate(
+                effect,
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build(),
+            )
+        }
     }
 
     override fun cancel() {

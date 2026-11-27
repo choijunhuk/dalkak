@@ -21,20 +21,36 @@ object SmsRules {
 
     /**
      * `from` empty: every sender. With a letter in it (an alphanumeric sender id such as "KB"): the same text, not
-     * regarding case. Otherwise the digits are compared, leading zeros dropped, so `010-1234-5678` finds
-     * `+82 10 1234 5678`: for long numbers (7 digits or more on both sides) one must end with the other; a short
-     * number (a service code like 1588) must be the same digits exactly.
+     * regarding case. Otherwise only the digits are compared (the `+` is remembered apart): the same digits match, and
+     * the one other thing that matches is a national number against its international form, so `010-1234-5678`
+     * finds `+82 10 1234 5678`: one side starts with `0` (not `00`), the other with `+<country code>`, and the national
+     * number without its `0` is what follows the country code (1 to 3 digits are tried). Both sides need
+     * [MIN_CROSS_DIGITS] digits or more; a short number (a service code like 1588) must be the same digits exactly.
+     * A number that only ends like the filter never matches.
      */
     fun matches(spec: TriggerSpec.SmsReceived, info: SmsInfo): Boolean {
         val filter = spec.from.trim()
         if (filter.isEmpty()) return true
         if (filter.any(Char::isLetter)) return filter.equals(info.from.trim(), ignoreCase = true)
-        val wanted = filter.filter(Char::isDigit).trimStart('0')
-        val actual = info.from.filter(Char::isDigit).trimStart('0')
+        val wanted = filter.filter(Char::isDigit)
+        val actual = info.from.filter(Char::isDigit)
         if (wanted.isEmpty() || actual.isEmpty()) return false
-        return if (wanted.length < MIN_SUFFIX_DIGITS || actual.length < MIN_SUFFIX_DIGITS) wanted == actual
-        else actual.endsWith(wanted) || wanted.endsWith(actual)
+        if (wanted == actual) return true
+        if (wanted.length < MIN_CROSS_DIGITS || actual.length < MIN_CROSS_DIGITS) return false
+        val wantedInternational = filter.startsWith("+")
+        val actualInternational = info.from.trim().startsWith("+")
+        return when {
+            wantedInternational && !actualInternational -> isInternationalForm(national = actual, international = wanted)
+            actualInternational && !wantedInternational -> isInternationalForm(national = wanted, international = actual)
+            else -> false
+        }
     }
 
-    private const val MIN_SUFFIX_DIGITS = 7
+    private fun isInternationalForm(national: String, international: String): Boolean {
+        if (!national.startsWith("0") || national.startsWith("00")) return false
+        val subscriber = national.drop(1)
+        return (1..3).any { country -> international.length > country && international.drop(country) == subscriber }
+    }
+
+    private const val MIN_CROSS_DIGITS = 7
 }

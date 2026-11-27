@@ -12,6 +12,7 @@ internal fun summarizeActionInput(
     parameters: Map<String, Any?>,
     options: StepOptions,
 ): Map<String, Any?> {
+    if (typeId == "sms.send") return smsInput(parameters)
     if (typeId != "http.request") return parameters
     return buildMap {
         putAll(parameters.filterKeys { it in requestFields })
@@ -33,8 +34,28 @@ internal fun summarizeActionInput(
     }
 }
 
-/** Older records may contain request fields under keys changed by the engine's masker. */
+/**
+ * What a record keeps of a sent text message: the number cut to its last 4 digits (`***5678`) and the length of the
+ * text, never the text. A value that is not a string (a reference that did not resolve) leaves out its field.
+ */
+private fun smsInput(parameters: Map<String, Any?>): Map<String, Any?> = buildMap {
+    (parameters["to"] as? String)?.let { put("to", "***" + it.filter(Char::isDigit).takeLast(4)) }
+    (parameters["text"] as? String)?.let { put("textLength", it.length) }
+}
+
+/** Older records may contain request fields under keys changed by the engine's masker, or a sent message's number and text. */
 internal fun RunRecord.withoutHttpRequestPayloads(): RunRecord =
     copy(steps = steps.map { step ->
-        if (step.typeId == "http.request") step.copy(input = step.input.filterKeys { it in recordedFields }) else step
+        when {
+            step.typeId == "http.request" -> step.copy(input = step.input.filterKeys { it in recordedFields })
+            step.typeId == "sms.send" -> step.copy(input = smsRecordedInput(step.input))
+            else -> step
+        }
     })
+
+/** An old record held the whole number and text: only a masked number and a length are kept (applying this twice changes nothing more). */
+private fun smsRecordedInput(input: Map<String, Any?>): Map<String, Any?> = buildMap {
+    (input["to"] as? String)?.let { put("to", "***" + it.filter(Char::isDigit).takeLast(4)) }
+    (input["textLength"] as? Number)?.let { put("textLength", it) }
+    (input["text"] as? String)?.let { put("textLength", it.length) }
+}

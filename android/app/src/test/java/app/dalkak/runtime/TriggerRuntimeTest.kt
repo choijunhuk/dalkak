@@ -1002,6 +1002,8 @@ class TriggerRuntimeTest : TriggerRuntimeHarness() {
         val jobs = (0 until limit + 10).map { n -> process.triggers.receiveNotification(notification(key = "k$n", text = "m$n")) }
         assertEquals(limit, jobs.count { it != null })
         assertTrue(jobs.take(limit).all { it != null } && jobs.drop(limit).all { it == null })
+        // The user is told that notifications were thrown away (the real notice is shown once a day).
+        assertEquals(10, process.notices.intakeDropped.get())
         process.start()
         runBlocking { withTimeout(10_000) { jobs.filterNotNull().forEach { it.join() } } }
         process.idle()

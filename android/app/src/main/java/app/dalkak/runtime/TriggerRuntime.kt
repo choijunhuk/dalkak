@@ -723,6 +723,7 @@ class TriggerRuntime(
         if (notificationsQueued.get() >= NOTIFICATION_QUEUE_LIMIT) {
             // Refused before it counts as seen, so a repeat of it later is not taken for a repeat of one that ran.
             if (notificationsRefused.incrementAndGet() == 1) LOGGER.warning("알림 대기열이 가득 차 새 알림을 버립니다.")
+            notices.intakeDropped()
             return null
         }
         if (!notificationSeen.isNew(info)) return null
@@ -781,11 +782,14 @@ class TriggerRuntime(
      * Messages of one `SMS_RECEIVED` broadcast (on the main thread). They go into an ordered queue (one consumer on
      * [io], like notifications) because accepting writes the ledger; [done] runs when they are handled, so the receiver
      * holds the broadcast open until then. A queue past [SMS_QUEUE_LIMIT] refuses the new broadcast (counted in the log, no
-     * content) and ends it at once. Nothing of a message is ever logged.
+     * content), tells the user once a day ([Notices.intakeDropped]) and ends it at once. Nothing of a message is ever logged.
+     * Limit: a broadcast whose wait for the runtime ran out (the receiver stops waiting) stays queued, and a process that
+     * is reclaimed after that loses it; nothing tells the user about that rarer case.
      */
     fun receiveSms(messages: List<SmsInfo>, done: () -> Unit) {
         if (smsQueued.get() >= SMS_QUEUE_LIMIT) {
             LOGGER.warning("문자 대기열이 가득 차 새 문자를 버립니다.")
+            notices.intakeDropped()
             done()
             return
         }

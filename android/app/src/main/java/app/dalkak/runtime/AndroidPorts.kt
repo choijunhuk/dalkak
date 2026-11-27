@@ -54,6 +54,10 @@ internal class AndroidNotices(private val app: Application, preferences: SharedP
         if (daily.allow("ledger_unreadable")) post(LEDGER_UNREADABLE_ID, R.string.notice_ledger_unreadable, R.string.notice_ledger_unreadable_body)
     }
 
+    override fun intakeDropped() {
+        if (daily.allow("intake_dropped")) post(INTAKE_DROPPED_ID, R.string.notice_intake_dropped, R.string.notice_intake_dropped_body)
+    }
+
     override fun ledgerDamaged() = post(LEDGER_DAMAGED_ID, R.string.notice_ledger_damaged, R.string.notice_ledger_damaged_body)
 
     private fun post(id: Int, title: Int, body: Int?) {
@@ -77,6 +81,7 @@ internal class AndroidNotices(private val app: Application, preferences: SharedP
         const val SERVICE_FAILED_ID = 2002
         const val SCHEDULE_FAILED_ID = 2003
         const val LEDGER_DAMAGED_ID = 2004
+        const val INTAKE_DROPPED_ID = 2005
         const val LEDGER_UNREADABLE_ID = 2005
     }
 }

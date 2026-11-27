@@ -284,6 +284,8 @@ class Executor(
                             QueueParams.STEP_PATH to trace.path, QueueParams.DELIVERY_ID to delivery,
                         )
                     }
+                    // `sms.send` learns which macro started the run, to keep a count of messages for each macro.
+                    if (item.typeId == "sms.send") actionParams = actionParams + (QueueParams.MACRO_ID to rootMacroId)
                     trace.output = action(frame, item.typeId, actionParams)
                     Flow.NEXT
                 }

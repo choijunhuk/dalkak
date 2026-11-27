@@ -1,5 +1,9 @@
 package app.dalkak.actions
 
+import app.dalkak.engine.run.RunRecord
+import app.dalkak.engine.run.RunStatus
+import app.dalkak.engine.run.StepRecord
+import app.dalkak.engine.run.StepStatus
 import app.dalkak.engine.spi.ActionFailure
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -98,7 +102,70 @@ class SmsActionsTest {
     fun oneFailedPartFailsTheStepEvenWhenTheOthersWentOut() {
         port.splitInto = { listOf("a", "b") }
         port.results = mapOf(0 to SmsPartResult.SENT, 1 to SmsPartResult.NO_SERVICE)
-        assertEquals(Failure.SMS_NO_SERVICE.name, failure { send() })
+        // Review round 1 (item 9): the text says how many parts went out, never the number or the text.
+        assertEquals("${Failure.SMS_PARTIAL.name}:1/2", failure { send() })
+    }
+
+    @Test
+    fun theNumberOfPartsThatWentOutIsInThePartialFailureAndNothingElse() {
+        port.splitInto = { listOf("a", "b", "c", "d") }
+        port.results = mapOf(0 to SmsPartResult.SENT, 1 to SmsPartResult.SENT, 2 to SmsPartResult.FAILED, 3 to SmsPartResult.SENT)
+        assertEquals("${Failure.SMS_PARTIAL.name}:3/4", failure { send() })
+        // No part went out: the plain failure of that result, not a partial one.
+        port.results = mapOf(0 to SmsPartResult.FAILED, 1 to SmsPartResult.FAILED, 2 to SmsPartResult.FAILED, 3 to SmsPartResult.FAILED)
+        assertEquals(Failure.SMS_FAILED.name, failure { send() })
+    }
+
+    private fun record(vararg steps: StepRecord) = RunRecord(
+        "r", "m", "1.0.0", "manual", java.time.Instant.EPOCH, java.time.Instant.EPOCH, RunStatus.FAILED, steps.toList(), dryRun = false,
+    )
+
+    private fun step(type: String, status: StepStatus, error: String? = null) = StepRecord("do[0]", type, status, 1, 1L, errorMessage = error)
+
+    @Test
+    fun aRunWhoseSendEndedWithoutAKnownResultIsOneThatMayHaveSent() {
+        val unknown = "UNKNOWN TEXT"
+        assertTrue(record(step("sms.send", StepStatus.FAILED, unknown)).mayHaveSentText(unknown))
+        assertTrue(record(step("sms.send", StepStatus.FAILED, "Step timed out after 5s")).mayHaveSentText(unknown))
+        assertTrue(record(step("sms.send", StepStatus.CANCELLED)).mayHaveSentText(unknown))
+        assertTrue(record(step("log", StepStatus.SUCCESS), step("sms.send", StepStatus.FAILED, unknown)).mayHaveSentText(unknown))
+    }
+
+    @Test
+    fun aKnownResultOrAnotherActionNeedsNoQuestion() {
+        val unknown = "UNKNOWN TEXT"
+        assertFalse(record(step("sms.send", StepStatus.SUCCESS)).mayHaveSentText(unknown))
+        assertFalse(record(step("sms.send", StepStatus.FAILED, "no service")).mayHaveSentText(unknown))
+        assertFalse(record(step("http.request", StepStatus.FAILED, unknown)).mayHaveSentText(unknown))
+        assertFalse(record(step("http.request", StepStatus.CANCELLED)).mayHaveSentText(unknown))
+    }
+
+    private var now = 1_000_000L
+    private val limited = SmsActions({ it.name }, port) { now }
+
+    private fun sendFor(macro: String?) = runBlocking {
+        limited.send(mapOf("to" to "+821012345678", "text" to "x") + if (macro == null) emptyMap() else mapOf("macro_id" to macro))
+    }
+
+    @Test
+    fun aMacroMaySendFiveMessagesInTenMinutesAndTheSixthFailsWithAFixedText() {
+        repeat(SMS_LIMIT_COUNT) { sendFor("echo"); now += 1_000L }
+        assertEquals(Failure.SMS_RATE_LIMITED.name, failure { sendFor("echo") })
+        assertEquals(SMS_LIMIT_COUNT, port.sent.size)
+        // Another macro has its own count.
+        sendFor("other")
+        // The oldest one leaves the window after ten minutes.
+        now += SMS_LIMIT_WINDOW_MILLIS - SMS_LIMIT_COUNT * 1_000L
+        sendFor("echo")
+        assertEquals(Failure.SMS_RATE_LIMITED.name, failure { sendFor("echo") })
+    }
+
+    @Test
+    fun aMessageThatWasNotHandedOverDoesNotUseUpTheLimit() {
+        port.granted = false
+        repeat(SMS_LIMIT_COUNT + 2) { assertEquals(Failure.SMS_NO_PERMISSION.name, failure { sendFor("echo") }) }
+        port.granted = true
+        sendFor("echo")
     }
 
     @Test

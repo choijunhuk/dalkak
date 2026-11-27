@@ -199,7 +199,21 @@ object MacroValidator {
             doc.conditions.forEachIndexed { index, condition -> inspectCondition(condition, "if[$index]") }
             inspectSteps(doc.steps, "do", emptyMap())
             inspectSteps(doc.onError, "on_error", emptyMap())
+            inspectSmsLoop()
             return issues
+        }
+
+        /** A macro that answers every message with a message can answer the answers (another phone's auto reply, a service number). */
+        private fun inspectSmsLoop() {
+            var sends = false
+            visitSteps(doc.steps) { if (it is Step.Action && it.typeId == "sms.send") sends = true }
+            visitSteps(doc.onError) { if (it is Step.Action && it.typeId == "sms.send") sends = true }
+            if (!sends) return
+            doc.triggers.forEachIndexed { index, trigger ->
+                if (trigger.typeId == "sms.received" && (trigger.parameters["from"] as? String).isNullOrBlank()) {
+                    warning("when[$index]", trigger.position, "문자를 받으면 문자를 보내는 매크로는 서로 주고받기를 반복할 수 있어요. 받는 번호를 정해 주세요")
+                }
+            }
         }
 
         private fun inspectCondition(condition: Condition, path: String) {

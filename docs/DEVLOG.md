@@ -832,3 +832,22 @@ M1 리뷰 후 6·7절에 반영할 규칙
 
 ### 확인하지 못한 것 (에뮬레이터에서 볼 것)
 `AndroidSmsPort`, `SmsReceiver`, `AndroidVibratorPort`의 실제 시스템 동작과 권한 요청 화면은 JVM으로 확인할 수 없다. `adb emu sms send <번호> <본문>`(에뮬레이터 콘솔)으로 문자 받기를 보고, 보내기는 에뮬레이터 하나로 `sentIntent`가 `RESULT_OK`로 오는지(단계 성공)와 비행기 모드에서 `RADIO_OFF` 실패가 나는지를 본다. 에뮬레이터 모뎀이 실제로 어떤 코드를 돌려주는지는 이 작업에서 확인하지 못했다. 상대 쪽 수신은 에뮬레이터 둘이 있어야 한다.
+
+### 리뷰 1회차 반영
+
+리뷰 1회차와 자동 보안 검토 지적 열 가지를 고쳤다.
+
+1. **발신 번호 필터**(`SmsRules.matches`): 앞의 "한쪽이 다른 쪽의 끝자리로 끝나면 일치" 규칙(위 `sms.received`의 `from` 항목 중 7자리 끝자리 비교)은 **폐기**했다. 새 규칙: 글자가 있으면 대소문자 무시 전체 일치(그대로). 아니면 숫자만 남기고(`+`는 국제 표시로 따로 기억) 같으면 일치. 그 외 허용하는 동치는 하나: 한쪽이 `0`으로 시작하는 국내 번호(`00`은 제외), 다른 쪽이 `+`로 시작하는 국제 번호일 때, 국내 번호에서 앞의 `0`을 뺀 것이 국제 번호의 국가코드(1~3자리를 모두 시도) 뒤 부분과 같으면 일치. 양쪽이 7자리 미만이면 정확히 같은 숫자만(단축 번호 1588, 114 등). `wanted.endsWith(actual)` 방향은 없다. `+` 없이 쓴 `8210...`은 국제 표시가 아니므로 `010...`과 맞지 않는다. 7은 앞서 정한 값(가장 짧은 국내 가입자 번호)을 그대로 썼다.
+2. **실행 기록의 번호·본문**(`summarizeActionInput`): `sms.send`의 기록 입력은 `{to: "***5678", textLength: 글자 수}`뿐이다(번호는 숫자 끝 4자리, 본문 없음). 클립보드 복사와 저장 모두 같은 요약이다. 이미 저장된 기록도 읽을 때(`withoutHttpRequestPayloads`) 같은 형태로 줄인다. 앞 절의 "번호와 본문이 남는다 — 사용자 판정 필요"는 이 항목으로 해소됐다.
+3. **백그라운드 진동**(`AndroidVibratorPort.start`): 공식 문서(developer.android.com/reference/android/os/Vibrator)의 `vibrate(long, AudioAttributes)` 설명: "The app should be in the foreground for the vibration to happen. Background apps should specify a ringtone, notification or alarm usage in order to vibrate." 그래서 알림 용도를 준다: API 33 이상 `Vibrator.vibrate(effect, VibrationAttributes.createForUsage(USAGE_NOTIFICATION))`(`createForUsage`는 API 33에 추가, developer.android.com/reference/android/os/VibrationAttributes), 그 아래는 `vibrate(effect, AudioAttributes(USAGE_NOTIFICATION))`(API 26에 추가, 33부터 deprecated 표시). JVM으로 확인할 수 없는 플랫폼 호출이다.
+4. **`SEND_SMS` 없을 때**: `DalkakState.requestRun`이 실제 수동 실행 전에 `sms.send`가 있고(`call`로 부르는 매크로 포함) 권한이 없으면 기존 문자 권한 설명 대화상자를 띄우고, 답을 받은 뒤(거절해도) 실행한다. 대화상자는 앱 전체에서 처음 한 번만(`asked_sms`, 저장·켜기와 같은 기록) — 그 뒤에 권한이 없으면 단계가 실패하고 문구가 "설정 > 앱 > 딸깍 > 권한에서 문자를 허용해 주세요"로 앱 설정을 안내한다(`fail_sms_no_permission`, 상태 점검에 의존하지 않음). 판단 규칙은 `SmsPermissions.missingBeforeManualRun`(드라이런·play는 묻지 않음).
+5. **접수 대기열이 가득 차 버린 문자·알림**: `Notices.intakeDropped()`를 추가했다. 문자 대기열(방송 16개)과 알림 대기열이 새 항목을 버릴 때 호출하고, 실제 알림("받은 문자나 알림을 일부 놓쳤어요")은 `AndroidNotices`가 하루 한 번만(`DailyGate`, 키 `intake_dropped`, 기존 장부 알림과 같은 방식) 올린다. 내용은 알림에도 로그에도 없다.
+6. **알려진 한계(고치지 않음)**: `SmsReceiver`는 준비 대기(`goAsync`, 9초)가 끝나면 방송을 놓는다. 그 뒤에도 문자는 접수 대기열에 남지만, 방송이 놓인 뒤 프로세스가 회수되면 대기열의 그 문자는 사라질 수 있다. 사용자에게 알리지도 않는다. 드문 경로(런타임이 9초 넘게 준비되지 않으면서 프로세스가 곧바로 회수되는 경우)라 두었다.
+7. **자동 응답 순환**: (a) 검증 경고(`MacroValidator`): `sms.received`에 `from`이 없거나 비었는데 같은 매크로에 `sms.send`가 있으면 "문자를 받으면 문자를 보내는 매크로는 서로 주고받기를 반복할 수 있어요. 받는 번호를 정해 주세요". 템플릿으로 채우는 `from`은 값이 있는 것으로 본다. (b) 보내기 한도: 매크로당 **10분에 5통**(`SMS_LIMIT_COUNT`, `SMS_LIMIT_WINDOW_MILLIS`), 넘으면 고정 문구 실패 `SMS_RATE_LIMITED`. 값의 이유: 순환이 일어나면 초당 한 통도 가능해서 5통이면 요금 피해가 한 자릿수 통으로 멈추고, 사람이 정해 둔 자동 답장(인증번호 전달, 알림 전달)은 10분에 5통을 넘기 어렵다. 한도는 메모리에만 있어 프로세스가 죽으면 다시 센다(순환 방지용이지 요금 할당이 아니다). 매크로를 알기 위해 엔진이 `sms.send`에도 `macro_id`(실행을 시작한 매크로)를 넘기게 했다(`Executor`, `http.request` 대기열 때와 같은 키). 넘긴 번호·본문은 기록에 없다. 건너뛴 `sms.send`(권한·번호 검증 실패)는 세지 않는다.
+8. **"보냈는지 알 수 없음" 기록의 다시 실행**: 실행 상세 화면의 "다시 실행"이 그 기록에 `sms.send`가 "알 수 없음"으로 끝난 단계(고정 문구 `SMS_UNKNOWN`, 엔진의 단계 시간 제한, 중간 취소)가 있으면 "이 문자는 이미 갔을 수 있어요. 다시 보낼까요?"를 먼저 묻는다(`RunRecord.mayHaveSentText`). 드라이런 기록은 묻지 않는다.
+9. **일부 조각만 나간 경우**: 모든 조각이 결과를 보고했고 하나라도 성공·하나라도 실패면 "일부만 보냈을 수 있어요(n조각 중 m조각). 같은 문자가 두 번 가지 않도록 다시 시도하지 않았어요."(`SMS_PARTIAL`, 숫자는 조각 수뿐). 성공한 조각이 없으면 앞의 결과별 문구 그대로. 결과가 오지 않은 조각이 있는 시간 초과는 계속 "알 수 없음"이다(어느 조각이 갔는지 모르므로).
+10. **진동 `for`**: 검증기는 쓰인 값만 거르고 템플릿으로 채운 값은 실행 때 처음 보인다. 문자열이 아니거나 `500ms`·`2s`·`1m`·`1h` 형식이 아니면 `VIBRATE_DURATION_INVALID`로 실패한다(예전엔 조용히 500ms). 값이 없을 때만 기본 500ms. 엔진은 10자리 이상 숫자도 올바르다고 하므로 앱 파서의 자릿수 제한을 풀었다(너무 큰 값은 10초 상한으로 잘림).
+
+**바뀐 기존 테스트 기대값**: `SmsActionsTest.oneFailedPartFailsTheStepEvenWhenTheOthersWentOut`는 같은 상황(한 조각 성공, 한 조각 `NO_SERVICE`)에서 이제 `SMS_NO_SERVICE`가 아니라 항목 9의 `SMS_PARTIAL:1/2`를 기대한다(요구 변경이지 결과에 맞춘 것이 아니다). `FakeNotices`에 `intakeDropped`가 생겼다.
+
+**되돌려 확인**: 항목마다 수정을 임시로 되돌려(Edit) 새 테스트가 실패하는지 봤다. 1(끝자리 규칙 복원), 2(요약 제거), 4(`missingBeforeManualRun`을 항상 빈 값으로), 5(`intakeDropped` 호출 제거, 문자·알림 둘 다), 7(검증 경고 제거, 한도 제거), 8, 9, 10 모두 해당 테스트가 실패했고 복구 뒤 통과했다. 항목 4의 문구(settings 안내)는 `SmsPermissionsTest`가 strings.xml을 읽어 확인하지만 문구를 되돌리는 실험은 하지 않았다. 항목 3은 플랫폼 호출이라 테스트가 없다. 항목 4·8의 대화상자(화면)는 JVM으로 보지 못했고 판단 함수만 시험했다.

@@ -1,9 +1,24 @@
 package app.dalkak.actions
 
+import app.dalkak.engine.run.RunRecord
+import app.dalkak.engine.run.StepStatus
+import app.dalkak.engine.spi.ActionFailure
+import app.dalkak.engine.spi.QueueParams
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * The run has an `sms.send` step that ended without a known result (the fixed "unknown" text [unknownText], the engine's
+ * step time limit, or a cancel in the middle): the message may have gone out, so running it again may send it twice.
+ */
+fun RunRecord.mayHaveSentText(unknownText: String): Boolean = steps.any { step ->
+    step.typeId == "sms.send" && (
+        step.status == StepStatus.CANCELLED ||
+            (step.status == StepStatus.FAILED && (step.errorMessage == unknownText || step.errorMessage?.startsWith("Step timed out after") == true))
+        )
+}
 
 /** What the system reported for one part of a sent message. */
 enum class SmsPartResult { SENT, RADIO_OFF, NO_SERVICE, REFUSED, FAILED }
@@ -27,6 +42,10 @@ interface SmsPort {
 const val MAX_SMS_PARTS = 10
 const val SMS_DEFAULT_WAIT_MILLIS = 30_000L
 
+/** At most this many messages for each macro in this long a time (see the DEVLOG for the reason). */
+const val SMS_LIMIT_COUNT = 5
+const val SMS_LIMIT_WINDOW_MILLIS = 10 * 60_000L
+
 // The step's timeout covers the whole step; the handler answers just before it so the fixed "unknown" text is the one the user sees.
 private const val SMS_TIMEOUT_MARGIN_MILLIS = 200L
 
@@ -41,7 +60,23 @@ fun normalizeSmsNumber(raw: String): String? = SMS_SEPARATORS.replace(raw.trim()
  * when the message is only handed over. Neither the number nor the text is in an output or an error: both may be
  * secrets or personal data. A step never repeats (the engine does not retry [app.dalkak.engine.registry.NO_RETRY_ACTIONS]).
  */
-class SmsActions(private val text: FailureText, private val port: SmsPort) {
+class SmsActions(
+    private val text: FailureText,
+    private val port: SmsPort,
+    private val clockMillis: () -> Long = System::currentTimeMillis,
+) {
+    // Send times of each macro (in memory: a new process starts the count again; the limit guards a loop, not a quota).
+    private val sentAt = HashMap<String, ArrayDeque<Long>>()
+
+    /** Counts one message for [macro] and fails when it is the one after [SMS_LIMIT_COUNT] in [SMS_LIMIT_WINDOW_MILLIS]. */
+    private fun countOrFail(macro: String) = synchronized(sentAt) {
+        val now = clockMillis()
+        val times = sentAt.getOrPut(macro) { ArrayDeque() }
+        while (times.isNotEmpty() && now - times.first() >= SMS_LIMIT_WINDOW_MILLIS) times.removeFirst()
+        if (times.size >= SMS_LIMIT_COUNT) text.fail(Failure.SMS_RATE_LIMITED)
+        times.addLast(now)
+    }
+
     suspend fun send(parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
         val number = normalizeSmsNumber(parameters.getValue("to") as String) ?: text.fail(Failure.SMS_NUMBER_INVALID)
@@ -54,6 +89,7 @@ class SmsActions(private val text: FailureText, private val port: SmsPort) {
             text.fail(Failure.SMS_FAILED)
         }
         if (parts.isEmpty() || parts.size > MAX_SMS_PARTS) text.fail(Failure.SMS_TOO_LONG)
+        countOrFail(parameters[QueueParams.MACRO_ID] as? String ?: "")
 
         val results = arrayOfNulls<SmsPartResult>(parts.size)
         val finished = CompletableDeferred<Unit>()
@@ -75,7 +111,9 @@ class SmsActions(private val text: FailureText, private val port: SmsPort) {
             withTimeoutOrNull(wait) { finished.await() }
             if (!finished.isCompleted) text.fail(Failure.SMS_UNKNOWN)
         }
-        val failed = synchronized(results) { results.firstOrNull { it != SmsPartResult.SENT } }
+        val (failed, sentParts) = synchronized(results) { results.firstOrNull { it != SmsPartResult.SENT } to results.count { it == SmsPartResult.SENT } }
+        // Some parts left and others did not: the receiver may have a message that stops in the middle.
+        if (failed != null && sentParts > 0) throw ActionFailure(text.counted(Failure.SMS_PARTIAL, sentParts, parts.size))
         when (failed) {
             null, SmsPartResult.SENT -> Unit
             SmsPartResult.RADIO_OFF -> text.fail(Failure.SMS_RADIO_OFF)
