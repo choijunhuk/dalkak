@@ -192,6 +192,13 @@ fun DalkakApp(state: DalkakState) {
                             HealthAction.OPEN_DEVELOPER_SETTINGS -> nav.navigate(DEVELOPER)
                             HealthAction.OPEN_RUNS -> item.target?.let { nav.navigate("history/$it") }
                             HealthAction.OPEN_EDITOR -> item.target?.let { nav.navigate("editor/$it") }
+                            HealthAction.OPEN_OVERLAY_SETTINGS ->
+                                openSettings(
+                                    context,
+                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri()),
+                                )
+                            HealthAction.OPEN_POLICY_SETTINGS ->
+                                openSettings(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                             null -> Unit
                         }
                     }

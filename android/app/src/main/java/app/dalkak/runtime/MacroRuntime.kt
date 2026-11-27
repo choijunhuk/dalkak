@@ -3,13 +3,19 @@ package app.dalkak.runtime
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
+import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.annotation.StringRes
 import androidx.core.content.edit
 import app.dalkak.DalkakSnapshot
 import app.dalkak.R
 import app.dalkak.actions.AndroidActions
 import app.dalkak.actions.AndroidConditions
+import app.dalkak.actions.MacroSwitch
+import app.dalkak.actions.canPostOpenNotice
+import app.dalkak.actions.MacroSwitchResult
+import app.dalkak.store.LoadResult
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.Executor
 import app.dalkak.engine.run.RunContext
@@ -19,6 +25,7 @@ import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.ParseResult
+import app.dalkak.health.DeviceNeeds
 import app.dalkak.health.HealthCheck
 import app.dalkak.health.HealthInput
 import app.dalkak.health.HealthReport
@@ -47,6 +54,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -98,7 +106,7 @@ class MacroRuntime(private val app: Application) {
             ledger = ledger,
             executorFor = { lookup ->
                 Executor(
-                    AndroidActions(app), AndroidConditions(app),
+                    AndroidActions(app, MacroSwitch { id, enabled -> switchMacro(id, enabled) }), AndroidConditions(app),
                     macroLookup = lookup, summarizeActionInput = ::summarizeActionInput,
                 )
             },
@@ -202,6 +210,35 @@ class MacroRuntime(private val app: Application) {
         scope.launch { writeMacro(ids = listOf(id)) { macros.setEnabled(id, enabled) } }
     }
 
+    private class SwitchRefused(val result: MacroSwitchResult) : RuntimeException()
+
+    /**
+     * What `macro.enable` and `macro.disable` call. It goes the same way as a save from the screen
+     * ([writeMacro]: the disk lock, the ledger check, the plan applied afterwards). A macro that is missing,
+     * being deleted or unreadable is refused with the reason. A run that disables its own macro goes on to its end.
+     */
+    private suspend fun switchMacro(id: String, enabled: Boolean): MacroSwitchResult {
+        if (triggers.deletionPending(id)) return MacroSwitchResult.DELETING
+        // The check under the lock can see a deletion that began after the first one above.
+        var deleting = false
+        val saved = try {
+            writeMacro(ids = listOf(id), onBusy = { deleting = true }) {
+                when (macros.loadResult(id)) {
+                    is LoadResult.Loaded -> macros.setEnabled(id, enabled)
+                    is LoadResult.Broken -> throw SwitchRefused(MacroSwitchResult.UNREADABLE)
+                    LoadResult.Missing -> throw SwitchRefused(MacroSwitchResult.NOT_FOUND)
+                }
+            }
+        } catch (refused: SwitchRefused) {
+            return refused.result
+        }
+        return when {
+            saved != null -> MacroSwitchResult.DONE
+            deleting -> MacroSwitchResult.DELETING
+            else -> MacroSwitchResult.WRITE_FAILED
+        }
+    }
+
     /**
      * The macro leaves the screen first (a plan made from then on does not see it), then the ledger takes the
      * deletion ([TriggerRuntime.deleteMacro]): from the moment that is written the macro is deleted for good, and
@@ -242,25 +279,30 @@ class MacroRuntime(private val app: Application) {
      * deletion, with the ledger read: an id whose deletion has begun and not ended (file or records may still be
      * there) is refused. A ledger that cannot be read cannot say, so nothing is written then.
      */
-    private suspend fun writeMacro(editorId: String? = null, ids: List<String>, write: () -> StoredMacro): StoredMacro? {
-        val saved = disk.withLock {
-            guarded(R.string.storage_write_failed) {
-                if (!withContext(Dispatchers.IO) { triggers.idsFree(ids) }) {
-                    messages.trySend(R.string.storage_id_being_deleted)
-                    return@guarded null
-                }
-                val saved = withContext(Dispatchers.IO) { write() }
+    private suspend fun writeMacro(
+        editorId: String? = null,
+        ids: List<String>,
+        onBusy: () -> Unit = {},
+        write: () -> StoredMacro,
+    ): StoredMacro? = guarded(R.string.storage_write_failed) {
+        writeThenSync(
+            disk,
+            free = { withContext(Dispatchers.IO) { triggers.idsFree(ids) } },
+            busy = {
+                messages.trySend(R.string.storage_id_being_deleted)
+                onBusy()
+            },
+            write = { withContext(Dispatchers.IO) { write() } },
+            record = { saved ->
                 val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }
                 listingRead = true
                 mutableSnapshot.update { state ->
                     val editors = if (editorId == null) state.savedEditorIds else state.savedEditorIds + (editorId to saved.document.metadata.id)
                     state.copy(macros = listing.macros, broken = listing.broken, savedEditorIds = editors)
                 }
-                saved
-            }
-        }
-        if (saved != null) syncPlan()
-        return saved
+            },
+            sync = { syncPlan() },
+        )
     }
 
     // ---- records ------------------------------------------------------------------------------
@@ -400,8 +442,15 @@ class MacroRuntime(private val app: Application) {
         val notifies = snapshot.macros.filter { it.document.metadata.enabled }.any { macro ->
             Manifest.permission.POST_NOTIFICATIONS in MacroValidator.permissions(macro.document)
         }
+        val needs = DeviceNeeds.of(snapshot.macros.filter { it.document.metadata.enabled }.map { it.document })
         return HealthCheck.evaluate(
             HealthInput(
+                opensScreens = needs.opensScreens,
+                // Android 10 (API 29) is where the background start limit, and so this permission's use, begins.
+                overlayAllowed = Build.VERSION.SDK_INT < 29 || Settings.canDrawOverlays(app),
+                openNoticeAllowed = canPostOpenNotice(app),
+                usesSilentRinger = needs.mayBeSilent,
+                policyAccessAllowed = app.getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted,
                 needsService = current.needsService,
                 usesExactTime = current.usesExactTime,
                 usesIntentTrigger = current.usesIntent,
@@ -483,4 +532,28 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun unexpectedFailure() = app.getString(R.string.run_failed_unexpected)
     override fun detailLost() = app.getString(R.string.run_detail_lost)
     override fun notStartedBootUnreadable() = app.getString(R.string.run_not_started_boot_unreadable)
+}
+
+/**
+ * The disk lock, the id check ([free], [busy] when it fails), the file write, the snapshot ([record]), then the plan
+ * ([sync]). Waiting for the lock can be cancelled. From the write on nothing is: a step that times out or is
+ * cancelled after the file changed must still bring the snapshot and the alarms in line with it. Null when refused.
+ */
+internal suspend fun <T : Any> writeThenSync(
+    disk: Mutex,
+    free: suspend () -> Boolean,
+    busy: () -> Unit,
+    write: suspend () -> T,
+    record: suspend (T) -> Unit,
+    sync: suspend () -> Unit,
+): T? {
+    val saved = disk.withLock {
+        if (!free()) {
+            busy()
+            return@withLock null
+        }
+        withContext(NonCancellable) { write().also { record(it) } }
+    }
+    if (saved != null) withContext(NonCancellable) { sync() }
+    return saved
 }

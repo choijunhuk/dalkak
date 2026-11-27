@@ -33,6 +33,7 @@ private val CONDITIONS: Map<String, AndroidCondition> = mapOf(
             else -> now >= start || now < end
         }
     },
+    "wifi.is_connected" to condition { wifi.matches(it) },
     "day.of_week" to condition {
         LocalDate.now().dayOfWeek.name.lowercase(Locale.ROOT) in (it.getValue("days") as List<*>).map { day -> day.toString().lowercase(Locale.ROOT) }
     },
@@ -42,6 +43,8 @@ private val CONDITIONS: Map<String, AndroidCondition> = mapOf(
 val ANDROID_CONDITION_IDS: Set<String> = CONDITIONS.keys
 
 class AndroidConditions(private val context: Context) : ConditionProbe {
+    internal val wifi = WifiCondition(AndroidFailureText(context), AndroidNetworkPort(context))
+
     override suspend fun matches(typeId: String, parameters: Map<String, Any?>): Boolean =
         CONDITIONS[typeId]?.invoke(this, parameters) ?: throw ActionFailure(context.getString(R.string.condition_unavailable, typeId))
 

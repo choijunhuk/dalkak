@@ -12,6 +12,7 @@ class DalkakApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        registerActivityLifecycleCallbacks(app.dalkak.actions.AppVisibility)
         runtime.start()
     }
 }

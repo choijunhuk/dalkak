@@ -26,9 +26,28 @@ class AppManifestTest {
                 "android.permission.RECEIVE_BOOT_COMPLETED",
                 "android.permission.SCHEDULE_EXACT_ALARM",
                 "android.permission.WAKE_LOCK",
+                "android.permission.SYSTEM_ALERT_WINDOW",
+                "android.permission.ACCESS_NOTIFICATION_POLICY",
+                "android.permission.ACCESS_NETWORK_STATE",
             ),
             (0 until permissions.length).map { name(permissions.item(it) as Element) }.toSet(),
         )
+    }
+
+    @Test
+    fun packageVisibilityIsTheLauncherQueryAndTheTtsServiceQueryAndNeverAllPackages() {
+        val queries = manifest.getElementsByTagName("queries").item(0) as Element
+        val intents = queries.getElementsByTagName("intent")
+        assertEquals(2, intents.length)
+        fun names(intent: Element, tag: String) = (0 until intent.getElementsByTagName(tag).length).map { name(intent.getElementsByTagName(tag).item(it) as Element) }
+        val launcher = intents.item(0) as Element
+        assertEquals(listOf("android.intent.action.MAIN"), names(launcher, "action"))
+        assertEquals(listOf("android.intent.category.LAUNCHER"), names(launcher, "category"))
+        val speech = intents.item(1) as Element
+        assertEquals(listOf("android.intent.action.TTS_SERVICE"), names(speech, "action"))
+        assertEquals(emptyList<String>(), names(speech, "category"))
+        assertEquals(0, queries.getElementsByTagName("package").length)
+        assertEquals(0, queries.getElementsByTagName("provider").length)
     }
 
     @Test

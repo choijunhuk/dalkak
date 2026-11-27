@@ -21,18 +21,33 @@ private fun action(run: AndroidAction): AndroidAction = run
 private val ACTIONS: Map<String, AndroidAction> = mapOf(
     "notify" to action { notify(it) },
     "http.request" to action { http.execute("http.request", it) },
+    "app.open" to action { device.appOpen(it) },
+    "url.open" to action { device.urlOpen(it) },
+    "settings.open_panel" to action { device.settingsOpenPanel(it) },
+    "clipboard.set" to action { device.clipboardSet(it) },
+    "flashlight.set" to action { device.flashlightSet(it) },
+    "volume.set" to action { device.volumeSet(it) },
+    "ringer.set" to action { device.ringerSet(it) },
+    "tts.speak" to action { device.ttsSpeak(it) },
+    "macro.enable" to action { device.macroSwitch(it, enabled = true) },
+    "macro.disable" to action { device.macroSwitch(it, enabled = false) },
 )
 
 /** Actions [AndroidActions] runs. The editor marks every other action "아직 실행되지 않아요". */
 val ANDROID_ACTION_IDS: Set<String> = ACTIONS.keys
 
-class AndroidActions(private val context: Context) : ActionHandler {
+class AndroidActions(private val context: Context, macros: MacroSwitch) : ActionHandler {
     internal val http = HttpRequestHandler(
         context.getString(R.string.http_invalid_url),
         context.getString(R.string.http_request_failed),
         context.getString(R.string.http_method_body_unsupported),
         context.getString(R.string.http_connection_failed),
         context.getString(R.string.http_timeout),
+    )
+
+    internal val device = DeviceActions(
+        AndroidFailureText(context), AndroidScreenPort(context), AndroidClipboardPort(context), AndroidTorchPort(context),
+        AndroidVolumePort(context), AndroidRingerPort(context), AndroidSpeechPort(context), macros,
     )
 
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> =

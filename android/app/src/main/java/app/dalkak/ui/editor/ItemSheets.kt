@@ -345,7 +345,7 @@ private val VALUE_LABELS = mapOf(
     "normal" to R.string.value_ringer_normal, "vibrate" to R.string.value_ringer_vibrate, "silent" to R.string.value_ringer_silent,
     "voice_call" to R.string.value_stream_voice_call, "system" to R.string.value_stream_system, "ring" to R.string.value_stream_ring,
     "music" to R.string.value_stream_music, "alarm" to R.string.value_stream_alarm, "notification" to R.string.value_stream_notification,
-    "dtmf" to R.string.value_stream_dtmf, "accessibility" to R.string.value_stream_accessibility,
+    "dtmf" to R.string.value_stream_dtmf,
     "wifi" to R.string.value_panel_wifi, "internet_connectivity" to R.string.value_panel_internet, "nfc" to R.string.value_panel_nfc,
     "volume" to R.string.value_panel_volume,
     "app" to R.string.value_source_app, "widget" to R.string.value_source_widget, "tile" to R.string.value_source_tile,

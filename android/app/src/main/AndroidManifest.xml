@@ -12,6 +12,24 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <!-- A partial wake lock (with a time limit) while a run is going on, so a wait does not stop when the screen is off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- app.open, url.open and settings.open_panel open a screen at once from the background only with this (Android 10+); otherwise a notification opens it. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- ringer.set to silent needs Do Not Disturb access, which the user grants in system settings. -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <!-- wifi.is_connected reads whether the active network is Wi-Fi. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- app.open asks the launcher intent of one package by name; Android 11+ hides other apps unless a query lists them. Only launchable apps are visible, no QUERY_ALL_PACKAGES. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- tts.speak starts the engine the user chose; Android 11+ hides it unless the TTS service intent is queried. -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <application
         android:name=".DalkakApplication"

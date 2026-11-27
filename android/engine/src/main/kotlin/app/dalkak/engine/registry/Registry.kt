@@ -250,9 +250,10 @@ object Registry {
         ),
         Definition(
             "volume.set", Kind.ACTION, "음량 설정", "음량을 {level}로 설정", setOf("음량", "볼륨", "volume", "sound"),
-            listOf(p("level", ParameterType.INTEGER, "설정할 음량", true, minimum = 0),
-                p("stream", ParameterType.STRING, "음량 종류", allowedValues = setOf(
-                    "voice_call", "system", "ring", "music", "alarm", "notification", "dtmf", "accessibility"))),
+            // A percentage of the stream's range: the step count differs per device and stream, so a raw step has no portable meaning.
+            listOf(p("level", ParameterType.INTEGER, "설정할 음량(0~100%)", true, minimum = 0, maximum = 100),
+                p("stream", ParameterType.STRING, "음량 종류", default = "music", allowedValues = setOf(
+                    "voice_call", "system", "ring", "music", "alarm", "notification", "dtmf"))),
             permissions = setOf("android.permission.MODIFY_AUDIO_SETTINGS"),
         ),
         Definition(

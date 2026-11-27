@@ -203,8 +203,14 @@ class ReviewFixesTest {
     fun runnableSetsAreTheHandlerTablesPlusBuiltIns() {
         // The id sets are the keys of the tables the handlers dispatch on (actions/Android*.kt), so
         // they cannot list an id the handler has no branch for.
-        assertEquals(setOf("notify", "http.request"), app.dalkak.actions.ANDROID_ACTION_IDS)
-        assertEquals(setOf("battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week"),
+        assertEquals(
+            setOf(
+                "notify", "http.request", "app.open", "url.open", "settings.open_panel", "clipboard.set", "flashlight.set",
+                "volume.set", "ringer.set", "tts.speak", "macro.enable", "macro.disable",
+            ),
+            app.dalkak.actions.ANDROID_ACTION_IDS,
+        )
+        assertEquals(setOf("battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week", "wifi.is_connected"),
             app.dalkak.actions.ANDROID_CONDITION_IDS)
         val runnable = Registry.definitions.filter { it.runsToday() }
         assertEquals(
