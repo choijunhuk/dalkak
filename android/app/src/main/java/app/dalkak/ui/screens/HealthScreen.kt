@@ -71,7 +71,13 @@ private fun healthMessage(item: HealthItem): String {
         HealthItemId.ALARMS_NOT_SET -> stringResource(R.string.health_alarms_not_set, item.count)
         HealthItemId.OUTCOMES_PENDING -> stringResource(R.string.health_outcomes_pending, item.count)
         HealthItemId.DELETIONS_PENDING -> stringResource(R.string.health_deletions_pending, item.count)
-        HealthItemId.OVERLAY_PERMISSION -> stringResource(if (ok) R.string.health_overlay_ok else R.string.health_overlay_attention)
+        HealthItemId.OVERLAY_PERMISSION -> stringResource(
+            when {
+                ok -> R.string.health_overlay_ok
+                item.count > 0 -> R.string.health_overlay_no_notice
+                else -> R.string.health_overlay_attention
+            },
+        )
         HealthItemId.POLICY_ACCESS -> stringResource(if (ok) R.string.health_policy_ok else R.string.health_policy_attention)
     }
 }

@@ -535,3 +535,13 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - `clipboard.set`은 Android 13부터 `EXTRA_IS_SENSITIVE`를 항상 단다(비밀 변수 값이 들어올 수 있어서). Android 12 이하에는 표시 방법이 없다.
 
 **확인하지 못한 것**: 이 조각의 플랫폼 호출(`Android*Port`)은 JVM 테스트로 확인할 수 없어 컴파일과 리뷰로만 봤다. 실제 기기에서의 동작(알림으로 대신, 무음 전환, 손전등 사용 중, TTS 언어)은 에뮬레이터에서 확인해야 한다.
+
+### 리뷰 1회차 반영
+
+- **`volume.set`/`ringer.set`**: 일반 앱이 쓴 accessibility 스트림 값은 Android가 오류 없이 무시한다. 레지스트리 허용 값에서 `accessibility`를 뺐다(엔진 테스트 `volumeStreamsLeaveOutAccessibility`). 두 핸들러는 쓰고 나서 값(`getStreamVolume`, `ringerMode`)을 다시 읽어 요청과 다르면 새 실패 `DEVICE_REFUSED`("기기가 이 변경을 허용하지 않아요")로 끝낸다. `isVolumeFixed`이면 둘 다 쓰기 전에 `VOLUME_FIXED`로 실패한다(벨소리 모드에도 같은 메시지: 기기가 음량을 못 바꾸는 것이 원인이라서).
+- **알림 채널이 꺼진 경우**: `canNotify`는 앱 알림이 켜져 있고 `open_screen` 채널 중요도가 `IMPORTANCE_NONE`이 아닐 때만 참이다(`canPostOpenNotice`, 채널은 확인 전에 만든다: 이미 있으면 사용자가 바꾼 설정은 그대로다). 아니면 기존 `OPEN_BLOCKED`로 간다. 상태 점검은 같은 함수를 `openNoticeAllowed`로 받아, 다른 앱 위에 표시도 꺼져 있고 알림 대체도 불가능하면 "알림도 꺼져 있어 화면을 열 수 없어요" 문구를 보인다(항목의 `count`가 1이면 그 문구).
+- **URL 스킴**: `HTTPS://…`를 스킴만 소문자로 바꿔 열기와 알림에 쓴다(나머지는 그대로).
+- **`macro.enable/disable`**: 쓰기 잠금을 기다리는 동안은 취소되지만, 파일 쓰기부터 스냅샷 갱신, 그리고 계획 갱신(`syncPlan`)은 `NonCancellable`로 돈다(`writeThenSync`, 저장 화면의 쓰기도 같은 길). 시간 초과된 단계 때문에 켠 매크로의 알람이 다음 갱신까지 안 걸리던 문제가 사라진다. 잠금 안의 삭제 확인이 걸리면 `WRITE_FAILED` 대신 `DELETING`을 돌려준다(`onBusy`).
+- **TTS 시간 상한**: 초기화 10초(엔진은 보통 1~2초 안에 응답한다), 말하기는 30초 + 글자당 300ms(초당 3자 정도로 가장 느린 목소리보다 느리게 잡아 긴 글이 잘리지 않게 하고, 콜백 없이 끊긴 엔진이 대기열을 영영 잡지 못하게 한다). 초기화 초과는 `TTS_INIT`, 말하기 초과는 `TTS_FAILED`. `onStop`도 끝으로 본다. 어떤 경로든(끝, 실패, 시간 초과, 취소) `stop`과 `shutdown`이 불린다. 이 흐름을 `SpeechEngine` 인터페이스 뒤의 `speakWith`로 옮겨 JVM에서 시험한다(Android 어댑터는 `TextToSpeech`를 감쌀 뿐이다).
+- **`<queries>`**: Android 11+ 패키지 가시성 때문에 사용자가 고른 TTS 엔진이 안 보일 수 있어 `android.intent.action.TTS_SERVICE` 인텐트를 추가했다. 쿼리는 이제 "실행 인텐트와 TTS 서비스, 둘뿐"이며 `AppManifestTest`가 이를 고정한다(여전히 `QUERY_ALL_PACKAGES`, `<package>`, `<provider>` 없음). 병합 매니페스트 허용 목록(`app/build.gradle.kts`)에는 쿼리 단언이 없어 바꾸지 않았다.
+- **확인하지 못한 것**: `canPostOpenNotice`의 채널 중요도 판정과 `switchMacro`가 `onBusy`를 `DELETING`으로 옮기는 줄은 플랫폼/`MacroRuntime` 의존이라 JVM 테스트가 없다.

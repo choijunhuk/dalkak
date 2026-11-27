@@ -3,8 +3,10 @@ package app.dalkak.actions
 import app.dalkak.engine.spi.ActionFailure
 import java.net.URI
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Why a device action failed. The text of each is in strings.xml ([FailureText]). A message never carries a
@@ -14,7 +16,7 @@ enum class Failure {
     APP_NOT_INSTALLED, URL_INVALID, OPEN_FAILED, OPEN_BLOCKED,
     CLIPBOARD_FAILED,
     FLASH_NONE, FLASH_IN_USE, FLASH_DISABLED, FLASH_FAILED,
-    VOLUME_FIXED, VOLUME_DND, VOLUME_FAILED,
+    VOLUME_FIXED, VOLUME_DND, VOLUME_FAILED, DEVICE_REFUSED,
     RINGER_POLICY, RINGER_NO_VIBRATOR, RINGER_FAILED,
     TTS_INIT, TTS_LANGUAGE, TTS_FAILED,
     MACRO_ID_INVALID, MACRO_NOT_FOUND, MACRO_DELETING, MACRO_UNREADABLE, MACRO_WRITE_FAILED,
@@ -68,14 +70,23 @@ interface VolumePort {
 
     /** Throws [SecurityException] when Do Not Disturb forbids the change. */
     fun set(stream: String, step: Int)
+
+    /** The step the stream has now. Android drops some writes without a word, so the handler reads it back. */
+    fun read(stream: String): Int
 }
 
 interface RingerPort {
     fun policyAccessGranted(): Boolean
     fun hasVibrator(): Boolean
 
+    /** The device has fixed volume: the ringer mode cannot be changed. */
+    fun volumeFixed(): Boolean
+
     /** [mode] is normal, vibrate or silent. Throws [SecurityException] when the system forbids the change. */
     fun set(mode: String)
+
+    /** The mode the ringer has now (normal, vibrate or silent), read back after [set]. */
+    fun mode(): String
 }
 
 class SpeechFailure(val failure: Failure) : RuntimeException()
@@ -83,6 +94,48 @@ class SpeechFailure(val failure: Failure) : RuntimeException()
 fun interface SpeechPort {
     /** Returns when the speech has ended. Stops speaking when the caller is cancelled. Throws [SpeechFailure]. */
     suspend fun speak(text: String)
+}
+
+/** The platform speech engine, as little of it as [speakWith] needs. */
+interface SpeechEngine {
+    /** Starts the speech. [onEnd] gets null when it ended or was stopped, a failure when it failed. False when the engine refuses. */
+    fun speak(text: String, onEnd: (Failure?) -> Unit): Boolean
+    fun stop()
+    fun shutdown()
+}
+
+// The engine starts in a second or two; ten seconds is a dead one. A speech gets 30 s plus 300 ms for each character
+// (about 3 characters a second, slower than the slowest voice) so a long text is never cut, while an engine that
+// stops answering without a callback cannot hold the queue for good.
+const val SPEECH_INIT_LIMIT_MILLIS = 10_000L
+fun speechLimitMillis(text: String) = 30_000L + 300L * text.length
+
+/**
+ * [open] creates the engine and calls its argument once: null when the engine is ready, a failure when not.
+ * The engine is shut down on every path: end, failure, time limit, cancellation.
+ */
+suspend fun speakWith(
+    text: String,
+    open: (onReady: (Failure?) -> Unit) -> SpeechEngine,
+    initLimit: Long = SPEECH_INIT_LIMIT_MILLIS,
+    speakLimit: Long = speechLimitMillis(text),
+) {
+    var engine: SpeechEngine? = null
+    try {
+        val ready = CompletableDeferred<Failure?>()
+        engine = open { ready.complete(it) }
+        val readiness = withTimeoutOrNull(initLimit) { ready.await() }
+        if (!ready.isCompleted) throw SpeechFailure(Failure.TTS_INIT)
+        readiness?.let { throw SpeechFailure(it) }
+        val ended = CompletableDeferred<Failure?>()
+        if (!engine.speak(text) { ended.complete(it) }) throw SpeechFailure(Failure.TTS_FAILED)
+        val outcome = withTimeoutOrNull(speakLimit) { ended.await() }
+        if (!ended.isCompleted) throw SpeechFailure(Failure.TTS_FAILED)
+        outcome?.let { throw SpeechFailure(it) }
+    } finally {
+        engine?.stop()
+        engine?.shutdown()
+    }
 }
 
 enum class MacroSwitchResult { DONE, NOT_FOUND, DELETING, UNREADABLE, WRITE_FAILED }
@@ -119,14 +172,14 @@ class DeviceActions(
     suspend fun urlOpen(parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
         val url = parameters.getValue("url") as String
-        val valid = try {
+        val scheme = try {
             val uri = URI(url)
-            uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty()
+            uri.scheme?.lowercase()?.takeIf { it in setOf("http", "https") && !uri.host.isNullOrEmpty() }
         } catch (_: Exception) {
-            false
-        }
-        if (!valid) text.fail(Failure.URL_INVALID)
-        return openScreen(ScreenTarget.Url(url))
+            null
+        } ?: text.fail(Failure.URL_INVALID)
+        // The system matches the scheme in lower case only; HTTPS://... would not open.
+        return openScreen(ScreenTarget.Url(scheme + url.substring(scheme.length)))
     }
 
     suspend fun settingsOpenPanel(parameters: Map<String, Any?>): Map<String, Any?> {
@@ -194,12 +247,15 @@ class DeviceActions(
         } catch (_: RuntimeException) {
             text.fail(Failure.VOLUME_FAILED)
         }
+        // A write the system ignores (a stream an app may not set) raises nothing.
+        if (volume.read(stream) != step) text.fail(Failure.DEVICE_REFUSED)
         return emptyMap()
     }
 
     suspend fun ringerSet(parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
         val mode = parameters.getValue("mode") as String
+        if (ringer.volumeFixed()) text.fail(Failure.VOLUME_FIXED)
         if (mode == "silent" && !ringer.policyAccessGranted()) text.fail(Failure.RINGER_POLICY)
         if (mode == "vibrate" && !ringer.hasVibrator()) text.fail(Failure.RINGER_NO_VIBRATOR)
         try {
@@ -210,6 +266,7 @@ class DeviceActions(
         } catch (_: RuntimeException) {
             text.fail(Failure.RINGER_FAILED)
         }
+        if (ringer.mode() != mode) text.fail(Failure.DEVICE_REFUSED)
         return emptyMap()
     }
 

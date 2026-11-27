@@ -313,7 +313,6 @@
     <string name="value_stream_alarm">알람</string>
     <string name="value_stream_notification">알림</string>
     <string name="value_stream_dtmf">키패드음</string>
-    <string name="value_stream_accessibility">접근성</string>
     <string name="value_panel_wifi">Wi-Fi</string>
     <string name="value_panel_internet">인터넷</string>
     <string name="value_panel_nfc">NFC</string>
@@ -458,6 +457,7 @@
     <string name="health_action_macros">매크로 열기</string>
     <string name="health_overlay_ok">다른 앱 위에 표시가 허용돼 있어요. 화면을 여는 매크로가 바로 열려요</string>
     <string name="health_overlay_attention">화면을 여는 매크로가 있지만 다른 앱 위에 표시가 꺼져 있어요. 앱이 화면에 없을 때는 바로 열지 못하고 알림으로 알려 드려요</string>
+    <string name="health_overlay_no_notice">화면을 여는 매크로가 있지만 다른 앱 위에 표시가 꺼져 있고 \'화면 열기 알림\'도 꺼져 있어요. 앱이 화면에 없을 때는 화면을 열 수 없어요</string>
     <string name="health_overlay_action">설정 열기</string>
     <string name="health_policy_ok">방해 금지 접근이 허용돼 있어요</string>
     <string name="health_policy_attention">벨소리를 무음으로 바꾸는 매크로가 있지만 방해 금지 접근이 꺼져 있어요. 이 매크로는 실패해요</string>
@@ -477,6 +477,7 @@
     <string name="fail_volume_fixed">이 기기는 음량을 바꿀 수 없어요.</string>
     <string name="fail_volume_dnd">방해 금지 모드 때문에 이 음량을 바꿀 수 없어요. 방해 금지를 끄거나 설정에서 딸깍의 방해 금지 접근을 허용해 주세요.</string>
     <string name="fail_volume_failed">음량을 바꾸지 못했어요.</string>
+    <string name="fail_device_refused">기기가 이 변경을 허용하지 않아요.</string>
     <string name="fail_ringer_policy">벨소리를 무음으로 바꾸려면 방해 금지 접근이 필요해요. 설정에서 딸깍의 방해 금지 접근을 허용해 주세요.</string>
     <string name="fail_ringer_no_vibrator">이 기기에는 진동이 없어 진동 모드로 바꿀 수 없어요.</string>
     <string name="fail_ringer_failed">벨소리 모드를 바꾸지 못했어요.</string>

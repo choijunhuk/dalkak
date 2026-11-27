@@ -80,6 +80,14 @@ class RegistryTest {
         assertEquals("music", volume.parameters.first { it.name == "stream" }.default)
     }
 
+    // An app cannot write the accessibility stream: Android drops the write without an error.
+    @Test
+    fun volumeStreamsLeaveOutAccessibility() {
+        val stream = assertNotNull(Registry.find("volume.set", Kind.ACTION)).parameters.first { it.name == "stream" }
+        assertFalse(stream.accepts("accessibility"))
+        assertTrue(stream.accepts("music") && stream.accepts("dtmf"))
+    }
+
     @Test
     fun descriptionsUseConfiguredValuesOnce() {
         val notification = assertNotNull(Registry.find("notification.received", Kind.TRIGGER))

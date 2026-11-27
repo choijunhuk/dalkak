@@ -253,7 +253,7 @@ object Registry {
             // A percentage of the stream's range: the step count differs per device and stream, so a raw step has no portable meaning.
             listOf(p("level", ParameterType.INTEGER, "설정할 음량(0~100%)", true, minimum = 0, maximum = 100),
                 p("stream", ParameterType.STRING, "음량 종류", default = "music", allowedValues = setOf(
-                    "voice_call", "system", "ring", "music", "alarm", "notification", "dtmf", "accessibility"))),
+                    "voice_call", "system", "ring", "music", "alarm", "notification", "dtmf"))),
             permissions = setOf("android.permission.MODIFY_AUDIO_SETTINGS"),
         ),
         Definition(

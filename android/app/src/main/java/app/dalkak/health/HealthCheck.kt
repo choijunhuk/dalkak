@@ -73,6 +73,8 @@ data class HealthInput(
     val opensScreens: Boolean = false,
     /** "Display over other apps" is allowed: the screen then opens from the background. */
     val overlayAllowed: Boolean = true,
+    /** The notice that opens the screen when the overlay is off can be shown (notifications on, channel not off). */
+    val openNoticeAllowed: Boolean = true,
     /** An enabled macro may switch the ringer to silent. */
     val usesSilentRinger: Boolean = false,
     /** Do Not Disturb access is allowed. */
@@ -113,7 +115,11 @@ object HealthCheck {
             if (input.opensScreens) {
                 add(
                     if (input.overlayAllowed) HealthItem(HealthItemId.OVERLAY_PERMISSION, HealthLevel.OK)
-                    else HealthItem(HealthItemId.OVERLAY_PERMISSION, HealthLevel.ATTENTION, action = HealthAction.OPEN_OVERLAY_SETTINGS),
+                    // count 1: the notice that stands in for the overlay is off too, so the screen cannot open at all.
+                    else HealthItem(
+                        HealthItemId.OVERLAY_PERMISSION, HealthLevel.ATTENTION, count = if (input.openNoticeAllowed) 0 else 1,
+                        action = HealthAction.OPEN_OVERLAY_SETTINGS,
+                    ),
                 )
             }
             if (input.usesSilentRinger) {

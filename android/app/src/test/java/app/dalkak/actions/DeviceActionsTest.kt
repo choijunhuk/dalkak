@@ -59,11 +59,17 @@ private class FakeVolume : VolumePort {
     var range: IntRange? = 0..15
     var failure: RuntimeException? = null
     val calls = mutableListOf<Pair<String, Int>>()
+    val steps = mutableMapOf<String, Int>()
+    // The system drops the write without a word.
+    var ignoresWrites = false
     override fun range(stream: String) = range
     override fun set(stream: String, step: Int) {
         failure?.let { throw it }
         calls += stream to step
+        if (!ignoresWrites) steps[stream] = step
     }
+
+    override fun read(stream: String) = steps[stream] ?: -1
 }
 
 private class FakeRinger : RingerPort {
@@ -71,12 +77,20 @@ private class FakeRinger : RingerPort {
     var vibrator = true
     var failure: RuntimeException? = null
     val modes = mutableListOf<String>()
+    var fixed = false
+    var current = "normal"
+    // Do Not Disturb or the device keeps the old mode without an error.
+    var ignoresWrites = false
     override fun policyAccessGranted() = policy
     override fun hasVibrator() = vibrator
+    override fun volumeFixed() = fixed
     override fun set(mode: String) {
         failure?.let { throw it }
         modes += mode
+        if (!ignoresWrites) current = mode
     }
+
+    override fun mode() = current
 }
 
 private class FakeMacros : MacroSwitch {
@@ -197,6 +211,27 @@ class DeviceActionsTest {
         assertEquals(1, screen.opened.size)
     }
 
+    // The system matches the scheme in lower case: the opened and the notified address both carry it that way.
+    @Test
+    fun anUpperCaseSchemeIsLoweredForTheOpenAndForTheNotification() = runBlocking {
+        screen.visible = true
+        actions.urlOpen(mapOf("url" to "HTTPS://Example.com/Path?Q=A"))
+        screen.visible = false
+        screen.notify = true
+        actions.urlOpen(mapOf("url" to "HtTp://Example.com"))
+        assertEquals(listOf<ScreenTarget>(ScreenTarget.Url("https://Example.com/Path?Q=A")), screen.opened)
+        assertEquals(listOf<ScreenTarget>(ScreenTarget.Url("http://Example.com")), screen.notified)
+    }
+
+    // The port's canNotify is false for a channel turned off (IMPORTANCE_NONE) though the app's notifications are on;
+    // the handler then takes the blocked failure instead of a notice nobody sees.
+    @Test
+    fun aTurnedOffNoticeChannelIsTheSameAsNoNoticeAtAll() {
+        screen.notify = false
+        assertEquals(Failure.OPEN_BLOCKED.name, failure { actions.urlOpen(mapOf("url" to "https://example.com")) })
+        assertTrue(screen.notified.isEmpty())
+    }
+
     @Test
     fun theSettingsPanelDefaultsToWifi() = runBlocking {
         screen.visible = true
@@ -291,7 +326,28 @@ class DeviceActionsTest {
         assertEquals(Failure.VOLUME_FAILED.name, failure { actions.volumeSet(mapOf("level" to 10)) })
     }
 
+    @Test
+    fun aWriteTheSystemIgnoresFailsInsteadOfSucceeding() {
+        volume.ignoresWrites = true
+        assertEquals(Failure.DEVICE_REFUSED.name, failure { actions.volumeSet(mapOf("level" to 50, "stream" to "dtmf")) })
+    }
+
     // ---- ringer.set ------------------------------------------------------------------------------------------
+
+    @Test
+    fun aRingerModeTheDeviceKeepsOutOfReachFailsInsteadOfSucceeding() {
+        ringer.policy = true
+        ringer.ignoresWrites = true
+        assertEquals(Failure.DEVICE_REFUSED.name, failure { actions.ringerSet(mapOf("mode" to "vibrate")) })
+    }
+
+    @Test
+    fun aFixedVolumeDeviceFailsTheRingerAtOnce() {
+        ringer.fixed = true
+        ringer.policy = true
+        assertEquals(Failure.VOLUME_FIXED.name, failure { actions.ringerSet(mapOf("mode" to "normal")) })
+        assertTrue(ringer.modes.isEmpty())
+    }
 
     @Test
     fun theRingerGoesNormalVibrateAndSilent() = runBlocking {

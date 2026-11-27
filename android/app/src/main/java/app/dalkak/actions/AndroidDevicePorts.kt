@@ -28,10 +28,24 @@ import android.speech.tts.UtteranceProgressListener
 import app.dalkak.R
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
 
 private const val OPEN_CHANNEL_ID = "open_screen"
+
+// Creating a channel that exists changes nothing the user set, so this is safe to call at every check.
+private fun ensureOpenChannel(context: Context, manager: NotificationManager) = manager.createNotificationChannel(
+    NotificationChannel(OPEN_CHANNEL_ID, context.getString(R.string.open_channel_name), NotificationManager.IMPORTANCE_HIGH),
+)
+
+/**
+ * A notice that opens the screen can be shown: the app's notifications are on and the user has not turned the
+ * channel off. The step and the health check both ask this.
+ */
+internal fun canPostOpenNotice(context: Context): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    if (!manager.areNotificationsEnabled()) return false
+    ensureOpenChannel(context, manager)
+    return manager.getNotificationChannel(OPEN_CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
+}
 
 /** Counts the started activities: above zero the app has a window on screen. Registered once by the application. */
 object AppVisibility : Application.ActivityLifecycleCallbacks {
@@ -62,6 +76,7 @@ internal class AndroidFailureText(private val context: Context) : FailureText {
             Failure.VOLUME_FIXED -> R.string.fail_volume_fixed
             Failure.VOLUME_DND -> R.string.fail_volume_dnd
             Failure.VOLUME_FAILED -> R.string.fail_volume_failed
+            Failure.DEVICE_REFUSED -> R.string.fail_device_refused
             Failure.RINGER_POLICY -> R.string.fail_ringer_policy
             Failure.RINGER_NO_VIBRATOR -> R.string.fail_ringer_no_vibrator
             Failure.RINGER_FAILED -> R.string.fail_ringer_failed
@@ -86,7 +101,7 @@ internal class AndroidScreenPort(private val context: Context) : ScreenPort {
     override fun backgroundStartsRestricted() = Build.VERSION.SDK_INT >= 29
     override fun appVisible() = AppVisibility.visible
     override fun canDrawOverApps() = Settings.canDrawOverlays(context)
-    override fun canNotify() = context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+    override fun canNotify() = canPostOpenNotice(context)
 
     override fun open(target: ScreenTarget) {
         val intent = intentFor(target) ?: throw OpenRefused()
@@ -102,9 +117,7 @@ internal class AndroidScreenPort(private val context: Context) : ScreenPort {
     override fun notifyToOpen(target: ScreenTarget) {
         val intent = intentFor(target) ?: throw SecurityException()
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(OPEN_CHANNEL_ID, context.getString(R.string.open_channel_name), NotificationManager.IMPORTANCE_HIGH),
-        )
+        ensureOpenChannel(context, manager)
         val tap = PendingIntent.getActivity(
             context, (System.nanoTime() and 0x7fffffff).toInt(), intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
         )
@@ -185,7 +198,6 @@ internal class AndroidVolumePort(private val context: Context) : VolumePort {
         "alarm" -> AudioManager.STREAM_ALARM
         "notification" -> AudioManager.STREAM_NOTIFICATION
         "dtmf" -> AudioManager.STREAM_DTMF
-        "accessibility" -> AudioManager.STREAM_ACCESSIBILITY
         else -> AudioManager.STREAM_MUSIC
     }
 
@@ -198,6 +210,7 @@ internal class AndroidVolumePort(private val context: Context) : VolumePort {
     }
 
     override fun set(stream: String, step: Int) = audio.setStreamVolume(streamType(stream), step, 0)
+    override fun read(stream: String) = audio.getStreamVolume(streamType(stream))
 }
 
 internal class AndroidRingerPort(private val context: Context) : RingerPort {
@@ -207,12 +220,20 @@ internal class AndroidRingerPort(private val context: Context) : RingerPort {
     @Suppress("DEPRECATION")
     override fun hasVibrator() = context.getSystemService(Vibrator::class.java)?.hasVibrator() == true
 
+    override fun volumeFixed() = context.getSystemService(AudioManager::class.java).isVolumeFixed
+
     override fun set(mode: String) {
         context.getSystemService(AudioManager::class.java).ringerMode = when (mode) {
             "silent" -> AudioManager.RINGER_MODE_SILENT
             "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
             else -> AudioManager.RINGER_MODE_NORMAL
         }
+    }
+
+    override fun mode() = when (context.getSystemService(AudioManager::class.java).ringerMode) {
+        AudioManager.RINGER_MODE_SILENT -> "silent"
+        AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+        else -> "normal"
     }
 }
 
@@ -227,36 +248,36 @@ internal class AndroidNetworkPort(private val context: Context) : NetworkPort {
 
 /** The platform engine is created for each speech and released when it ends, fails or is cancelled. */
 internal class AndroidSpeechPort(private val context: Context) : SpeechPort {
-    override suspend fun speak(text: String) {
-        var engine: TextToSpeech? = null
-        try {
-            suspendCancellableCoroutine { continuation ->
-                val utterance = "dalkak-${System.nanoTime()}"
-                fun finish(failure: Failure?) {
-                    if (continuation.isActive) {
-                        if (failure == null) continuation.resume(Unit) else continuation.resumeWith(Result.failure(SpeechFailure(failure)))
-                    }
-                }
-                engine = TextToSpeech(context) { status ->
-                    val tts = engine
-                    if (status != TextToSpeech.SUCCESS || tts == null) return@TextToSpeech finish(Failure.TTS_INIT)
-                    val language = tts.setLanguage(Locale.getDefault())
-                    if (language == TextToSpeech.LANG_MISSING_DATA || language == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        return@TextToSpeech finish(Failure.TTS_LANGUAGE)
-                    }
-                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) = Unit
-                        override fun onDone(utteranceId: String?) = finish(null)
+    override suspend fun speak(text: String) = speakWith(text, { onReady -> AndroidSpeechEngine(context, onReady) })
+}
 
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) = finish(Failure.TTS_FAILED)
-                    })
-                    if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utterance) != TextToSpeech.SUCCESS) finish(Failure.TTS_FAILED)
-                }
-                continuation.invokeOnCancellation { engine?.stop() }
-            }
-        } finally {
-            engine?.shutdown()
+private class AndroidSpeechEngine(context: Context, onReady: (Failure?) -> Unit) : SpeechEngine {
+    private var tts: TextToSpeech? = null
+
+    init {
+        tts = TextToSpeech(context) { status ->
+            val engine = tts
+            if (status != TextToSpeech.SUCCESS || engine == null) return@TextToSpeech onReady(Failure.TTS_INIT)
+            val language = engine.setLanguage(Locale.getDefault())
+            onReady(if (language == TextToSpeech.LANG_MISSING_DATA || language == TextToSpeech.LANG_NOT_SUPPORTED) Failure.TTS_LANGUAGE else null)
         }
     }
+
+    override fun speak(text: String, onEnd: (Failure?) -> Unit): Boolean {
+        val engine = tts ?: return false
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) = onEnd(null)
+
+            // Another speech or a stop cut this one short: that is an end, not a failure.
+            override fun onStop(utteranceId: String?, interrupted: Boolean) = onEnd(null)
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) = onEnd(Failure.TTS_FAILED)
+        })
+        return engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dalkak-${System.nanoTime()}") == TextToSpeech.SUCCESS
+    }
+
+    override fun stop() { tts?.stop() }
+    override fun shutdown() { tts?.shutdown() }
 }
