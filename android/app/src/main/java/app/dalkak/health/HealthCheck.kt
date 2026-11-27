@@ -11,7 +11,7 @@ enum class HealthItemId {
     SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
     INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
     ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING, OVERLAY_PERMISSION, POLICY_ACCESS,
-    NOTIFICATION_ACCESS, WIFI_NAME_UNSUPPORTED,
+    NOTIFICATION_ACCESS, WIFI_NAME_UNSUPPORTED, UNDELIVERED, DELIVERY_QUEUED,
 }
 
 /** What the button of an item does. Items that are fine have none. */
@@ -28,6 +28,8 @@ data class HealthItem(
     val action: HealthAction? = null,
     /** The macro the button opens, when it opens one. */
     val target: String? = null,
+    /** A second number the text shows (hours since the oldest request that could not be delivered). */
+    val detail: Long = 0,
 )
 
 data class HealthReport(val items: List<HealthItem>, val level: HealthLevel, val usesBackground: Boolean) {
@@ -87,6 +89,13 @@ data class HealthInput(
     /** Wi-Fi triggers that name a network (`ssid`): not supported yet, so not registered. */
     val unsupportedSsidTriggers: Int = 0,
     val firstUnsupportedSsidMacroId: String? = null,
+    /** Queued requests that could not be delivered and were not looked at yet. */
+    val undelivered: Int = 0,
+    /** Whole hours since the oldest of those was given up on. */
+    val oldestUndeliveredHours: Long = 0,
+    val oldestUndeliveredMacroId: String? = null,
+    /** Queued requests waiting for a network (or for their next try). */
+    val queuedDeliveries: Int = 0,
 )
 
 object HealthCheck {
@@ -160,6 +169,14 @@ object HealthCheck {
                         input.firstUnreadableId,
                     ))
             }
+            if (input.undelivered > 0) {
+                add(HealthItem(
+                    HealthItemId.UNDELIVERED, HealthLevel.ATTENTION, input.undelivered, HealthAction.OPEN_RUNS,
+                    input.oldestUndeliveredMacroId, input.oldestUndeliveredHours,
+                ))
+            }
+            // Only information: a waiting request is not a fault, it is what the queue is for.
+            if (input.queuedDeliveries > 0) add(HealthItem(HealthItemId.DELIVERY_QUEUED, HealthLevel.OK, input.queuedDeliveries))
             if (input.scheduleSaveFailed) add(HealthItem(HealthItemId.SCHEDULE_SAVE_FAILED, HealthLevel.ATTENTION))
             if (input.ledgerUnreadable) add(HealthItem(HealthItemId.LEDGER_UNREADABLE, HealthLevel.ATTENTION))
             if (input.ledgerDamage > 0) add(HealthItem(HealthItemId.LEDGER_DAMAGE, HealthLevel.ATTENTION, input.ledgerDamage))

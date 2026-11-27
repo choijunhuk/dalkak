@@ -305,6 +305,28 @@ class JsonRunStore(
             if (FILE_NAME.matches(record.name) && Files.notExists(record.toPath()) && !pruneDelete(sidecar))
                 LOGGER.warning("남은 실행 기록 요약을 지울 수 없습니다: ${sidecar.name}")
         }
+        pruneDeliveries(folder)
+    }
+
+    /**
+     * Delivery results (`<run id>.<delivery id>.delivery.json`) of runs whose record is gone. A run still in the
+     * ledger, or a result less than a day old, stays: the record of a long run is written after its deliveries.
+     */
+    private fun pruneDeliveries(folder: File) {
+        val deliveries = folder.listFiles { file -> file.isFile && file.name.endsWith(".delivery.json") }.orEmpty()
+        if (deliveries.isEmpty()) return
+        val runIds = recordFiles(folder).mapNotNull { FILE_NAME.matchEntire(it.name)?.groupValues?.get(4) }.toSet()
+        val now = System.currentTimeMillis()
+        val orphans = deliveries.filter { it.name.substringBefore('.') !in runIds && now - it.lastModified() > 24L * 3_600_000L }
+        if (orphans.isEmpty()) return
+        val recoverable = try {
+            protect()
+        } catch (failure: Exception) {
+            return
+        }
+        orphans.filter { !recoverable(it.name.substringBefore('.')) }.forEach { file ->
+            if (!pruneDelete(file)) LOGGER.warning("오래된 전송 결과를 지울 수 없습니다: ${file.name}")
+        }
     }
 
     private fun recordFiles(folder: File): List<File> = folder.listFiles { file ->

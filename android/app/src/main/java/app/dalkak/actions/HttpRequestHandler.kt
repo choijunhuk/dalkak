@@ -2,6 +2,13 @@ package app.dalkak.actions
 
 import app.dalkak.engine.spi.ActionFailure
 import app.dalkak.engine.spi.ActionHandler
+import app.dalkak.engine.spi.QueueParams
+import app.dalkak.outbox.Connectivity
+import app.dalkak.outbox.NetworkFailure
+import app.dalkak.outbox.Outbox
+import app.dalkak.outbox.QueueRefused
+import app.dalkak.outbox.QueuedRequest
+import app.dalkak.outbox.Transport
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
@@ -42,7 +49,18 @@ class HttpRequestHandler(
     private val methodBodyUnsupportedMessage: String,
     private val connectionFailedMessage: String = requestFailedMessage,
     private val timeoutMessage: String = "HTTP request timed out",
+    /** Where a request goes when its step says `retry.when_offline: queue` and the device is offline. Without them such a step just fails. */
+    private val outbox: Outbox? = null,
+    private val connectivity: Connectivity? = null,
+    private val queueTooLargeMessage: String = "request too large for the queue",
+    private val queueFullMessage: String = "queue is full",
+    private val queueFailedMessage: String = "could not queue the request",
 ) : ActionHandler {
+    /**
+     * A step with `when_offline: queue` (the executor says so in [QueueParams]) goes to the queue when the device is
+     * offline as the attempt starts, or when macro has requests waiting already (so they stay in order). After a
+     * connection failure it goes there on the attempt that uses up the retries, if the device is offline just then.
+     */
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
         val url = try {
@@ -59,6 +77,11 @@ class HttpRequestHandler(
 
         val timeoutMs = ((parameters["timeout"] as? Number)?.toLong() ?: DEFAULT_TIMEOUT_MS)
             .coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        val queueing = parameters[QueueParams.WHEN_OFFLINE] == QueueParams.QUEUE && outbox != null && connectivity != null
+        val macroId = parameters[QueueParams.MACRO_ID] as? String
+        if (queueing && (connectivity!!.isOffline() || (macroId != null && outbox!!.hasPending(macroId)))) {
+            return enqueue(url.toString(), method, parameters, timeoutMs.toLong())
+        }
         val connection = try {
             (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
@@ -71,6 +94,7 @@ class HttpRequestHandler(
 
         var worker: Job? = null
         return try {
+            try {
             suspendCancellableCoroutine { continuation ->
                 worker = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
                     val workerContext = currentCoroutineContext()
@@ -87,7 +111,7 @@ class HttpRequestHandler(
                             is ConnectException -> connectionFailedMessage
                             else -> requestFailedMessage
                         }
-                        if (continuation.isActive) continuation.resumeWithException(ActionFailure(message))
+                        if (continuation.isActive) continuation.resumeWithException(NetworkFailure(message))
                     } finally {
                         connection.disconnect()
                     }
@@ -98,10 +122,44 @@ class HttpRequestHandler(
                 }
                 worker?.start()
             }
+            } catch (failure: NetworkFailure) {
+                if (queueing && parameters[QueueParams.LAST_ATTEMPT] == true && connectivity!!.isOffline()) {
+                    enqueue(url.toString(), method, parameters, timeoutMs.toLong())
+                } else {
+                    throw failure
+                }
+            }
         } finally {
             connection.disconnect()
             withContext(NonCancellable) { worker?.join() }
         }
+    }
+
+    private fun enqueue(url: String, method: String, parameters: Map<String, Any?>, timeoutMs: Long): Map<String, Any?> {
+        val headers = (parameters["headers"] as? Map<*, *>).orEmpty().entries.associate { (name, value) -> name.toString() to value.toString() }
+        val value = parameters["body"]
+        val body = if (parameters.containsKey("body")) httpBodyText(value) else null
+        val withType = if ((value is Map<*, *> || value is List<*>) && headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+            headers + ("Content-Type" to "application/json; charset=utf-8")
+        } else headers
+        val request = QueuedRequest(
+            macroId = parameters[QueueParams.MACRO_ID] as? String ?: throw ActionFailure(queueFailedMessage),
+            runId = parameters[QueueParams.RUN_ID] as? String ?: throw ActionFailure(queueFailedMessage),
+            stepPath = parameters[QueueParams.STEP_PATH] as? String ?: throw ActionFailure(queueFailedMessage),
+            method = method, url = url, headers = withType, body = body, timeoutMillis = timeoutMs,
+        )
+        val id = try {
+            outbox!!.enqueue(request)
+        } catch (refused: QueueRefused) {
+            throw ActionFailure(
+                when (refused.reason) {
+                    QueueRefused.Reason.TOO_LARGE -> queueTooLargeMessage
+                    QueueRefused.Reason.FULL -> queueFullMessage
+                    QueueRefused.Reason.STORAGE -> queueFailedMessage
+                },
+            )
+        }
+        return mapOf("queued" to true, "delivery" to id)
     }
 
     private fun request(
@@ -173,5 +231,19 @@ class HttpRequestHandler(
             put("headers", responseHeaders)
             if (truncated) put("truncated", true)
         }
+    }
+}
+
+/** Sends queued requests with the same code a live `http.request` uses. Only the status of the answer is kept. */
+class HandlerTransport(private val handler: HttpRequestHandler) : Transport {
+    override suspend fun send(item: app.dalkak.outbox.OutboxItem): Int {
+        val answer = handler.execute("http.request", buildMap {
+            put("method", item.method)
+            put("url", item.url)
+            put("headers", item.headers)
+            item.body?.let { put("body", it) }
+            put("timeout", item.timeoutMillis)
+        })
+        return (answer["status"] as Number).toInt()
     }
 }

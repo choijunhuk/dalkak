@@ -81,6 +81,10 @@ private fun healthMessage(item: HealthItem): String {
         HealthItemId.POLICY_ACCESS -> stringResource(if (ok) R.string.health_policy_ok else R.string.health_policy_attention)
         HealthItemId.NOTIFICATION_ACCESS -> stringResource(if (ok) R.string.health_notification_access_ok else R.string.health_notification_access_attention)
         HealthItemId.WIFI_NAME_UNSUPPORTED -> stringResource(R.string.health_wifi_name_attention, item.count)
+        HealthItemId.UNDELIVERED -> stringResource(
+            if (item.detail < 1) R.string.health_undelivered_recent else R.string.health_undelivered_attention, item.count, item.detail,
+        )
+        HealthItemId.DELIVERY_QUEUED -> stringResource(R.string.health_queued_info, item.count)
     }
 }
 

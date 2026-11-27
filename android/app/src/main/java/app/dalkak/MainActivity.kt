@@ -5,13 +5,30 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModelProvider
+import app.dalkak.outbox.AndroidAlertPoster
 import app.dalkak.ui.DalkakApp
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        readOpenRequest(intent)
         setContent { DalkakApp(state) }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        readOpenRequest(intent)
+    }
+
+    /** A failure notification names the run to open. */
+    private fun readOpenRequest(intent: android.content.Intent?) {
+        val macro = intent?.getStringExtra(AndroidAlertPoster.EXTRA_MACRO) ?: return
+        val run = intent.getStringExtra(AndroidAlertPoster.EXTRA_RUN) ?: return
+        intent.removeExtra(AndroidAlertPoster.EXTRA_MACRO)
+        intent.removeExtra(AndroidAlertPoster.EXTRA_RUN)
+        state.openRunRequest.value = macro to run
     }
 
     private val state by lazy { ViewModelProvider(this)[DalkakState::class.java] }

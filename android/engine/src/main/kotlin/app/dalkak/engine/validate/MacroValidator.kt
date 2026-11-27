@@ -12,6 +12,7 @@ import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.SourcePosition
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.StepOptions
+import app.dalkak.engine.model.WhenOffline
 import app.dalkak.engine.model.durationMillis
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.ParameterType
@@ -33,7 +34,7 @@ enum class IssueCode {
     VARIABLE_DUPLICATE, VARIABLE_NAME_INVALID, VARIABLE_TYPE_UNSUPPORTED, VARIABLE_DEFAULT_MISMATCH,
     VARIABLE_SECRET_NOT_STRING, SECRET_DEFAULT_EMPTY, SECRET_DEFAULT_SHORT, UNDECLARED_VARIABLE, VAR_SET_VALUE_MISMATCH,
     REPEAT_COUNT_OR_WHILE, REPEAT_TIMES_RANGE, CALL_SELF, CALL_ID_INVALID,
-    RETRY_MAX_RANGE, RETRY_BACKOFF_RANGE, SAVE_AS_CLASH, SAVE_AS_INVALID, CREDENTIAL_UNPROTECTED,
+    RETRY_MAX_RANGE, RETRY_BACKOFF_RANGE, WHEN_OFFLINE_UNSUPPORTED, QUEUED_SAVE_AS, SAVE_AS_CLASH, SAVE_AS_INVALID, CREDENTIAL_UNPROTECTED,
     UNKNOWN_ITEM_TYPE, PARAM_REQUIRED, PARAM_UNKNOWN, PARAM_TYPE, PARAM_ELEMENTS, PARAM_CONSTRAINT,
     DURATION_INVALID, EXPRESSION_INVALID, EXPRESSION_QUOTED_TEMPLATE, TEMPLATE_INVALID,
     REF_UNDECLARED_VARIABLE, REF_FIELD_NEEDED, REF_UNDEFINED_SAVE_AS, REF_UNKNOWN_FIELD,
@@ -225,7 +226,7 @@ object MacroValidator {
                 when (step) {
                     is Step.Action -> {
                         inspectItem(step.typeId, step.parameters, Kind.ACTION, path, step.position, current)
-                        inspectOptions(step.options, path, step.position)
+                        inspectOptions(step.options, path, step.position, step.typeId)
                         if (step.typeId == "http.request") inspectHttpCredentials(step, path)
                         if (step.typeId == "var.set") {
                             val name = step.parameters["name"]
@@ -280,9 +281,15 @@ object MacroValidator {
             return current.takeIf { canContinue }
         }
 
-        private fun inspectOptions(options: StepOptions, path: String, fallback: SourcePosition) {
+        private fun inspectOptions(options: StepOptions, path: String, fallback: SourcePosition, typeId: String) {
             options.timeout?.let { checkDuration(it, "$path.timeout", fallback, allowZero = false) }
             options.retry?.let { retry ->
+                if (retry.whenOffline != null && typeId != "http.request") {
+                    error("$path.retry.when_offline", fallback, "when_offline은 http.request에서만 쓸 수 있어요.", IssueCode.WHEN_OFFLINE_UNSUPPORTED)
+                }
+                if (retry.whenOffline == WhenOffline.QUEUE && options.saveAs != null) {
+                    error("$path.save_as", fallback, "대기열로 보낸 요청은 응답을 다음 단계에 넘길 수 없어요", IssueCode.QUEUED_SAVE_AS)
+                }
                 if (retry.max !in 0..MAX_RETRIES) error("$path.retry.max", fallback, "retry.max는 0부터 $MAX_RETRIES 사이여야 합니다.", IssueCode.RETRY_MAX_RANGE)
                 if (durationMillis(retry.backoff)?.let { it <= MAX_RETRY_BACKOFF_MILLIS } != true) {
                     error("$path.retry.backoff", fallback, "retry.backoff는 0ms부터 1h 사이여야 합니다.", IssueCode.RETRY_BACKOFF_RANGE)

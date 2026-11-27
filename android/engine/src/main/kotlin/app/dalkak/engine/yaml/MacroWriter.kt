@@ -85,7 +85,11 @@ class MacroWriter {
 
     private fun options(options: StepOptions): Map<String, Any?> = buildMap {
         options.timeout?.let { put("timeout", it) }
-        options.retry?.let { put("retry", mapOf("max" to it.max, "backoff" to it.backoff)) }
+        options.retry?.let { put("retry", buildMap {
+            put("max", it.max)
+            put("backoff", it.backoff)
+            it.whenOffline?.let { offline -> put("when_offline", offline.id) }
+        }) }
         options.saveAs?.let { put("save_as", it) }
         if (options.continueOnError) put("continue_on_error", true)
     }

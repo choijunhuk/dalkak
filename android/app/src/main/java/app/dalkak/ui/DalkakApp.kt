@@ -51,6 +51,7 @@ import app.dalkak.DalkakState
 import app.dalkak.R
 import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.health.HealthAction
+import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.editor.MacroRef
 import app.dalkak.store.StoredRun
@@ -81,12 +82,24 @@ fun DalkakApp(state: DalkakState) {
         val snapshot by state.snapshot.collectAsState()
         val health by state.health.collectAsState()
         val intentEnabled by state.intentTriggersEnabled.collectAsState()
+        val failureAlerts by state.failureAlertsEnabled.collectAsState()
+        val outboxChanges by state.outboxChanges.collectAsState()
+        val openRequest by state.openRunRequest.collectAsState()
         val context = LocalContext.current
         val resources = LocalResources.current
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             state.notificationPermissionResult()
+        }
+
+        // A failure notification was tapped: its run opens once the macros are loaded.
+        LaunchedEffect(openRequest, snapshot.loading) {
+            val request = openRequest
+            if (request != null && !snapshot.loading) {
+                state.openRunRequest.value = null
+                nav.navigate("run/${request.first}/${request.second}")
+            }
         }
 
         LaunchedEffect(state, resources) {
@@ -145,7 +158,10 @@ fun DalkakApp(state: DalkakState) {
                     if (snapshot.loading) Loading()
                     else {
                         LaunchedEffect(Unit) { state.refreshTodayCounts() }
-                        HomeScreen(snapshot, health, create, openRun, onHealth = { nav.navigate(HEALTH) })
+                        HomeScreen(
+                            snapshot, health, create, openRun, onHealth = { nav.navigate(HEALTH) },
+                            onOpenDelivery = { nav.navigate("run/${it.macroId}/${it.runId}") },
+                        )
                     }
                 }
                 composable(Tab.Macros.route) {
@@ -160,7 +176,13 @@ fun DalkakApp(state: DalkakState) {
                     )
                 }
                 composable(Tab.Market.route) { MarketScreen() }
-                composable(Tab.Settings.route) { SettingsScreen(onOpenDeveloper = { nav.navigate(DEVELOPER) }) }
+                composable(Tab.Settings.route) {
+                    SettingsScreen(
+                        onOpenDeveloper = { nav.navigate(DEVELOPER) },
+                        failureAlerts = failureAlerts,
+                        onFailureAlerts = state::setFailureAlertsEnabled,
+                    )
+                }
                 composable(DEVELOPER) {
                     DeveloperSettingsScreen(intentEnabled, state::setIntentTriggersEnabled, back)
                 }
@@ -295,6 +317,9 @@ fun DalkakApp(state: DalkakState) {
                     else {
                         val record = stored.record
                         val macro = snapshot.macros.firstOrNull { it.document.metadata.id == macroId }
+                        val deliveries by produceState<List<DeliveryView>>(emptyList(), macroId, id, outboxChanges) {
+                            value = state.deliveries(macroId, id)
+                        }
                         LaunchedEffect(record.id) { state.markReviewed(record) }
                         RunDetailScreen(
                             stored = stored,
@@ -304,6 +329,7 @@ fun DalkakApp(state: DalkakState) {
                                 if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
                             },
                             canRerun = macro != null && record.triggerType == "manual",
+                            deliveries = deliveries,
                         )
                     }
                 }

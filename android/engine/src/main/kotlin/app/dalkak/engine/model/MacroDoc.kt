@@ -119,7 +119,18 @@ data class StepOptions(
     val continueOnError: Boolean = false,
 )
 
-data class RetryPolicy(val max: Int, val backoff: String = "0ms")
+/**
+ * What a step does when the device has no network. [QUEUE] hands the request to the app's delivery queue
+ * and the step succeeds; only `http.request` accepts it.
+ */
+enum class WhenOffline(val id: String) {
+    FAIL("fail"), QUEUE("queue");
+
+    companion object { fun of(id: String): WhenOffline? = entries.firstOrNull { it.id == id } }
+}
+
+/** [whenOffline] is null when the macro does not say (the same as [WhenOffline.FAIL]); it is kept so the file writes back as it was. */
+data class RetryPolicy(val max: Int, val backoff: String = "0ms", val whenOffline: WhenOffline? = null)
 
 sealed interface Step {
     val typeId: String

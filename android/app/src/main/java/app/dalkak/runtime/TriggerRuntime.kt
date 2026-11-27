@@ -96,6 +96,8 @@ class TriggerRuntime(
     private val rearmPause: suspend () -> Unit = { kotlinx.coroutines.delay(RETRY_MILLIS) },
     /** This app's package: its own notifications never start a macro. */
     private val ownPackage: String = "",
+    /** True while something else needs the foreground service too (requests wait in the delivery queue). */
+    private val extraServiceNeed: () -> Boolean = { false },
 ) {
     /** This process (the pipeline's). A firing in the ledger with another session was left by a process that died. */
     private val session get() = pipeline.session
@@ -446,7 +448,7 @@ class TriggerRuntime(
     fun serviceRejected() = supervisor.rejected()
 
     fun updateService(force: Boolean = false) = synchronized(serviceLock) {
-        supervisor.update(plan.needsService || pipeline.activeRuns() > 0, force)
+        supervisor.update(plan.needsService || pipeline.activeRuns() > 0 || extraServiceNeed(), force)
     }
 
     // ---- alarms arriving ----------------------------------------------------------------------

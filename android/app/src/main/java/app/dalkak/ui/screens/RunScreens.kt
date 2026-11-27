@@ -54,6 +54,8 @@ import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.StepRecord
 import app.dalkak.engine.run.StepStatus
+import app.dalkak.outbox.DeliveryState
+import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.RunRecordJson
 import app.dalkak.store.RunSummary
 import app.dalkak.store.StoredMacro
@@ -82,6 +84,8 @@ fun RunDetailScreen(
     onBack: () -> Unit,
     onRerun: (RunRecord) -> Unit,
     canRerun: Boolean,
+    /** What became of the requests this run put in the delivery queue (matched to steps by path). */
+    deliveries: List<DeliveryView> = emptyList(),
 ) {
     val record = stored.record
     val context = LocalContext.current
@@ -158,7 +162,7 @@ fun RunDetailScreen(
                     }
                 }
                 itemsIndexed(steps, key = { index, _ -> "step-$index" }) { index, step ->
-                    StepCard(record.id, index, step)
+                    StepCard(record.id, index, step, deliveries.filter { it.stepPath == step.path })
                 }
             }
             if (record.droppedStepCount > 0 || !yamlMatches) {
@@ -289,7 +293,7 @@ private fun DalkakCard(modifier: Modifier = Modifier, content: @Composable andro
 }
 
 @Composable
-private fun StepCard(runId: String, index: Int, step: PresentedStep) {
+private fun StepCard(runId: String, index: Int, step: PresentedStep, deliveries: List<DeliveryView>) {
     val item = step.record
     var showInput by rememberSaveable(runId, index, "input") { mutableStateOf(false) }
     var showOutput by rememberSaveable(runId, index, "output") { mutableStateOf(false) }
@@ -332,6 +336,14 @@ private fun StepCard(runId: String, index: Int, step: PresentedStep) {
             return@DalkakCard
         }
         Text(stringResource(R.string.run_detail_attempt_count, item.attempts), style = MaterialTheme.typography.bodySmall)
+        deliveries.forEach { delivery ->
+            Text(
+                deliveryText(delivery),
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (delivery is DeliveryView.Ended && delivery.result.state == DeliveryState.FAILED) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurface,
+            )
+        }
         item.attemptErrors.forEachIndexed { attempt, message ->
             Text(
                 stringResource(R.string.run_line, stringResource(R.string.run_detail_attempt, attempt + 1), message),

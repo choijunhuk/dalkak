@@ -230,10 +230,16 @@ class MacroParser {
 
         private fun options(fields: Map<String, Node>, path: String): StepOptions {
             val retry = fields["retry"]?.let { node ->
-                val config = mapping(node, "$path.retry", setOf("max", "backoff"))
+                val config = mapping(node, "$path.retry", setOf("max", "backoff", "when_offline"))
                 requireField(config, "max", "$path.retry.max", node)
+                val offline = config["when_offline"]?.let { child ->
+                    val text = string(child, "$path.retry.when_offline")
+                    WhenOffline.of(text ?: "").also {
+                        if (text != null && it == null) issue(child, "$path.retry.when_offline", "fail 또는 queue여야 합니다")
+                    }
+                }
                 RetryPolicy(int32(config["max"], "$path.retry.max") ?: 0,
-                    string(config["backoff"], "$path.retry.backoff") ?: "0ms")
+                    string(config["backoff"], "$path.retry.backoff") ?: "0ms", offline)
             }
             return StepOptions(string(fields["timeout"], "$path.timeout"), retry,
                 string(fields["save_as"], "$path.save_as"), boolean(fields["continue_on_error"], "$path.continue_on_error") ?: false)

@@ -13,8 +13,13 @@ import app.dalkak.DalkakApplication
  */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val firing = AndroidAlarmPort.firingOf(intent) ?: return
         val runtime = (context.applicationContext as DalkakApplication).runtime
+        if (intent.action == app.dalkak.outbox.AndroidOutboxAlarm.ACTION) {
+            // The delivery queue's alarm: send what is due. The send holds its own wake lock.
+            runtime.outbox.kick()
+            return
+        }
+        val firing = AndroidAlarmPort.firingOf(intent) ?: return
         // The time limit of the broadcast is counted from here; the ledger write happens off the main thread.
         val received = android.os.SystemClock.elapsedRealtime()
         val pending = goAsync()

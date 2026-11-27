@@ -10,6 +10,8 @@ import android.os.Build
 import app.dalkak.R
 import app.dalkak.engine.spi.ActionFailure
 import app.dalkak.engine.spi.ActionHandler
+import app.dalkak.outbox.Connectivity
+import app.dalkak.outbox.Outbox
 
 private const val CHANNEL_ID = "macro_notifications"
 
@@ -36,14 +38,13 @@ private val ACTIONS: Map<String, AndroidAction> = mapOf(
 /** Actions [AndroidActions] runs. The editor marks every other action "아직 실행되지 않아요". */
 val ANDROID_ACTION_IDS: Set<String> = ACTIONS.keys
 
-class AndroidActions(private val context: Context, macros: MacroSwitch) : ActionHandler {
-    internal val http = HttpRequestHandler(
-        context.getString(R.string.http_invalid_url),
-        context.getString(R.string.http_request_failed),
-        context.getString(R.string.http_method_body_unsupported),
-        context.getString(R.string.http_connection_failed),
-        context.getString(R.string.http_timeout),
-    )
+class AndroidActions(
+    private val context: Context,
+    macros: MacroSwitch,
+    outbox: Outbox? = null,
+    connectivity: Connectivity? = null,
+) : ActionHandler {
+    internal val http = httpHandler(context, outbox, connectivity)
 
     internal val device = DeviceActions(
         AndroidFailureText(context), AndroidScreenPort(context), AndroidClipboardPort(context), AndroidTorchPort(context),
@@ -52,6 +53,21 @@ class AndroidActions(private val context: Context, macros: MacroSwitch) : Action
 
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> =
         ACTIONS[typeId]?.invoke(this, parameters) ?: throw ActionFailure(context.getString(R.string.action_unavailable, typeId))
+
+    companion object {
+        /** The one HTTP handler, with its messages. [outbox] and [connectivity] are given where a step may queue offline. */
+        fun httpHandler(context: Context, outbox: Outbox? = null, connectivity: Connectivity? = null) = HttpRequestHandler(
+            context.getString(R.string.http_invalid_url),
+            context.getString(R.string.http_request_failed),
+            context.getString(R.string.http_method_body_unsupported),
+            context.getString(R.string.http_connection_failed),
+            context.getString(R.string.http_timeout),
+            outbox, connectivity,
+            context.getString(R.string.http_queue_too_large),
+            context.getString(R.string.http_queue_full),
+            context.getString(R.string.http_queue_failed),
+        )
+    }
 
     internal fun notify(parameters: Map<String, Any?>): Map<String, Any?> {
         if (Build.VERSION.SDK_INT >= 33 &&
