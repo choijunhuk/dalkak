@@ -45,3 +45,22 @@ class ServiceSupervisor(
         notices.serviceStartFailed()
     }
 }
+
+/**
+ * The service's decision to take itself down. [ServiceSupervisor.update] asks for a refresh while the
+ * status says running and for a start when it does not, so the status is turned off first and the need
+ * is looked at again: a run submitted in between either is seen by the second look, or finds the
+ * status off and asks for a start (which the service handles even while it is going down).
+ */
+object ServiceStopGate {
+    /** True when the service must stop now. [setRunning] is the service's own status. */
+    fun shouldStop(needed: () -> Boolean, setRunning: (Boolean) -> Unit): Boolean {
+        if (needed()) return false
+        setRunning(false)
+        if (needed()) {
+            setRunning(true)
+            return false
+        }
+        return true
+    }
+}

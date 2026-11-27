@@ -33,8 +33,20 @@ enum class RunKind {
     MISSED,
 }
 
+/** What [RunStore.saveIfAbsent] did. */
+enum class SaveResult { SAVED, ALREADY_EXISTED }
+
 interface RunStore {
     fun save(record: RunRecord, yamlHash: String?, kind: RunKind = RunKind.NORMAL)
+
+    /**
+     * Saves the record only when the macro has no record with this run id, as one step: the last line of
+     * defence for "one record per firing". The record already there is never replaced.
+     */
+    fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind = RunKind.NORMAL): SaveResult
+
+    /** True when the macro has a record (of any kind) with this run id. */
+    fun has(macroId: String, runId: String): Boolean
     fun listSummaries(macroId: String, limit: Int = 10): List<RunSummary>
     fun history(macroId: String, offset: Int, limit: Int): RunPage
     fun load(macroId: String, runId: String): StoredRun?
@@ -91,6 +103,32 @@ class JsonRunStore(
         }
         prune(folder)
     }
+
+    @Synchronized
+    override fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult {
+        val folder = folder(record.macroId)
+        require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
+        if (hasIn(folder, record.id)) return SaveResult.ALREADY_EXISTED
+        val file = File(folder, fileName(record))
+        if (!atomicCreate(file, RunRecordJson.encode(record, yamlHash, kind))) return SaveResult.ALREADY_EXISTED
+        try {
+            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash, kind)))
+        } catch (failure: IOException) {
+            if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
+            throw failure
+        }
+        prune(folder)
+        return SaveResult.SAVED
+    }
+
+    @Synchronized
+    override fun has(macroId: String, runId: String): Boolean {
+        require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }
+        return hasIn(folder(macroId), runId)
+    }
+
+    private fun hasIn(folder: File, runId: String): Boolean =
+        recordFiles(folder).any { FILE_NAME.matchEntire(it.name)?.groupValues?.get(4) == runId }
 
     @Synchronized
     fun list(macroId: String? = null): List<RunRecord> {

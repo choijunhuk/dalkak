@@ -63,12 +63,18 @@ class RunPipelineTest {
         val runs = JsonRunStore(File(dir, "runs"))
         val journal = RunJournal(File(dir, "journal"))
         val recorded = AtomicInteger()
+        val acquired = AtomicInteger()
+        val released = AtomicInteger()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val pipeline = RunPipeline(
             scope = scope, macros = macros, runs = runs, journal = journal,
             executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = messages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
+            wake = object : WakePort {
+                override fun acquire() { acquired.incrementAndGet() }
+                override fun release() { released.incrementAndGet() }
+            },
         )
 
         fun request(trigger: String = "power.connected", dryRun: Boolean = false, id: String = "deposit") =
@@ -76,6 +82,10 @@ class RunPipelineTest {
 
         fun awaitRecords(count: Int) = runBlocking {
             withTimeout(5_000) { while (recorded.get() < count) delay(10) }
+        }
+
+        fun waitIdle() = runBlocking {
+            withTimeout(5_000) { while (pipeline.activeRuns() != 0) delay(10) }
         }
 
         fun summaries(id: String = "deposit") = runs.history(id, 0, 50).records
@@ -333,5 +343,101 @@ class RunPipelineTest {
         assertEquals(1, executed.get())
         assertTrue(rig.summaries().isEmpty())
         assertTrue(rig.journal.list().isEmpty())
+    }
+
+    // ---- M3a second review ----
+
+    private fun recordCount(rig: Rig, id: String) =
+        File(rig.runs.let { temporary.root }, "runs/deposit").listFiles()
+            .orEmpty().count { it.name.endsWith("-$id.json") }
+
+    @Test
+    fun aFiringThatAlreadyHasARecordIsNotRunAndItsJournalEntryGoes() {
+        val ran = AtomicInteger()
+        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() })
+        rig.macros.save(macroYaml)
+        assertTrue(runBlocking { rig.pipeline.recordSystem("deposit", "2.0.0", "time.at", RunKind.NOT_STARTED, "not started", "firing-1") })
+        val submission = rig.pipeline.submit(
+            RunRequest("deposit", RunContext(TriggerEvent("time.at"), runId = "firing-1"), null, "2.0.0"),
+        )
+        runBlocking { submission.recorded.join() }
+        rig.waitIdle()
+        assertEquals(0, ran.get())
+        assertEquals(1, recordCount(rig, "firing-1"))
+        assertEquals(RunKind.NOT_STARTED, rig.summaries().single().kind)
+        assertTrue(rig.journal.list().isEmpty())
+        assertEquals(rig.acquired.get(), rig.released.get())
+    }
+
+    @Test
+    fun aResultForAFiringThatGotARecordMeanwhileIsDroppedAndNeverMakesASecondFile() {
+        lateinit var rig: Rig
+        rig = Rig(handler = { _, _ ->
+            // While the action runs, something else records the same firing.
+            rig.runs.saveIfAbsent(
+                app.dalkak.engine.run.RunRecord("firing-2", "deposit", "2.0.0", "time.at", Instant.now(), Instant.now(), RunStatus.FAILED, emptyList(), false, "x"),
+                null, RunKind.NOT_STARTED,
+            )
+            emptyMap()
+        })
+        rig.macros.save(macroYaml)
+        runBlocking {
+            rig.pipeline.submit(RunRequest("deposit", RunContext(TriggerEvent("time.at"), runId = "firing-2"), null, "2.0.0")).recorded.join()
+        }
+        rig.waitIdle()
+        assertEquals(1, recordCount(rig, "firing-2"))
+        assertEquals(RunKind.NOT_STARTED, rig.summaries().single().kind)
+        assertTrue(rig.journal.list().isEmpty())
+    }
+
+    @Test
+    fun twoThreadsRecordingTheSameFiringMakeOneFile() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        repeat(100) { n ->
+            val id = "race-$n"
+            val results = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+            val start = java.util.concurrent.CountDownLatch(1)
+            val threads = (1..2).map {
+                Thread {
+                    start.await()
+                    results += runBlocking { rig.pipeline.recordSystem("deposit", "2.0.0", "time.at", RunKind.NOT_STARTED, "m", id) }
+                }.also(Thread::start)
+            }
+            start.countDown()
+            threads.forEach(Thread::join)
+            assertEquals(listOf(true, true), results)
+            assertEquals(id, 1, recordCount(rig, id))
+        }
+    }
+
+    @Test
+    fun aRetiredConsumerLeavesTheMapWhenItEnds() {
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        runBlocking { withTimeout(5_000) { started.await() } }
+        rig.pipeline.forget("deposit")
+        assertEquals(1, rig.pipeline.retiredCount())
+        gate.complete(Unit)
+        rig.waitIdle()
+        runBlocking { withTimeout(5_000) { while (rig.pipeline.retiredCount() != 0) delay(10) } }
+    }
+
+    @Test
+    fun submittingAndForgettingAtTheSameTimeKeepsTheWakeLockPaired() {
+        val rig = Rig()
+        rig.macros.save(macroYaml)
+        repeat(300) {
+            val start = java.util.concurrent.CountDownLatch(1)
+            val a = Thread { start.await(); rig.pipeline.submit(rig.request()) }.also(Thread::start)
+            val b = Thread { start.await(); rig.pipeline.forget("deposit") }.also(Thread::start)
+            start.countDown()
+            a.join(); b.join()
+        }
+        rig.waitIdle()
+        assertEquals(rig.acquired.get(), rig.released.get())
     }
 }

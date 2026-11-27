@@ -18,7 +18,7 @@ internal class AndroidClock : Clock {
 
 /**
  * A partial wake lock, so the CPU does not sleep in the middle of a `wait` on a device whose screen is
- * off. Every acquire has a time limit; [CountedWake] lets go when the last run ends.
+ * off. Every acquire has a time limit; [CountedWake] renews it while runs remain and lets go when the last run ends.
  */
 internal class AndroidWakeLock(app: Application) : RawWakeLock {
     private val lock = app.getSystemService(PowerManager::class.java)
@@ -36,6 +36,10 @@ internal class AndroidNotices(private val app: Application) : Notices {
     override fun runRecordLost() = post(RECORD_LOST_ID, R.string.notice_run_record_lost, R.string.notice_run_record_lost_body)
 
     override fun serviceStartFailed() = post(SERVICE_FAILED_ID, R.string.notice_service_start_failed, null)
+
+    override fun scheduleSaveFailed() = post(SCHEDULE_FAILED_ID, R.string.notice_schedule_save_failed, R.string.notice_schedule_save_failed_body)
+
+    override fun ledgerDamaged() = post(LEDGER_DAMAGED_ID, R.string.notice_ledger_damaged, R.string.notice_ledger_damaged_body)
 
     private fun post(id: Int, title: Int, body: Int?) {
         // Without the notification permission nothing can be shown; the status check still tells the story.
@@ -56,5 +60,7 @@ internal class AndroidNotices(private val app: Application) : Notices {
         const val CHANNEL = "notices"
         const val RECORD_LOST_ID = 2001
         const val SERVICE_FAILED_ID = 2002
+        const val SCHEDULE_FAILED_ID = 2003
+        const val LEDGER_DAMAGED_ID = 2004
     }
 }

@@ -96,7 +96,7 @@ class BackgroundService : Service() {
 
     private fun apply(runtime: MacroRuntime) {
         val triggers = runtime.triggers
-        if (!triggers.plan.needsService && runtime.activeRuns == 0) {
+        if (ServiceStopGate.shouldStop({ triggers.plan.needsService || runtime.activeRuns > 0 }, ServiceStatus::set)) {
             stopSelf()
             return
         }

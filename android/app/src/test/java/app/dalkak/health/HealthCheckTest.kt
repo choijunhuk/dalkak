@@ -103,4 +103,12 @@ class HealthCheckTest {
         val report = HealthCheck.evaluate(quiet.copy(needsService = true, serviceRunning = false, systemIssuesLast24h = 1))
         assertEquals(HealthLevel.STOPPED, report.level)
     }
+
+    @Test
+    fun aScheduleThatCouldNotBeSavedAndDamagedLedgerFilesAreAttention() {
+        val report = HealthCheck.evaluate(quiet.copy(scheduleSaveFailed = true, ledgerDamage = 2))
+        assertEquals(HealthLevel.ATTENTION, report.level)
+        assertTrue(report.items.any { it.id == HealthItemId.SCHEDULE_SAVE_FAILED })
+        assertEquals(2, report.items.first { it.id == HealthItemId.LEDGER_DAMAGE }.count)
+    }
 }

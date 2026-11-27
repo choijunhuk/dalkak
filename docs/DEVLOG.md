@@ -312,3 +312,27 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 고친 기존 테스트: `dryRunsAreNotJournaled`는 실행을 막아 둔 동안 일지를 확인한다(드라이런은 액션 핸들러를 부르지 않아 엔진 시작 직전에서 막는다). `forgettingAMacroClearsItsJournalAndItsQueue`는 진행 중 1개와 대기 중 2개를 실제로 넣고 일지가 비는 것, 대기 중인 것이 실행되지 않는 것을 확인한다. 이전 `aSavedTimeBehindAfterARestartIsAMissedRun`은 재부팅 기준 판정 함수를 시험했는데 그 함수가 없어졌으므로 허용 지연 판정 시험(`anAlarmIsLostOnlyAfterItsGraceAndTheGraceDependsOnExactness`)으로 바꿨다.
 - 한계: 새 시나리오 테스트가 "고치기 전 구조에서 실패한다"는 것은 코드로 확인하지 않았다(고치기 전 구조에는 시험이 쓰는 인터페이스가 없어 컴파일되지 않는다). 시나리오 각각이 무엇을 막는지는 테스트 이름과 주석에 적었다.
 - 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 2차 리뷰 반영
+
+병합 차단은 없었다. 지적은 "한 발동에 기록이 둘이 되는 경로" 2건과 참고 사항이었다. 발동 장부 설계(발동 id마다 결과 기록이 정확히 하나)는 그대로 두고 세 겹으로 막았다.
+
+**발동의 정의.** 발동 id를 받은 것만 발동이다. 분당 한도를 넘어 거부된 `intent.received` 방송(`RateLimiter`가 `REFUSED`로 막은 것)은 발동 id를 받기 전에 걸러지므로 "발동마다 기록 하나" 원칙의 바깥이다(창마다 한 번 남기는 "버려짐" 기록은 한도 안내용이지 발동의 기록이 아니다). 삭제된 매크로의 도착 표시도 바깥이다: 기록을 남길 매크로가 없어 표시만 치운다. 이유: 홍수가 기록 보관(매크로당 200건)을 밀어내지 않게 하고, 없는 매크로에 기록을 만들지 않으려는 것이다.
+
+**한 발동에 기록이 둘이 되는 경로 (1, 2)**
+
+- (가) 저장소가 마지막 방어선. `RunStore.saveIfAbsent`(`JsonRunStore`는 객체 동기화 안에서 "이 실행 id의 기록이 없을 때만 저장")가 `SAVED`/`ALREADY_EXISTED`를 돌려준다. 파일 이름에 시작 시각과 상태가 들어가 같은 id도 다른 파일 이름이 될 수 있으므로 존재 판단은 이름 전체가 아니라 id로 한다. 파일 수준에서는 `atomicCreate`(완성된 임시 파일의 하드링크 = 덮어쓰지 않는 한 단계, 링크를 지원하지 않는 파일 시스템에서는 존재 확인 후 이동)가 이미 있는 파일을 덮어쓰지 않는다. `recordSystem`, 실행 결과 기록(`persist`), 중단 복구(`recoverInterrupted`)가 모두 이 연산을 거친다. 이미 기록이 있는 발동의 실행 결과를 쓰려는 경우는 결과를 버리고 경고 로그만 남기며 일지 항목과 도착 표시는 정리한다(기록 둘보다 기록 하나가 원칙이고, 먼저 쓰인 기록이 사용자가 본 사실이다. 이 경로는 (나)가 있어 정상적으로는 가지 않는다).
+- (나) 실행 전 확인. `RunPipeline.runOne`이 `RUNNING` 일지를 쓰기 전에 그 발동 id의 기록이 있는지 본다. 있으면 액션을 실행하지 않고 일지와 도착 표시만 정리한다. (가)만 있으면 "시작하지 못함"이라 기록된 발동이 실제로 실행되는 모순이 남기 때문이다.
+- (다) 원인 제거. `claimOverdue`와 `commitAlarm`이 `inFlight`에 넣는 것을 `ledger.arrive` 앞으로 옮겼고(`add`가 확인과 한 단계), 시작 대조(`reconcileArrivals`)도 표시를 확정하기 전에 `inFlight.add`로 id를 가져온다. 이전에는 표시를 쓴 뒤 `inFlight`에 넣기 전의 틈에 대조가 표시를 읽어 "도착만"으로 확정했다. `settleMark`는 확정하는 표시의 발동 id가 지금 슬롯의 발동 id이면 슬롯도 다음으로 넘기고 알람을 건다(확정된 발동으로 알람을 다시 걸지 않음). 이미 이 프로세스가 맡은 발동 id의 알람이 오면 무시한다.
+- 시험: `aProcessKilledBetweenTheArrivalMarkAndTheSlotLeavesOneNotStartedRecordAndNoRun`(표시만 있고 슬롯은 옛 상태인 디스크에서 새 프로세스를 시작하고 같은 발동 id의 알람을 전달해 기록 하나이고 액션이 실행되지 않음; 슬롯 넘기기를 빼면 실패함을 확인했다), `aStartThatReadsTheMarkBetweenTheMarkAndTheInFlightNoteOfAnAlarmLeavesTheAlarmAlone`과 `aStartThatReadsTheMarkOfAnOverdueClaimLeavesItToTheClaim`(`FiringLedger`의 시험용 틈새 `afterMarkWritten`으로 표시가 쓰인 직후 대조를 끼워 넣음), `twoThreadsRecordingTheSameFiringMakeOneFile`/`twoThreadsSavingTheSameRunIdMakeOneFileEachTime`(두 스레드, 100회), `saveIfAbsentNeverMakesASecondRecordForTheSameRunId`, `atomicCreateDoesNotReplaceAnExistingFile`, `aFiringThatAlreadyHasARecordIsNotRunAndItsJournalEntryGoes`, `aResultForAFiringThatGotARecordMeanwhileIsDroppedAndNeverMakesASecondFile`.
+
+**그 밖에 (3~9)**
+
+- 3 서비스 종료 경합. `ServiceStopGate.shouldStop`: 필요 없다고 보면 서비스 상태를 먼저 "꺼짐"으로 내린 뒤 한 번 더 확인한다. 그 사이에 제출된 실행은 (a) 상태를 내리기 전에 제출되어 두 번째 확인에 보이거나, (b) 상태가 꺼진 것을 보고 갱신이 아니라 시작을 요청한다(`ServiceSupervisor.update`). 제출은 활성 수를 올린 뒤 상태를 읽으므로 둘 중 하나다. 시험: `aServiceThatSeesNoNeedTurnsItsStatusOffThenLooksAgainAndStaysWhenARunCameIn`.
+- 4 디스크 가득. `applyPlan`이 `updateSlots`의 `IOException`을 잡아 로그, `scheduleSaveFailed` 표시, 알림 권한이 있으면 알림 한 번(`Notices.scheduleSaveFailed`, 실패가 이어지는 동안 반복하지 않음)을 하고 보류된 부팅 발동·놓친 알람 기록·서비스 갱신을 계속한다. 상태 점검에 `SCHEDULE_SAVE_FAILED`("일정을 저장하지 못했어요"). 다음에 저장이 되면 해제. 시험: `aFullDiskDuringTheScheduleWriteDoesNotStopTheRestOfTheStartAndIsToldOnce`, `aScheduleThatCouldNotBeSavedAndDamagedLedgerFilesAreAttention`.
+- 5 망가진 장부 파일. 읽지 못하는 도착 표시는 대조 때 지우고(`discardUnreadableMarks`) 로그와 장부 상태(`state.json`의 손상 횟수·시각)에 남긴다. 일정 파일이 망가졌으면 `schedule.broken.json`으로 치워 두고(복사본 하나) 같은 방식으로 센다. 어느 매크로의 발동이었는지 알 수 없으므로 기록은 만들지 못하고, 시스템 알림(`Notices.ledgerDamaged`, 새 손상마다 한 번)과 상태 점검 `LEDGER_DAMAGE`(최근 24시간 개수)로 알린다. 일정은 계획으로 다시 만든다. 이미 걸려 있던 알람이 옛 발동 id로 오면 "시작하지 못함"으로 기록된다. 시험: `anUnreadableMarkIsRemovedAndCountedAndTheUserIsToldOnce`, `aBrokenScheduleFileIsPutAsideCountedAndTheSlotsAreMadeAgain`. 안 한 것: `state.json`이 망가진 경우는 전과 같이 비운 것으로 읽는다(부팅 대기 표시를 잃을 수 있음).
+- 6 끈 매크로의 "놓침". 예정 시각이 끄기 전이었는지 후였는지는 알 수 없다(끈 시각을 어디에도 적지 않는다). 그래서 계획에 없는(끄거나 지운) 매크로의 슬롯은 `claimOverdue`가 놓침으로 확정하지 않고 기록 없이 치운다. 이유: 끈 매크로에 "놓침"이 남는 것이 켠 채 놓친 것을 기록하지 않는 것보다 사용자에게 더 틀린 말이다. 놓친 것으로 보일 때만 놓침이다. 시험: `aMacroTurnedOffBeforeItsAlarmWasOverdueLeavesNoMissedRecord`. 알려진 한계: 켜 둔 채 놓친 뒤 앱이 아직 모르는 사이에 끄면 그 놓침은 기록되지 않는다.
+- 7 `WakeLock`. 엔진은 `wait`의 길이도 한 실행의 시간도 제한하지 않는다(단계 수만 10만으로 제한). 그래서 시간으로 맞는 상한이 없다. `CountedWake`가 10분씩 잡고 5분마다 갱신하며(데몬 타이머), 끊김 없는 한 번의 보유가 6시간을 넘으면 갱신을 멈추고 경고를 남긴다(잠금은 스스로 풀린다). 멈춘 실행이 CPU를 영원히 붙잡지 않게 하는 상한이다. `forget()`과 `submit()` 사이의 짝 어긋남은 `submit`이 `wake.acquire()`를 큐 잠금 안에서 하게 해 없앴다(이전에는 받아들여진 뒤 잠금 밖에서 잡아서 그 사이의 `forget`이 먼저 놓으면 잠금이 영원히 남았다). 시험: `countedWakeRenewsWhileHeldAndStopsRenewingAfterTheCeiling`, `countedWakeDoesNotRenewAfterTheLastHolderLetGo`, `submittingAndForgettingAtTheSameTimeKeepsTheWakeLockPaired`.
+- 8 병합 매니페스트 검사. `verifyMergedManifest<Variant>`를 `playRelease`/`fullRelease`까지 등록했다. 릴리스의 병합 매니페스트는 서명 없이 만들어지므로 조립이 필요 없다. 게이트가 부르는 `test{Play,Full}DebugUnitTest`가 네 변형의 검사 모두에 의존한다. 빌드 시간은 검사 태스크가 매니페스트 병합까지만 돈다. 검사 추가로 늘어난 빌드 시간은 재지 않았다(변경 전 기준 시간이 없다).
+- 9 `retired` 누수. 옛 소비자가 끝나면(`invokeOnCompletion`) 스스로 맵에서 빠진다. 시험: `aRetiredConsumerLeavesTheMapWhenItEnds`.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다.

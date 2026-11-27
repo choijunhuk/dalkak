@@ -1,3 +1,4 @@
+import java.util.concurrent.Callable
 import com.android.build.api.artifact.SingleArtifact
 
 plugins {
@@ -56,7 +57,7 @@ dependencies {
 }
 
 // The merged manifest is what ships. The source manifest test cannot see permissions and components that
-// libraries add, nor `uses-permission-sdk-23`, so this reads the merged file of each debug variant and
+// libraries add, nor `uses-permission-sdk-23`, so this reads the merged file of each variant (debug and release) and
 // compares it with an allow list. A library that adds a permission or an exported component fails the
 // build until it is listed here with its protection and a reason in docs/DEVLOG.md.
 val allowedPermissions = setOf(
@@ -82,7 +83,7 @@ val allowedComponents = mapOf(
 )
 
 androidComponents {
-    onVariants(selector().withBuildType("debug")) { variant ->
+    onVariants { variant ->
         val capitalized = variant.name.replaceFirstChar { it.uppercase() }
         val verify = tasks.register("verifyMergedManifest$capitalized") {
             val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
@@ -133,6 +134,11 @@ androidComponents {
                 }
             }
         }
-        tasks.matching { it.name == "test${capitalized}UnitTest" }.configureEach { dependsOn(verify) }
     }
+}
+
+// The gate runs the debug unit tests, so every variant's check (release ones too: the merged manifest of a
+// release build needs no signing) hangs on them.
+tasks.matching { it.name.matches(Regex("test(Play|Full)DebugUnitTest")) }.configureEach {
+    dependsOn(Callable { tasks.matching { it.name.startsWith("verifyMergedManifest") }.toList() })
 }

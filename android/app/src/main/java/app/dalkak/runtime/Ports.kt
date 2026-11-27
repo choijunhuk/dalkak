@@ -26,6 +26,12 @@ interface ServicePort {
 interface Notices {
     fun runRecordLost()
     fun serviceStartFailed()
+
+    /** The alarm schedule could not be written (disk full): alarms may not run as planned. */
+    fun scheduleSaveFailed()
+
+    /** A damaged ledger file was put aside; firings that waited in it have no record. */
+    fun ledgerDamaged()
 }
 
 interface Clock {
@@ -46,13 +52,50 @@ interface RawWakeLock {
     fun release()
 }
 
-/** Counts holders so the lock is held while any run is in flight and let go when the last one ends. */
-class CountedWake(private val lock: RawWakeLock, private val timeoutMillis: Long) : WakePort {
+/** Calls [task] every [periodMillis] until the returned handle is closed. */
+fun interface Renewer {
+    fun every(periodMillis: Long, task: Runnable): AutoCloseable
+
+    companion object {
+        /** One daemon timer thread, created on first use. */
+        val Timer = object : Renewer {
+            private val timer by lazy { java.util.Timer("dalkak-wake", true) }
+
+            override fun every(periodMillis: Long, task: Runnable): AutoCloseable {
+                val job = object : java.util.TimerTask() {
+                    override fun run() = task.run()
+                }
+                timer.schedule(job, periodMillis, periodMillis)
+                return AutoCloseable { job.cancel() }
+            }
+        }
+    }
+}
+
+/**
+ * Counts holders so the lock is held while any run is in flight and let go when the last one ends.
+ * The raw lock is taken for [timeoutMillis] at a time and taken again every half of it while holders
+ * remain, so a long run keeps the CPU awake. After [ceilingMillis] of one unbroken hold the renewal
+ * stops (the lock then runs out by itself): a run stuck forever must not hold the CPU forever.
+ */
+class CountedWake(
+    private val lock: RawWakeLock,
+    private val timeoutMillis: Long,
+    private val ceilingMillis: Long = 6L * 3_600_000L,
+    private val renewer: Renewer = Renewer.Timer,
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) : WakePort {
     private var holders = 0
+    private var heldSince = 0L
+    private var renewal: AutoCloseable? = null
 
     @Synchronized
     override fun acquire() {
         holders++
+        if (holders == 1) {
+            heldSince = elapsedMillis()
+            renewal = renewer.every(timeoutMillis / 2) { renew() }
+        }
         lock.acquire(timeoutMillis)
     }
 
@@ -60,6 +103,22 @@ class CountedWake(private val lock: RawWakeLock, private val timeoutMillis: Long
     override fun release() {
         if (holders == 0) return
         holders--
-        if (holders == 0) lock.release()
+        if (holders == 0) {
+            renewal?.close()
+            renewal = null
+            lock.release()
+        }
+    }
+
+    @Synchronized
+    private fun renew() {
+        if (holders == 0) return
+        if (elapsedMillis() - heldSince > ceilingMillis) {
+            renewal?.close()
+            renewal = null
+            java.util.logging.Logger.getLogger(CountedWake::class.java.name).warning("실행이 너무 오래 이어져 CPU 잠금 갱신을 멈춥니다.")
+            return
+        }
+        lock.acquire(timeoutMillis)
     }
 }

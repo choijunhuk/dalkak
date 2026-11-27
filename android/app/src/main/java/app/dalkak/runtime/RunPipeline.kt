@@ -11,6 +11,7 @@ import app.dalkak.store.LoadResult
 import app.dalkak.store.MacroStore
 import app.dalkak.store.RunKind
 import app.dalkak.store.RunStore
+import app.dalkak.store.SaveResult
 import app.dalkak.store.StoredMacro
 import app.dalkak.withoutHttpRequestPayloads
 import java.io.IOException
@@ -126,6 +127,8 @@ class RunPipeline(
 
     fun activeRuns(): Int = synchronized(lock) { activeTotal }
 
+    internal fun retiredCount(): Int = synchronized(lock) { retired.size }
+
     fun submit(request: RunRequest): Submission {
         val id = request.macroId
         val task = Task(request)
@@ -138,6 +141,8 @@ class RunPipeline(
                 queue.tasks.addLast(task)
                 activeTotal++
                 count = activeTotal
+                // Inside the lock: a forget() between "accepted" and acquire would release before this acquire and leave the lock held.
+                wake.acquire()
                 if (queue.consumer == null) queue.consumer = scope.launch(io) { consume(id, queue) }
                 true
             }
@@ -157,7 +162,6 @@ class RunPipeline(
             }
             return Submission(false, recorded)
         }
-        wake.acquire()
         onActivity(count)
         scope.launch(io) {
             try {
@@ -208,6 +212,13 @@ class RunPipeline(
     private suspend fun runOne(task: Task, queue: MacroQueue) {
         val request = task.request
         val id = request.macroId
+        if (!request.dryRun && hasRecord(id, request.context.runId)) {
+            // The firing already has its final record (for example "not started"): running now would contradict it.
+            LOGGER.warning("이미 기록이 있는 발동이라 실행하지 않습니다: $id ${request.context.runId}")
+            runCatching { journal.finish(request.context.runId) }
+            onSettled(request.context.runId)
+            return
+        }
         val macro = request.macro ?: when (val result = macros.loadResult(id)) {
             is LoadResult.Loaded -> result.macro
             is LoadResult.Broken -> {
@@ -252,8 +263,9 @@ class RunPipeline(
     private suspend fun persist(task: Task, queue: MacroQueue, record: RunRecord, macro: StoredMacro) {
         val request = task.request
         val live = synchronized(lock) { !queue.forgotten }
+        var stored = SaveResult.SAVED
         try {
-            if (live) runs.save(record.withoutHttpRequestPayloads(), hashOf(macro.yaml), RunKind.NORMAL)
+            if (live) stored = runs.saveIfAbsent(record.withoutHttpRequestPayloads(), hashOf(macro.yaml), RunKind.NORMAL)
         } catch (failure: IOException) {
             // The journal entry stays, so the next start still says this run did not finish cleanly.
             LOGGER.warning("실행 기록을 저장하지 못했습니다: ${request.macroId}: ${failure.message}")
@@ -270,6 +282,11 @@ class RunPipeline(
             }
         }
         onSettled(record.id)
+        if (stored == SaveResult.ALREADY_EXISTED) {
+            // The firing already has a record; a second one would break "one record per firing". The result is dropped.
+            LOGGER.warning("이미 기록이 있어 실행 결과를 버립니다: ${request.macroId} ${record.id}")
+            return
+        }
         if (live) onRecorded(request.macroId, request.trigger.typeId)
     }
 
@@ -310,16 +327,11 @@ class RunPipeline(
         message: String,
         runId: String = java.util.UUID.randomUUID().toString(),
     ): Boolean {
-        val exists = try {
-            runs.load(macroId, runId) != null
-        } catch (failure: IllegalArgumentException) {
-            false
-        }
-        if (!exists) {
+        run {
             val now = clock()
             val record = RunRecord(runId, macroId, version ?: "?", triggerType, now, now, RunStatus.FAILED, emptyList(), false, message)
-            try {
-                withContext(NonCancellable) { runs.save(record, null, kind) }
+            val result = try {
+                withContext(NonCancellable) { runs.saveIfAbsent(record, null, kind) }
             } catch (failure: IOException) {
                 LOGGER.warning("실행 기록을 저장하지 못했습니다: $macroId: ${failure.message}")
                 onWriteFailed()
@@ -328,10 +340,16 @@ class RunPipeline(
                 LOGGER.warning("실행 기록을 저장하지 못했습니다: $macroId")
                 return false
             }
-            onRecorded(macroId, triggerType)
+            if (result == SaveResult.SAVED) onRecorded(macroId, triggerType)
         }
         onSettled(runId)
         return true
+    }
+
+    private fun hasRecord(macroId: String, runId: String): Boolean = try {
+        runs.has(macroId, runId)
+    } catch (failure: IllegalArgumentException) {
+        false
     }
 
     private fun journalWrite(request: RunRequest, stage: RunJournal.Stage, macro: StoredMacro? = request.macro): Boolean {
@@ -359,6 +377,7 @@ class RunPipeline(
     fun forget(macroId: String) {
         var dropped = emptyList<Task>()
         var activity = 0
+        var retiredJob: Job? = null
         synchronized(lock) {
             val queue = queues.remove(macroId) ?: return@synchronized
             queue.forgotten = true
@@ -367,8 +386,12 @@ class RunPipeline(
             queue.tasks.clear()
             queue.count -= dropped.size
             activeTotal -= dropped.size
-            queue.consumer?.let { retired[macroId] = it }
+            queue.consumer?.let { retired[macroId] = it; retiredJob = it }
             activity = activeTotal
+        }
+        // After the lock: a consumer that is already finished runs this at once and removes itself.
+        retiredJob?.invokeOnCompletion {
+            synchronized(lock) { if (retired[macroId] === retiredJob) retired.remove(macroId) }
         }
         dropped.forEach {
             wake.release()
@@ -388,9 +411,9 @@ class RunPipeline(
         for (entry in journal.list()) {
             try {
                 val gone = liveMacroIds != null && entry.macroId !in liveMacroIds
-                if (!gone && runs.load(entry.macroId, entry.runId) == null) {
+                if (!gone) {
                     val now = clock()
-                    runs.save(
+                    val result = runs.saveIfAbsent(
                         RunRecord(
                             entry.runId, entry.macroId, entry.macroVersion, entry.triggerType, entry.acceptedAt, now,
                             RunStatus.FAILED, emptyList(), false,
@@ -398,7 +421,7 @@ class RunPipeline(
                         ),
                         entry.yamlHash, RunKind.INTERRUPTED,
                     )
-                    recovered += entry.macroId
+                    if (result == SaveResult.SAVED) recovered += entry.macroId
                 }
                 journal.finish(entry.runId)
                 onSettled(entry.runId)

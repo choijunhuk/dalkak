@@ -213,6 +213,59 @@ class RunStoreTest {
         }
     }
 
+    @Test
+    fun saveIfAbsentNeverMakesASecondRecordForTheSameRunId() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(record("run-1", 1), null, RunKind.NOT_STARTED))
+            // A later start time and another status would be another file name: the id decides.
+            val later = record("run-1", 5).copy(status = RunStatus.FAILED)
+            assertEquals(SaveResult.ALREADY_EXISTED, store.saveIfAbsent(later, null, RunKind.NORMAL))
+            assertTrue(store.has("sample", "run-1"))
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith("run-1.json") && !f.name.endsWith(".summary.json") }!!.size)
+            assertEquals(RunKind.NOT_STARTED, store.load("sample", "run-1")!!.kind)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoThreadsSavingTheSameRunIdMakeOneFileEachTime() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            repeat(100) { n ->
+                val id = "race-$n"
+                val results = java.util.Collections.synchronizedList(mutableListOf<SaveResult>())
+                val start = java.util.concurrent.CountDownLatch(1)
+                val threads = (1..2).map { who ->
+                    Thread { start.await(); results += store.saveIfAbsent(record(id, 10 + who), null, RunKind.NORMAL) }.also(Thread::start)
+                }
+                start.countDown()
+                threads.forEach(Thread::join)
+                assertEquals(1, results.count { it == SaveResult.SAVED })
+                assertEquals(id, 1, root.resolve("sample").listFiles { f -> f.name.endsWith("-$id.json") }!!.size)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicCreateDoesNotReplaceAnExistingFile() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val file = root.resolve("a.json")
+            assertTrue(atomicCreate(file, "first"))
+            assertFalse(atomicCreate(file, "second"))
+            assertEquals("first", file.readText())
+            assertEquals(listOf("a.json"), root.list()!!.toList())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun record(id: String, second: Int) = RunRecord(
         id = id, macroId = "sample", macroVersion = "1.0.0", triggerType = "manual",
         startedAt = Instant.ofEpochSecond(second.toLong()),

@@ -9,7 +9,7 @@ enum class HealthLevel { OK, ATTENTION, STOPPED }
 
 enum class HealthItemId {
     SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
-    INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES,
+    INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE,
 }
 
 /** What the button of an item does. Items that are fine have none. */
@@ -56,6 +56,10 @@ data class HealthInput(
     val unreadableFiles: Int,
     /** A file that cannot run. */
     val firstUnreadableId: String? = null,
+    /** The alarm schedule could not be written the last time it was changed. */
+    val scheduleSaveFailed: Boolean = false,
+    /** Damaged ledger files put aside in the last 24 hours. */
+    val ledgerDamage: Int = 0,
 )
 
 object HealthCheck {
@@ -101,6 +105,8 @@ object HealthCheck {
                         input.firstUnreadableId,
                     ))
             }
+            if (input.scheduleSaveFailed) add(HealthItem(HealthItemId.SCHEDULE_SAVE_FAILED, HealthLevel.ATTENTION))
+            if (input.ledgerDamage > 0) add(HealthItem(HealthItemId.LEDGER_DAMAGE, HealthLevel.ATTENTION, input.ledgerDamage))
             // Shown even when nothing is wrong: "no interrupted runs" is the fact the user wants to see.
             add(
                 if (input.systemIssuesLast24h > 0) {

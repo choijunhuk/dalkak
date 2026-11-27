@@ -356,6 +356,8 @@ class MacroRuntime(private val app: Application) {
                 firstProblemMacroId = current.problems.firstOrNull()?.macroId,
                 unreadableFiles = snapshot.broken.size,
                 firstUnreadableId = snapshot.broken.firstOrNull()?.id,
+                scheduleSaveFailed = triggers.scheduleSaveFailed,
+                ledgerDamage = triggers.ledgerDamageLast24h(),
             ),
         )
     }
@@ -386,7 +388,7 @@ class MacroRuntime(private val app: Application) {
     companion object {
         private const val REVIEWED_FAILURES = "reviewed_failures"
         private const val INTENT_TRIGGERS = "intent_triggers_enabled"
-        private const val WAKE_LIMIT_MILLIS = 30L * 60_000L
+        private const val WAKE_LIMIT_MILLIS = 10L * 60_000L
     }
 }
 

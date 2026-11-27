@@ -100,12 +100,22 @@ class TriggerRuntimeTest {
     private class FakeNotices : Notices {
         val lost = AtomicInteger()
         val serviceFailed = AtomicInteger()
+        val scheduleFailed = AtomicInteger()
+        val ledgerDamaged = AtomicInteger()
         override fun runRecordLost() {
             lost.incrementAndGet()
         }
 
         override fun serviceStartFailed() {
             serviceFailed.incrementAndGet()
+        }
+
+        override fun scheduleSaveFailed() {
+            scheduleFailed.incrementAndGet()
+        }
+
+        override fun ledgerDamaged() {
+            ledgerDamaged.incrementAndGet()
         }
     }
 
@@ -144,7 +154,9 @@ class TriggerRuntimeTest {
         val macros = MacroStore(File(dir, "macros"))
         val runs = JsonRunStore(File(dir, "runs"))
         val journal = RunJournal(File(dir, "journal"))
-        val ledger = FiringLedger(File(dir, "ledger"))
+        /** Runs right after an arrival mark is on disk, before the slot moves. */
+        var markHook: () -> Unit = {}
+        val ledger = FiringLedger(File(dir, "ledger")) { markHook() }
         val alarms = FakeAlarms()
         val service = FakeService()
         val notices = FakeNotices()
@@ -809,5 +821,227 @@ class TriggerRuntimeTest {
         assertTrue(second.alarms.cancels.isEmpty())
         assertNotNull(second.ledger.slots()["alarm#0"])
         assertNull(second.alarms.sets.firstOrNull())
+    }
+
+    // ---- M3a second review: one record per firing ----
+
+    private fun countingHandler(ran: AtomicInteger) = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }
+
+    @Test
+    fun aProcessKilledBetweenTheArrivalMarkAndTheSlotLeavesOneNotStartedRecordAndNoRun() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        // The mark reached the disk; the slot still names the same firing.
+        clock.wallMillis = dueToday + 1_000
+        first.ledger.arrive(app.dalkak.triggers.Arrival(slot.firingId, "alarm", "1.0.0", "time.at", slot.revision, clock.wallMillis))
+
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        // The firing is settled as "not started" and its slot moved on, so no alarm is set again for it.
+        assertEquals(dueTomorrow, second.ledger.slots().values.single().dueMillis)
+        assertTrue(second.alarms.sets.none { it.firingId == slot.firingId })
+        // The old alarm is delivered anyway (it survived the process).
+        deliver(second, slot)
+        second.idle()
+        val only = second.records("alarm").single()
+        assertEquals(slot.firingId, only.id)
+        assertEquals(RunKind.NOT_STARTED, only.kind)
+        assertEquals(0, ran.get())
+        assertTrue(second.ledger.marks().isEmpty())
+        // And a record that says "not started" is never followed by a run, however the alarm comes again.
+        deliver(second, slot)
+        second.idle()
+        assertEquals(1, second.records("alarm").size)
+        assertEquals(0, ran.get())
+    }
+
+    @Test
+    fun aStartThatReadsTheMarkBetweenTheMarkAndTheInFlightNoteOfAnAlarmLeavesTheAlarmAlone() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.macros.listAll()
+        // The start's reconcile runs exactly while the alarm's mark is on disk and the commit is not finished.
+        second.markHook = { runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) } }
+        val ticket = second.triggers.commitAlarm(firing(slot))!!
+        second.markHook = {}
+        assertTrue(second.records("alarm").isEmpty())
+        second.start()
+        second.triggers.dispatchAlarm(ticket) { }
+        second.waitUntil("record") { second.records("alarm").isNotEmpty() }
+        second.idle()
+        assertEquals(listOf(RunKind.NORMAL), second.records("alarm").map { it.kind })
+        assertEquals(1, ran.get())
+    }
+
+    @Test
+    fun aStartThatReadsTheMarkOfAnOverdueClaimLeavesItToTheClaim() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        clock.wallMillis = Instant.parse("2026-11-27T10:00:00Z").toEpochMilli()
+        val second = Process(dir, clock)
+        second.markHook = { runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) } }
+        second.start()
+        second.markHook = {}
+        assertEquals(listOf(RunKind.MISSED), second.records("alarm").map { it.kind })
+        assertTrue(second.ledger.marks().isEmpty())
+    }
+
+    @Test
+    fun aMacroTurnedOffBeforeItsAlarmWasOverdueLeavesNoMissedRecord() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        // The user turns it off; the app is not running, so nothing sees the switch.
+        first.macros.save(alarmYaml().replace("name: alarm", "name: alarm\nenabled: false"), "alarm")
+        clock.wallMillis = Instant.parse("2026-11-27T10:00:00Z").toEpochMilli()
+        val second = Process(dir, clock)
+        second.start()
+        assertTrue(second.records("alarm").isEmpty())
+        assertTrue(second.ledger.slots().isEmpty())
+        assertTrue(second.ledger.marks().isEmpty())
+        assertTrue("alarm#0" in second.alarms.cancels)
+    }
+
+    // ---- disk and ledger files ----
+
+    @Test
+    fun aFullDiskDuringTheScheduleWriteDoesNotStopTheRestOfTheStartAndIsToldOnce() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val process = Process(dir, clock)
+        process.macros.save(alarmYaml())
+        process.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        process.ledger.rememberBootIfUnknown(7)
+        assertTrue(process.triggers.noteBootBroadcast(8))
+        File(dir, "ledger").setWritable(false)
+        process.start()
+        process.idle()
+        // The pending boot still ran and the service was asked for.
+        assertEquals(1, process.records("pc").size)
+        assertTrue(process.service.starts.get() >= 1)
+        assertTrue(process.triggers.scheduleSaveFailed)
+        assertEquals(1, process.notices.scheduleFailed.get())
+        runBlocking { process.triggers.applyPlan() }
+        assertEquals(1, process.notices.scheduleFailed.get())
+        // Space is back: the next application writes the schedule and clears the state.
+        File(dir, "ledger").setWritable(true)
+        runBlocking { process.triggers.applyPlan() }
+        assertFalse(process.triggers.scheduleSaveFailed)
+        assertNotNull(process.ledger.slots()["alarm#0"])
+    }
+
+    @Test
+    fun anUnreadableMarkIsRemovedAndCountedAndTheUserIsToldOnce() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val process = Process(dir, clock)
+        process.macros.save(alarmYaml())
+        File(dir, "ledger/arrived/broken.json").writeText("{ not json")
+        process.start()
+        assertFalse(File(dir, "ledger/arrived/broken.json").exists())
+        assertEquals(1, process.triggers.ledgerDamageLast24h())
+        assertEquals(1, process.notices.ledgerDamaged.get())
+        // A later start finds nothing more and does not tell again.
+        val again = Process(dir, clock)
+        again.start()
+        assertEquals(0, again.notices.ledgerDamaged.get())
+    }
+
+    @Test
+    fun aBrokenScheduleFileIsPutAsideCountedAndTheSlotsAreMadeAgain() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        File(dir, "ledger/schedule.json").writeText("[ nope")
+        val second = Process(dir, clock)
+        second.start()
+        assertTrue(File(dir, "ledger/schedule.broken.json").isFile)
+        assertEquals(1, second.triggers.ledgerDamageLast24h())
+        assertEquals(1, second.notices.ledgerDamaged.get())
+        assertEquals(dueToday, second.ledger.slots().values.single().dueMillis)
+    }
+
+    // ---- wake lock and service ----
+
+    @Test
+    fun countedWakeRenewsWhileHeldAndStopsRenewingAfterTheCeiling() {
+        val locks = mutableListOf<String>()
+        var renewTask: Runnable? = null
+        var closed = false
+        var now = 0L
+        val wake = CountedWake(
+            object : RawWakeLock {
+                override fun acquire(timeoutMillis: Long) { locks += "acquire" }
+                override fun release() { locks += "release" }
+            },
+            timeoutMillis = 1_000, ceilingMillis = 5_000,
+            renewer = Renewer { period, task -> assertEquals(500L, period); renewTask = task; AutoCloseable { closed = true } },
+            elapsedMillis = { now },
+        )
+        wake.acquire()
+        now = 2_000; renewTask!!.run(); now = 4_000; renewTask!!.run()
+        assertEquals(3, locks.count { it == "acquire" })
+        // Past the ceiling the lock is no longer renewed (it runs out by itself).
+        now = 6_000; renewTask!!.run()
+        assertEquals(3, locks.count { it == "acquire" })
+        assertTrue(closed)
+        wake.release()
+        assertEquals("release", locks.last())
+    }
+
+    @Test
+    fun countedWakeDoesNotRenewAfterTheLastHolderLetGo() {
+        val locks = mutableListOf<String>()
+        var renewTask: Runnable? = null
+        val wake = CountedWake(
+            object : RawWakeLock {
+                override fun acquire(timeoutMillis: Long) { locks += "acquire" }
+                override fun release() { locks += "release" }
+            },
+            1_000, renewer = Renewer { _, task -> renewTask = task; AutoCloseable { } },
+        )
+        wake.acquire(); wake.release()
+        renewTask!!.run()
+        assertEquals(listOf("acquire", "release"), locks)
+    }
+
+    @Test
+    fun aServiceThatSeesNoNeedTurnsItsStatusOffThenLooksAgainAndStaysWhenARunCameIn() {
+        val statuses = mutableListOf<Boolean>()
+        var active = false
+        // A run is submitted right when the status goes off.
+        val stop = app.dalkak.service.ServiceStopGate.shouldStop({ active }) { running ->
+            statuses += running
+            if (!running) active = true
+        }
+        assertFalse(stop)
+        assertEquals(listOf(false, true), statuses)
+        // With no run it stops and the status stays off, so a later submission asks for a start.
+        statuses.clear()
+        assertTrue(app.dalkak.service.ServiceStopGate.shouldStop({ false }) { statuses += it })
+        assertEquals(listOf(false), statuses)
+        val running = MutableStateFlow(false)
+        val fake = FakeService()
+        ServiceSupervisor(fake, FakeNotices(), running).update(true)
+        assertEquals(1, fake.starts.get())
     }
 }

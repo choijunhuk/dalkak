@@ -78,7 +78,11 @@ data class ArriveResult(val written: Boolean, val next: AlarmSlot?)
  * (what arrived and has no final record yet). Reads and writes are atomic file replacements, so a
  * process that dies leaves either the old or the new content. Nothing here needs Android.
  */
-class FiringLedger(private val directory: File) {
+class FiringLedger(
+    private val directory: File,
+    /** Test seam: runs right after an arrival mark is on disk, before the slot is moved. */
+    private val afterMarkWritten: () -> Unit = {},
+) {
     private val marksDirectory = File(directory, "arrived")
     private val scheduleFile = File(directory, "schedule.json")
     private val stateFile = File(directory, "state.json")
@@ -122,6 +126,7 @@ class FiringLedger(private val directory: File) {
             put("arrivedAt", arrival.arrivedAtMillis)
             put("missed", arrival.missed)
         }.toString())
+        afterMarkWritten()
         if (advance == null) return ArriveResult(true, null)
         val slots = readSlots().toMutableMap()
         val current = slots.values.firstOrNull { it.firingId == arrival.firingId } ?: return ArriveResult(true, null)
@@ -150,6 +155,32 @@ class FiringLedger(private val directory: File) {
             }
         }
         .sortedBy { it.arrivedAtMillis }
+
+    /**
+     * Removes mark files that cannot be read (or whose name is not their firing id): they can never be
+     * settled, so they would stay forever. Returns how many were removed; each is logged and counted
+     * as ledger damage. The macro they belonged to is not known.
+     */
+    @Synchronized
+    fun discardUnreadableMarks(): Int {
+        var removed = 0
+        for (file in marksDirectory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()) {
+            val readable = try {
+                val json = JSONObject(file.readText(Charsets.UTF_8))
+                json.getString("macroId"); json.getLong("arrivedAt")
+                file.name == "${json.getString("firingId")}.json"
+            } catch (failure: Exception) {
+                false
+            }
+            if (readable) continue
+            if (file.delete()) {
+                LOGGER.warning("읽을 수 없는 도착 표시를 치웠습니다: ${file.name}")
+                noteDamage()
+                removed++
+            } else LOGGER.warning("읽을 수 없는 도착 표시를 치우지 못했습니다: ${file.name}")
+        }
+        return removed
+    }
 
     /** The arrival mark goes away once the firing has its final record. */
     @Synchronized
@@ -197,6 +228,41 @@ class FiringLedger(private val directory: File) {
         atomicWrite(stateFile, state.toString())
     }
 
+    // ---- damage -------------------------------------------------------------------------------
+
+    /** How many damaged ledger files were put aside at or after [sinceMillis] (the count is kept with the time of the last one). */
+    @Synchronized
+    fun damageSince(sinceMillis: Long): Int = readState().let { if (it.optLong("damageAt", 0L) >= sinceMillis) it.optInt("damageCount", 0) else 0 }
+
+    /** True once per new damage: the caller tells the user. */
+    @Synchronized
+    fun takeDamageNotice(): Boolean {
+        val state = readState()
+        if (!state.optBoolean("damageNotice", false)) return false
+        state.remove("damageNotice")
+        return try {
+            atomicWrite(stateFile, state.toString())
+            true
+        } catch (failure: IOException) {
+            false
+        }
+    }
+
+    private fun noteDamage() {
+        try {
+            val state = readState()
+            val last = state.optLong("damageAt", 0L)
+            // A new burst starts a new count; the count is the damage of the last 24 hours.
+            val now = System.currentTimeMillis()
+            state.put("damageCount", if (now - last > DAY_MILLIS) 1 else state.optInt("damageCount", 0) + 1)
+            state.put("damageAt", now)
+            state.put("damageNotice", true)
+            atomicWrite(stateFile, state.toString())
+        } catch (failure: IOException) {
+            LOGGER.warning("장부 손상을 적지 못했습니다.")
+        }
+    }
+
     // ---- files --------------------------------------------------------------------------------
 
     private fun readState(): JSONObject = try {
@@ -218,8 +284,18 @@ class FiringLedger(private val directory: File) {
                 )
             }.associateBy { it.key }
         } catch (failure: Exception) {
-            // A broken schedule is not trusted and not deleted; the next write replaces it. The plan builds it again.
-            LOGGER.warning("알람 일정을 읽을 수 없습니다.")
+            // A broken schedule is not trusted. It is put aside (kept for a look, one copy) and counted as damage;
+            // the plan builds the slots again. Firings that were waiting in it cannot be named, so the user is told in general.
+            LOGGER.warning("알람 일정을 읽을 수 없어 따로 치워 둡니다.")
+            try {
+                java.nio.file.Files.move(
+                    scheduleFile.toPath(), File(directory, "schedule.broken.json").toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (moveFailure: IOException) {
+                LOGGER.warning("망가진 알람 일정을 치우지 못했습니다.")
+            }
+            noteDamage()
             emptyMap()
         }
     }
@@ -253,5 +329,6 @@ class FiringLedger(private val directory: File) {
     private companion object {
         val LOGGER: Logger = Logger.getLogger(FiringLedger::class.java.name)
         val ID = Regex("[A-Za-z0-9-]+")
+        const val DAY_MILLIS = 24L * 3600_000L
     }
 }
