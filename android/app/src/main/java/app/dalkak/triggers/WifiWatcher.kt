@@ -45,39 +45,70 @@ class WifiWatcher(
     private var pending: AutoCloseable? = null
     private var registration: AutoCloseable? = null
 
-    @Synchronized
+    /** True from the registration until the baseline is set: reports that come in that time wait in [early]. */
+    private var starting = false
+    private val early = ArrayList<Pair<Long, Boolean>>()
+
     fun start() {
-        // Taken before registering: what is already connected is in the set when its first report arrives.
-        networks += port.current()
-        announced = networks.isNotEmpty()
-        registration = port.watch(this)
+        val event = synchronized(this) {
+            // Registered first, so a change after the baseline is read cannot fall between the two (a network that
+            // went away in that gap would stay in the set for good, as Android never reports it lost). What
+            // Android reports at once for networks already there waits until the baseline is set, and the baseline
+            // is the state read after registering: those reports are then no connection.
+            starting = true
+            registration = port.watch(this)
+            networks.clear()
+            networks += port.current()
+            announced = networks.isNotEmpty()
+            starting = false
+            early.map { (id, up) -> if (up) connect(id) else { drop(id); null } }.also { early.clear() }.filterNotNull().lastOrNull()
+        }
+        event?.let(onEvent)
     }
 
-    @Synchronized
+    // The event is handed on after the lock is let go: the macro start behind it writes the ledger to disk, and
+    // close() (the service's teardown, on the main thread) must not wait for that.
     override fun available(id: Long) {
-        networks += id
-        pending?.close()
-        pending = null
-        if (!announced) {
-            announced = true
-            onEvent(WifiEvent.CONNECTED)
+        val event = synchronized(this) { if (starting) { early += id to true; null } else connect(id) }
+        event?.let(onEvent)
+    }
+
+    override fun lost(id: Long) {
+        synchronized(this) {
+            if (starting) {
+                early += id to false
+            } else {
+                drop(id)
+            }
         }
     }
 
-    @Synchronized
-    override fun lost(id: Long) {
+    private fun connect(id: Long): WifiEvent? {
+        networks += id
+        pending?.close()
+        pending = null
+        if (announced) return null
+        announced = true
+        return WifiEvent.CONNECTED
+    }
+
+    private fun drop(id: Long) {
         networks -= id
         if (networks.isEmpty() && announced && pending == null) pending = delay.after(graceMillis, ::settle)
     }
 
-    @Synchronized
     private fun settle() {
-        pending = null
-        // Checked again: a network that came back in the meantime cancelled this, but a task already running cannot be cancelled.
-        if (networks.isEmpty() && announced) {
-            announced = false
-            onEvent(WifiEvent.DISCONNECTED)
+        val event = synchronized(this) {
+            pending = null
+            // Checked again: a network that came back in the meantime cancelled this, but a task already running cannot be cancelled.
+            if (networks.isEmpty() && announced) {
+                announced = false
+                WifiEvent.DISCONNECTED
+            } else {
+                null
+            }
         }
+        event?.let(onEvent)
     }
 
     @Synchronized

@@ -52,6 +52,18 @@ class NotificationTriggersTest {
     }
 
     @Test
+    fun aKeywordOnlyInTheExpandedBodyOrOnlyInThePlainLineStillMatches() {
+        val spec = { word: String -> TriggerSpec.NotificationReceived("", word) }
+        // An inbox style: the expanded body holds the lines, the plain line only the last one.
+        val inbox = info(text = "a\n입금 3,000원\nb", title = "메일").copy(shortText = "b")
+        assertTrue(NotificationRules.matches(spec("입금"), inbox))
+        assertTrue(NotificationRules.matches(spec("b"), inbox))
+        // A big text that leaves out what the plain line says.
+        assertTrue(NotificationRules.matches(spec("요약"), info(text = "긴 내용").copy(shortText = "요약 줄")))
+        assertFalse(NotificationRules.matches(spec("없음"), inbox))
+    }
+
+    @Test
     fun bothFiltersMustHold() {
         val spec = TriggerSpec.NotificationReceived("com.bank", "입금")
         assertTrue(NotificationRules.matches(spec, info()))
@@ -91,6 +103,29 @@ class NotificationTriggersTest {
         assertTrue(seen.isNew(info()))
         seen.forget("k1")
         assertTrue(seen.isNew(info()))
+    }
+
+    @Test
+    fun aNotificationNotedAsShowingIsARepeatWhenPostedAgainButAChangeIsNew() {
+        val seen = NotificationDedupe()
+        seen.remember(info())
+        assertFalse(seen.isNew(info()))
+        assertTrue(seen.isNew(info(text = "다른 내용")))
+    }
+
+    @Test
+    fun aKeyIsNotForgottenByUseOnlyByRemovalOrByTheCapacity() {
+        val seen = NotificationDedupe(capacity = 3)
+        seen.isNew(info(key = "a"))
+        seen.isNew(info(key = "b"))
+        // Looking at "a" again (a repeat) does not keep it ahead of newer keys, and nothing else removes it.
+        assertFalse(seen.isNew(info(key = "a")))
+        seen.isNew(info(key = "c"))
+        assertFalse(seen.isNew(info(key = "a")))
+        assertFalse(seen.isNew(info(key = "b")))
+        // Past the capacity the oldest goes first.
+        seen.isNew(info(key = "d"))
+        assertTrue(seen.isNew(info(key = "a")))
     }
 
     @Test

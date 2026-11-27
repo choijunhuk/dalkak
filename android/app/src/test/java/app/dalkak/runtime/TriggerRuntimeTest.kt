@@ -944,6 +944,59 @@ class TriggerRuntimeTest {
     }
 
     @Test
+    fun aNotificationShowingWhenTheListenerBindsIsNotRunAgainWhenPostedAgainWithTheSameContent() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("any", "[{ notification.received: {} }]"))
+        first.start()
+        // The process died; a new one is started by the listener binding and finds the notification still showing.
+        val ran = AtomicInteger()
+        val second = device.process(handler = countingHandler(ran))
+        second.start()
+        second.triggers.notificationsShowing(listOf(notification(text = "one")))
+        receive(second, notification(text = "one"))
+        second.idle()
+        assertEquals(0, ran.get())
+        receive(second, notification(text = "two"))
+        second.waitUntil("the changed one ran") { ran.get() == 1 }
+        second.idle()
+    }
+
+    @Test
+    fun aMacroWithTheSameWifiTriggerTwiceRunsOncePerChange() {
+        val ran = AtomicInteger()
+        val process = Device().process(handler = countingHandler(ran))
+        process.macros.save(yaml("twice", "[{ wifi.connected: {} }, { wifi.connected: {} }]"))
+        process.start()
+        assertEquals(2, process.triggers.plan.registrations.size)
+        process.triggers.fireAll({ it == TriggerSpec.WifiConnected }) { TriggerEvents.wifi(TriggerSpec.WifiConnected, Instant.EPOCH) }
+        process.idle()
+        assertEquals(1, ran.get())
+        assertEquals(1, process.records("twice").size)
+    }
+
+    @Test
+    fun theNotificationQueueIsBoundedKeepsTheFirstAndRefusesTheRest() {
+        val device = Device()
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val process = device.process(maxPending = 100, handler = ActionHandler { _, parameters -> seen += parameters.getValue("title") as String; emptyMap() })
+        process.macros.save(yaml("any", "[{ notification.received: {} }]", title = "{{trigger.text}}"))
+        // Not started: the notifications wait for the plan.
+        val limit = TriggerRuntime.NOTIFICATION_QUEUE_LIMIT
+        val jobs = (0 until limit + 10).map { n -> process.triggers.receiveNotification(notification(key = "k$n", text = "m$n")) }
+        assertEquals(limit, jobs.count { it != null })
+        assertTrue(jobs.take(limit).all { it != null } && jobs.drop(limit).all { it == null })
+        process.start()
+        runBlocking { withTimeout(10_000) { jobs.filterNotNull().forEach { it.join() } } }
+        process.idle()
+        // The macro's own limit lets the first twenty to come through (the queue hands them over in order; the runs
+        // themselves may overlap, so only which ones ran is checked).
+        assertEquals((0 until TriggerRuntime.NOTIFICATION_LIMIT).map { "m$it" }.toSet(), seen.toSet())
+        // Room again once the queue has drained; a refused one was not counted as seen.
+        assertNotNull(process.triggers.receiveNotification(notification(key = "k$limit", text = "m$limit")))
+    }
+
+    @Test
     fun oneNotificationStartsEveryMatchingMacroInOneLedgerWrite() {
         val device = Device()
         val process = device.process()

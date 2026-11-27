@@ -134,6 +134,22 @@ androidComponents {
                     }
                 }
                 (componentsAllowed.keys - seen).forEach { problems += "allowed component missing: $it" }
+                // The system binds the listener only with this permission and this action; losing either silently ends notification triggers.
+                val services = document.getElementsByTagName("service")
+                val listener = (0 until services.length).map { services.item(it) as org.w3c.dom.Element }
+                    .firstOrNull { attr(it, "name") == "app.dalkak.triggers.DalkakNotificationListener" }
+                if (listener == null) {
+                    problems += "notification listener service missing from the merged manifest"
+                } else {
+                    if (attr(listener, "permission") != "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE") {
+                        problems += "notification listener without android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+                    }
+                    val actions = listener.getElementsByTagName("action")
+                    val hasAction = (0 until actions.length).any {
+                        attr(actions.item(it) as org.w3c.dom.Element, "name") == "android.service.notification.NotificationListenerService"
+                    }
+                    if (!hasAction) problems += "notification listener without the NotificationListenerService intent filter action"
+                }
                 if (problems.isNotEmpty()) {
                     throw GradleException("Merged manifest of $capitalized differs from the allow list in app/build.gradle.kts:\n" + problems.joinToString("\n") { "  - $it" })
                 }

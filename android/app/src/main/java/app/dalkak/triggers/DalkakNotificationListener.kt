@@ -25,6 +25,26 @@ class DalkakNotificationListener : NotificationListenerService() {
         (application as DalkakApplication).runtime.triggers.receiveNotification(info)
     }
 
+    /**
+     * The notifications showing now are noted without starting anything: after a new process or a reconnect the
+     * sender may post the same one again, and that is a repeat, not a new message. A failure here only means
+     * that such a repeat can start a macro once.
+     */
+    override fun onListenerConnected() {
+        val showing = try {
+            activeNotifications.orEmpty().mapNotNull { sbn ->
+                try {
+                    sbn.toInfo()
+                } catch (_: RuntimeException) {
+                    null
+                }
+            }
+        } catch (_: RuntimeException) {
+            return
+        }
+        (application as DalkakApplication).runtime.triggers.notificationsShowing(showing)
+    }
+
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val key = sbn?.key ?: return
         (application as DalkakApplication).runtime.triggers.notificationRemoved(key)
@@ -33,13 +53,16 @@ class DalkakNotificationListener : NotificationListenerService() {
     private fun StatusBarNotification.toInfo(): NotificationInfo? {
         val posted = notification ?: return null
         val extras = posted.extras
-        // The expanded text is the whole message where the plain text is cut to one line.
-        val text = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: extras?.getCharSequence(Notification.EXTRA_TEXT)
+        // The expanded text is the whole message where the plain text is cut to one line: big text, or the lines of an inbox style.
+        val plain = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val lines = extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.joinToString("\n").orEmpty()
+        val expanded = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty().ifEmpty { lines }
         return NotificationInfo(
             key = key,
             packageName = packageName,
             title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty(),
-            text = text?.toString().orEmpty(),
+            text = expanded.ifEmpty { plain },
+            shortText = plain,
             postedAtMillis = postTime,
             ongoing = posted.flags and Notification.FLAG_ONGOING_EVENT != 0,
             groupSummary = posted.flags and Notification.FLAG_GROUP_SUMMARY != 0,
