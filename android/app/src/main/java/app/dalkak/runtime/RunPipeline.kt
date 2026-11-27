@@ -212,17 +212,32 @@ class RunPipeline(
     private suspend fun runOne(task: Task, queue: MacroQueue) {
         val request = task.request
         val id = request.macroId
-        if (!request.dryRun && hasRecord(id, request.context.runId)) {
-            // The firing already has its final record (for example "not started"): running now would contradict it.
-            LOGGER.warning("이미 기록이 있는 발동이라 실행하지 않습니다: $id ${request.context.runId}")
-            runCatching { journal.finish(request.context.runId) }
-            onSettled(request.context.runId)
-            return
+        if (isDropped(task, queue)) return dropUnstarted(task)
+        if (!request.dryRun) {
+            val known = try {
+                hasRecord(id, request.context.runId)
+            } catch (failure: IOException) {
+                // "Unknown" is not "none": nothing runs, the journal entry stays and the next start settles it.
+                LOGGER.warning("기록이 있는지 확인하지 못해 실행하지 않습니다: $id ${request.context.runId}: ${failure.message}")
+                onWriteFailed()
+                return
+            }
+            if (known) {
+                // The firing already has its final record (for example "not started"): running now would contradict it.
+                LOGGER.warning("이미 기록이 있는 발동이라 실행하지 않습니다: $id ${request.context.runId}")
+                runCatching { journal.finish(request.context.runId) }
+                onSettled(request.context.runId)
+                return
+            }
         }
-        val macro = request.macro ?: when (val result = macros.loadResult(id)) {
-            is LoadResult.Loaded -> result.macro
+        val loaded = request.macro?.let { LoadResult.Loaded(it) } ?: macros.loadResult(id)
+        // After the macro was read: a deletion that came in between has marked the queue, so a request made
+        // for the old macro never runs against one made again under the same id.
+        if (!claimStart(task, queue)) return dropUnstarted(task)
+        val macro = when (loaded) {
+            is LoadResult.Loaded -> loaded.macro
             is LoadResult.Broken -> {
-                finishUnstarted(task, messages.notStarted(result.broken.reason, result.broken.detail))
+                finishUnstarted(task, messages.notStarted(loaded.broken.reason, loaded.broken.detail))
                 return
             }
             LoadResult.Missing -> {
@@ -258,6 +273,21 @@ class RunPipeline(
             }
             record?.let { withContext(NonCancellable) { persist(task, queue, it, macro) } }
         }
+    }
+
+    private fun isDropped(task: Task, queue: MacroQueue): Boolean = synchronized(lock) { task.dropped || queue.forgotten }
+
+    /**
+     * One step with [forget]: either this run starts (and from then on keeps its journal entry until its result is
+     * settled, whatever [forget] does) or it is dropped. Called after the macro was read.
+     */
+    private fun claimStart(task: Task, queue: MacroQueue): Boolean = synchronized(lock) { !(task.dropped || queue.forgotten) }
+
+    /** A request of a deleted macro that had not started: no run, no record; its entry and mark go. */
+    private fun dropUnstarted(task: Task) {
+        val runId = task.request.context.runId
+        runCatching { journal.finish(runId) }
+        onSettled(runId)
     }
 
     private suspend fun persist(task: Task, queue: MacroQueue, record: RunRecord, macro: StoredMacro) {
@@ -346,11 +376,15 @@ class RunPipeline(
         return true
     }
 
+    /** Throws [IOException] when the folder cannot be listed: "unknown" must not be read as "none". */
     private fun hasRecord(macroId: String, runId: String): Boolean = try {
         runs.has(macroId, runId)
     } catch (failure: IllegalArgumentException) {
         false
     }
+
+    /** Run ids that still have a journal entry (a run that was accepted and has no settled result). */
+    fun journaledIds(): Set<String> = journal.list().map { it.runId }.toSet()
 
     private fun journalWrite(request: RunRequest, stage: RunJournal.Stage, macro: StoredMacro? = request.macro): Boolean {
         val version = macro?.document?.metadata?.version ?: request.knownVersion ?: "?"
@@ -383,6 +417,7 @@ class RunPipeline(
             queue.forgotten = true
             dropped = queue.tasks.toList()
             dropped.forEach { it.dropped = true }
+            // A task the consumer already holds is not in the queue: it sees the mark on the queue ([claimStart]) and drops itself.
             queue.tasks.clear()
             queue.count -= dropped.size
             activeTotal -= dropped.size
@@ -395,10 +430,11 @@ class RunPipeline(
         }
         dropped.forEach {
             wake.release()
+            runCatching { journal.finish(it.request.context.runId) }
             onSettled(it.request.context.runId)
         }
         if (dropped.isNotEmpty()) onActivity(activity)
-        runCatching { journal.deleteMacro(macroId) }
+        // The journal entries of runs that already started stay: they go when the run's result is settled.
     }
 
     /**

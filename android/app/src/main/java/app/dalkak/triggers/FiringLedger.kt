@@ -1,6 +1,7 @@
 package app.dalkak.triggers
 
 import app.dalkak.store.atomicWrite
+import app.dalkak.store.removeStaleTemporaries
 import java.io.File
 import java.io.IOException
 import java.time.Instant
@@ -89,6 +90,8 @@ class FiringLedger(
 
     init {
         if (!marksDirectory.isDirectory && !marksDirectory.mkdirs()) throw IOException("발동 장부 폴더를 만들 수 없습니다.")
+        removeStaleTemporaries(directory)
+        removeStaleTemporaries(marksDirectory)
     }
 
     // ---- slots --------------------------------------------------------------------------------

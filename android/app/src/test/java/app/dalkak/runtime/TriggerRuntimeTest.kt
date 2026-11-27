@@ -10,6 +10,8 @@ import app.dalkak.store.BrokenReason
 import app.dalkak.store.JsonRunStore
 import app.dalkak.store.MacroStore
 import app.dalkak.store.RunKind
+import app.dalkak.store.RunStore
+import app.dalkak.store.SaveResult
 import app.dalkak.triggers.AlarmSlot
 import app.dalkak.triggers.FiringLedger
 import java.io.File
@@ -150,10 +152,12 @@ class TriggerRuntimeTest {
         maxPending: Int = 10,
         waitMillis: Long = 9_000L,
         intentEnabled: () -> Boolean = { true },
+        runsWrap: (JsonRunStore) -> RunStore = { it },
+        journalHook: (RunJournal.Entry) -> Unit = {},
     ) {
         val macros = MacroStore(File(dir, "macros"))
-        val runs = JsonRunStore(File(dir, "runs"))
-        val journal = RunJournal(File(dir, "journal"))
+        val runs: RunStore = runsWrap(JsonRunStore(File(dir, "runs")))
+        val journal = RunJournal(File(dir, "journal"), journalHook)
         /** Runs right after an arrival mark is on disk, before the slot moves. */
         var markHook: () -> Unit = {}
         val ledger = FiringLedger(File(dir, "ledger")) { markHook() }
@@ -175,7 +179,8 @@ class TriggerRuntimeTest {
             dirs += dir
             triggers = TriggerRuntime(
                 scope, macros, runs, pipeline, ledger, alarms, ServiceSupervisor(service, notices, serviceRunning), notices, messages, clock,
-                docs = { macros.listAll().macros.map { it.document } }, intentEnabled = intentEnabled, zone = { utc }, waitMillis = waitMillis,
+                docs = { macros.listAll().macros.map { it.document } },
+                unreadableIds = { macros.listAll().broken.map { it.id }.toSet() }, intentEnabled = intentEnabled, zone = { utc }, waitMillis = waitMillis,
             )
         }
 
@@ -299,7 +304,7 @@ class TriggerRuntimeTest {
 
     // ---- crash points ----
 
-    private fun crashScenario(prepare: (Process, AlarmSlot, Instant) -> Unit) {
+    private fun crashScenario(kind: RunKind, reason: String?, prepare: (Process, AlarmSlot, Instant) -> Unit) {
         val dir = newDir()
         val clock = FakeClock(morning)
         val first = Process(dir, clock)
@@ -315,6 +320,9 @@ class TriggerRuntimeTest {
         val records = restarted.records("alarm")
         assertEquals(records.toString(), 1, records.count { it.id == slot.firingId })
         assertEquals(1, records.size)
+        // What the record says must be what happened.
+        assertEquals(kind, records.single().kind)
+        assertEquals(reason, records.single().failureReason)
         assertTrue(restarted.ledger.marks().isEmpty())
         assertTrue(restarted.journal.list().isEmpty())
         // A second restart changes nothing.
@@ -324,25 +332,25 @@ class TriggerRuntimeTest {
     }
 
     @Test
-    fun aProcessKilledRightAfterTheArrivalLeavesExactlyOneRecord() = crashScenario { process, slot, _ ->
+    fun aProcessKilledRightAfterTheArrivalLeavesExactlyOneRecord() = crashScenario(RunKind.NOT_STARTED, "arrived only") { process, slot, _ ->
         process.triggers.commitAlarm(firing(slot))
     }
 
     @Test
-    fun aProcessKilledAfterTheJournalEntryLeavesExactlyOneRecord() = crashScenario { process, slot, now ->
+    fun aProcessKilledAfterTheJournalEntryLeavesExactlyOneRecord() = crashScenario(RunKind.INTERRUPTED, "interrupted before start") { process, slot, now ->
         process.triggers.commitAlarm(firing(slot))
         process.journal.write(RunJournal.Entry(slot.firingId, "alarm", "1.0.0", "time.at", now, RunJournal.Stage.QUEUED, null))
     }
 
     @Test
-    fun aProcessKilledWhileTheRunIsGoingOnLeavesExactlyOneInterruptedRecord() = crashScenario { process, slot, _ ->
+    fun aProcessKilledWhileTheRunIsGoingOnLeavesExactlyOneInterruptedRecord() = crashScenario(RunKind.INTERRUPTED, "interrupted while running") { process, slot, _ ->
         // The action never returns, as if the process died in the middle of it.
         deliverWithoutWaiting(process, slot)
         process.waitUntil("journal RUNNING") { process.journal.list().singleOrNull()?.stage == RunJournal.Stage.RUNNING }
     }
 
     @Test
-    fun aProcessKilledAfterTheRecordWasSavedLeavesExactlyOneRecord() = crashScenario { process, slot, now ->
+    fun aProcessKilledAfterTheRecordWasSavedLeavesExactlyOneRecord() = crashScenario(RunKind.NORMAL, null) { process, slot, now ->
         val ok = Process(process.dir, process.clock)
         ok.start()
         val ticket = ok.triggers.commitAlarm(firing(slot))!!
@@ -873,9 +881,15 @@ class TriggerRuntimeTest {
         val second = Process(dir, clock, handler = countingHandler(ran))
         second.macros.listAll()
         // The start's reconcile runs exactly while the alarm's mark is on disk and the commit is not finished.
-        second.markHook = { runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) } }
+        var seenInHook = false
+        second.markHook = {
+            runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) }
+            // The start left the mark alone: it is still there and nothing was written for the firing.
+            seenInHook = second.ledger.hasMark(slot.firingId) && second.records("alarm").isEmpty()
+        }
         val ticket = second.triggers.commitAlarm(firing(slot))!!
         second.markHook = {}
+        assertTrue("the start settled a mark that the alarm was handling", seenInHook)
         assertTrue(second.records("alarm").isEmpty())
         second.start()
         second.triggers.dispatchAlarm(ticket) { }
@@ -1043,5 +1057,236 @@ class TriggerRuntimeTest {
         val fake = FakeService()
         ServiceSupervisor(fake, FakeNotices(), running).update(true)
         assertEquals(1, fake.starts.get())
+    }
+
+    // ---- M3a third review: failing writes ----
+
+    @Test
+    fun aJournalEntryWhoseInterruptedRecordCouldNotBeSavedKeepsItsArrivalMarkFromBeingSettledAsNotStarted() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        // The run had started: mark and journal entry (running) are on disk, then the process died.
+        val dying = Process(dir, clock)
+        dying.triggers.commitAlarm(firing(slot))
+        dying.journal.write(RunJournal.Entry(slot.firingId, "alarm", "1.0.0", "time.at", clock.now(), RunJournal.Stage.RUNNING, null))
+
+        // The restart cannot write the "interrupted" record this time.
+        val flaky = Process(dir, clock, runsWrap = { FlakyRunStore(it).also { store -> store.failSaveKinds = setOf(RunKind.INTERRUPTED) } })
+        flaky.start()
+        assertTrue(flaky.records("alarm").isEmpty())
+        assertEquals(1, flaky.journal.list().size)
+        assertTrue(flaky.ledger.hasMark(slot.firingId))
+        // The slot moved on, so the alarm is not made for the firing again.
+        assertTrue(flaky.alarms.sets.none { it.firingId == slot.firingId })
+
+        // The next start settles the journal entry first: one record, and it says the run was interrupted.
+        val third = Process(dir, clock)
+        third.start()
+        val only = third.records("alarm").single()
+        assertEquals(RunKind.INTERRUPTED, only.kind)
+        assertEquals("interrupted while running", only.failureReason)
+        assertTrue(third.ledger.marks().isEmpty())
+        assertTrue(third.journal.list().isEmpty())
+    }
+
+    @Test
+    fun anArrivalMarkThatCannotBeWrittenKeepsTheSlotRunsNothingAndSetsARetry() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val ran = AtomicInteger()
+        val process = Process(dir, clock, handler = countingHandler(ran))
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        File(dir, "ledger/arrived").setWritable(false)
+        assertNull(process.triggers.commitAlarm(firing(slot)))
+        // Nothing moved: the slot still waits for this firing, and the same firing is tried again soon.
+        assertEquals(slot, process.ledger.slots().values.single())
+        assertEquals(slot.firingId, process.alarms.sets.last().firingId)
+        assertEquals(clock.wallMillis + 60_000L, process.alarms.sets.last().dueMillis)
+        assertTrue(process.alarms.sets.none { it.dueMillis == dueTomorrow })
+        assertTrue(process.records("alarm").isEmpty())
+        assertEquals(0, ran.get())
+        // When the disk works again the retry arrives and the firing runs once.
+        File(dir, "ledger/arrived").setWritable(true)
+        clock.wallMillis += 60_000L
+        deliver(process, slot)
+        process.idle()
+        assertEquals(listOf(RunKind.NORMAL), process.records("alarm").map { it.kind })
+        assertEquals(1, ran.get())
+        assertEquals(dueTomorrow, process.ledger.slots().values.single().dueMillis)
+    }
+
+    @Test
+    fun aSlotThatCannotBeWrittenAfterTheMarkSetsNoAlarmForAnIdTheDiskDoesNotKnow() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val ran = AtomicInteger()
+        val process = Process(dir, clock, handler = countingHandler(ran))
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        val setsBefore = process.alarms.sets.size
+        // The mark folder works, the schedule file's folder does not.
+        File(dir, "ledger").setWritable(false)
+        val ticket = process.triggers.commitAlarm(firing(slot))!!
+        assertTrue(ticket.current)
+        assertTrue(process.ledger.hasMark(slot.firingId))
+        assertEquals(slot, process.ledger.slots().values.single())
+        assertEquals(setsBefore, process.alarms.sets.size)
+        assertEquals(1, process.notices.scheduleFailed.get())
+    }
+
+    @Test
+    fun anAlarmIsSetOnlyAfterItsSlotIsOnDisk() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val process = Process(dir, clock)
+        process.macros.save(alarmYaml("08:30"))
+        process.start()
+        val setsBefore = process.alarms.sets.size
+        // The user edits the time, and the schedule cannot be written: no alarm for the new id, none cancelled.
+        process.macros.save(alarmYaml("09:00"), "alarm")
+        File(dir, "ledger").setWritable(false)
+        runBlocking { process.triggers.applyPlan() }
+        assertEquals(setsBefore, process.alarms.sets.size)
+        assertTrue(process.alarms.cancels.isEmpty())
+        File(dir, "ledger").setWritable(true)
+        runBlocking { process.triggers.applyPlan() }
+        val saved = process.ledger.slots().values.single()
+        assertEquals(saved, process.alarms.sets.last())
+    }
+
+    @Test
+    fun aStaleZeroFromAFinishedRunCannotTakeTheServiceDownUnderANewRun() {
+        val gate = CompletableDeferred<Unit>()
+        val process = Process(newDir(), FakeClock(morning), handler = ActionHandler { _, _ -> gate.await(); emptyMap() })
+        process.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        process.start()
+        triggerRun(process)
+        process.waitUntil("service asked for") { process.service.starts.get() >= 1 }
+        val stops = process.service.stops.get()
+        // The notice of an earlier run's end arrives late, carrying a 0.
+        process.pipeline.onActivity(0)
+        assertEquals(stops, process.service.stops.get())
+        gate.complete(Unit)
+        process.idle()
+        process.waitUntil("service let go") { process.service.stops.get() > stops }
+    }
+
+    @Test
+    fun aBootStaysPendingUntilTheJournalHasItsRunsAndTheStartIsHeldOpenForIt() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val process = Process(dir, clock, journalHook = { release.await() })
+        process.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        process.ledger.rememberBootIfUnknown(7)
+        assertTrue(process.triggers.noteBootBroadcast(8))
+        // The mark cannot be written either: the journal is the only trace the firing can have.
+        File(dir, "ledger/arrived").setWritable(false)
+        runBlocking { process.triggers.recoverStale(process.macros.idsOnDisk()) }
+        process.triggers.publish()
+        val done = CompletableDeferred<Unit>()
+        process.triggers.afterSystemStart(clockChanged = false) { done.complete(Unit) }
+        Thread.sleep(300)
+        // The journal write is still blocked: the broadcast is not finished and the boot is still pending.
+        assertFalse(done.isCompleted)
+        assertEquals(8, process.ledger.pendingBoot())
+        release.countDown()
+        runBlocking { withTimeout(5_000) { done.await() } }
+        process.idle()
+        assertNull(process.ledger.pendingBoot())
+        assertEquals(1, process.records("pc").size)
+    }
+
+    @Test
+    fun aBootWhoseFiringLeftNoTraceStaysPendingAndIsMadeAgainWithoutDoubling() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val ran = AtomicInteger()
+        val process = Process(dir, clock, handler = countingHandler(ran))
+        process.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        process.ledger.rememberBootIfUnknown(7)
+        process.triggers.noteBootBroadcast(8)
+        // Neither the mark nor the journal can be written: no trace and no run.
+        File(dir, "ledger/arrived").setWritable(false)
+        File(dir, "journal").setWritable(false)
+        File(dir, "runs").setWritable(false)
+        process.start()
+        process.idle()
+        assertEquals(8, process.ledger.pendingBoot())
+        File(dir, "ledger/arrived").setWritable(true)
+        File(dir, "journal").setWritable(true)
+        File(dir, "runs").setWritable(true)
+        val again = Process(dir, clock, handler = countingHandler(ran))
+        again.start()
+        again.idle()
+        assertNull(again.ledger.pendingBoot())
+        assertEquals(1, again.records("pc").filter { it.kind == RunKind.NORMAL }.size)
+    }
+
+    @Test
+    fun aMacroFileThatCannotBeReadKeepsItsAlarmAndItsOverdueFiringIsMissedNotDropped() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        // The file cannot be read now (it may only be for a moment).
+        File(dir, "macros").walkTopDown().first { it.isFile && it.name.startsWith("alarm") }.writeText("{ not a macro")
+        clock.wallMillis = Instant.parse("2026-11-27T10:00:00Z").toEpochMilli()
+        val second = Process(dir, clock)
+        second.start()
+        assertTrue("alarm#0" !in second.alarms.cancels)
+        assertEquals(listOf(RunKind.MISSED), second.records("alarm").map { it.kind })
+        assertEquals(dueTomorrow, second.ledger.slots().values.single().dueMillis)
+        assertEquals(slot.key, second.ledger.slots().values.single().key)
+    }
+
+    @Test
+    fun aRenewalThatCannotBeSetOrFailsDoesNotBreakTheRunThatAsksForTheLock() {
+        val locks = mutableListOf<String>()
+        val wake = CountedWake(
+            object : RawWakeLock {
+                override fun acquire(timeoutMillis: Long) { locks += "acquire" }
+                override fun release() { locks += "release" }
+            },
+            1_000, renewer = Renewer { _, _ -> throw IllegalStateException("Timer already cancelled.") },
+        )
+        wake.acquire()
+        wake.release()
+        assertEquals(listOf("acquire", "release"), locks)
+
+        var renewTask: Runnable? = null
+        var calls = 0
+        val failing = CountedWake(
+            object : RawWakeLock {
+                override fun acquire(timeoutMillis: Long) { if (++calls > 1) throw SecurityException("no") }
+                override fun release() = Unit
+            },
+            1_000, renewer = Renewer { _, task -> renewTask = task; AutoCloseable { } },
+        )
+        failing.acquire()
+        renewTask!!.run() // does not throw
+        failing.release()
+    }
+
+    @Test
+    fun theTimerRenewerKeepsWorkingAfterATaskThrew() {
+        val ran = java.util.concurrent.CountDownLatch(1)
+        val first = Renewer.Timer.every(10) { throw IllegalStateException("task failed") }
+        val second = Renewer.Timer.every(10) { ran.countDown() }
+        assertTrue(ran.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        first.close()
+        second.close()
     }
 }

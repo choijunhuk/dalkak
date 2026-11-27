@@ -66,6 +66,8 @@ class TriggerRuntime(
     private val messages: RunMessages,
     private val clock: Clock,
     private val docs: () -> List<MacroDoc>,
+    /** Ids of macro files that exist but cannot be read now. Their slots are kept: only what the user turned off or deleted is let go. */
+    private val unreadableIds: () -> Set<String> = { emptySet() },
     private val intentEnabled: () -> Boolean = { true },
     private val zone: () -> ZoneId = { ZoneId.systemDefault() },
     private val waitMillis: Long = ALARM_WAIT_MILLIS,
@@ -79,25 +81,23 @@ class TriggerRuntime(
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
 
-    @Volatile
-    private var active = 0
+    private val serviceLock = Any()
 
     /** The alarm schedule could not be written the last time it was changed (disk full and the like). */
     @Volatile
     var scheduleSaveFailed = false
         private set
 
-    val activeRuns: Int get() = active
+    val activeRuns: Int get() = pipeline.activeRuns()
 
     @Volatile
     var plan: TriggerPlan = TriggerPlan(emptyList(), emptyList())
         private set
 
     init {
-        pipeline.onActivity = { count ->
-            active = count
-            updateService()
-        }
+        // The number is not passed on: each call reads the current one inside the lock, so a late "0" from a
+        // run that ended cannot take the service down after a newer submission.
+        pipeline.onActivity = { updateService() }
     }
 
     suspend fun awaitReady() = ready.await()
@@ -121,6 +121,12 @@ class TriggerRuntime(
     /** First step of a start: settle what the process that died left (journal entries, then arrival marks). */
     suspend fun recoverStale(liveMacroIds: Set<String>?) {
         pipeline.recoverInterrupted(liveMacroIds)
+        // A journal entry that is still there is a run whose result could not be settled (the "interrupted" record was
+        // not saved). Its arrival mark must not be settled as "not started": the run may have started. The id is held
+        // and its slot moved on; the next start settles the entry first.
+        for (id in pipeline.journaledIds()) {
+            if (inFlight.add(id)) moveSlotPast(id)
+        }
         reconcileArrivals(liveMacroIds)
         tellAboutLedgerDamage()
     }
@@ -220,11 +226,19 @@ class TriggerRuntime(
             val exactNow = alarms.canScheduleExact()
             val timed = next.registrations.filter { it.spec is TriggerSpec.At || it.spec is TriggerSpec.Every }
             val wanted = timed.map { it.key }.toSet()
-            val lost = claimOverdue(nowMillis, zoneNow, exactNow, wanted)
+            val unreadable = unreadableIds()
+            val lost = claimOverdue(nowMillis, zoneNow, exactNow, wanted, unreadable)
+            // Alarms are set and cancelled only after the slots they belong to are on disk: an alarm
+            // for an id the disk does not know replaces the one the disk still waits for.
+            val toSet = mutableListOf<AlarmSlot>()
+            val toCancel = mutableListOf<String>()
             try {
                 ledger.updateSlots { slots ->
-                    (slots.keys - wanted).toList().forEach { key ->
-                        alarms.cancel(key)
+                    toSet.clear()
+                    toCancel.clear()
+                    // A file that cannot be read now (maybe only for a moment) keeps its slot and alarm: it was not turned off.
+                    (slots.keys - wanted).filter { slots.getValue(it).macroId !in unreadable }.forEach { key ->
+                        toCancel += key
                         slots.remove(key)
                     }
                     for (reg in timed) {
@@ -234,34 +248,33 @@ class TriggerRuntime(
                             slot == null || slot.revision != reg.revision -> {
                                 val created = AlarmSlot.of(reg, AlarmSlot.firstDue(reg, nowMillis, zoneNow), expectedExact)
                                 slots[reg.key] = created
-                                setAlarm(created)
+                                toSet += created
                             }
                             clockChanged && slot.typeId == "time.at" && slot.dueMillis > nowMillis &&
                                 AlarmSlot.firstDue(reg, nowMillis, zoneNow) != slot.dueMillis -> {
                                 val moved = slot.after(nowMillis, zoneNow, expectedExact)
                                 slots[reg.key] = moved
-                                setAlarm(moved)
+                                toSet += moved
                             }
                             slot.exact != expectedExact -> {
                                 val changed = slot.copy(exact = expectedExact, macroVersion = reg.macroVersion)
                                 slots[reg.key] = changed
-                                setAlarm(changed)
+                                toSet += changed
                             }
                             else -> {
                                 if (slot.macroVersion != reg.macroVersion) slots[reg.key] = slot.copy(macroVersion = reg.macroVersion)
-                                if (rearm) setAlarm(slot)
+                                if (rearm) toSet += slot
                             }
                         }
                     }
                 }
                 scheduleSaveFailed = false
+                toCancel.forEach(alarms::cancel)
+                toSet.forEach(::setAlarm)
             } catch (failure: IOException) {
                 // The rest of the start (pending boot, service, records of lost alarms) goes on.
                 LOGGER.warning("알람 일정을 저장하지 못했습니다: ${failure.message}")
-                if (!scheduleSaveFailed) {
-                    scheduleSaveFailed = true
-                    notices.scheduleSaveFailed()
-                }
+                noteScheduleSaveFailed()
             }
             lost
         }
@@ -279,11 +292,13 @@ class TriggerRuntime(
      * ([wanted]: turned off or deleted) are not claimed: what a user switched off was not missed, and
      * the time of the switch-off is not known, so they leave without a record.
      */
-    private fun claimOverdue(nowMillis: Long, zone: ZoneId, exactNow: Boolean, wanted: Set<String>): List<Arrival> {
+    private fun claimOverdue(
+        nowMillis: Long, zone: ZoneId, exactNow: Boolean, wanted: Set<String>, unreadable: Set<String>,
+    ): List<Arrival> {
         val lost = mutableListOf<Arrival>()
         for (slot in ledger.slots().values) {
             if (!TriggerTime.overdue(slot.dueMillis, nowMillis, slot.exact)) continue
-            if (slot.key !in wanted) continue
+            if (slot.key !in wanted && slot.macroId !in unreadable) continue
             // Before the mark is written: a reconcile that reads the mark must find the id already taken.
             if (!inFlight.add(slot.firingId)) continue
             val arrival = Arrival(slot.firingId, slot.macroId, slot.macroVersion, slot.typeId, slot.revision, nowMillis, missed = true)
@@ -314,9 +329,18 @@ class TriggerRuntime(
         }
     }
 
+    private fun noteScheduleSaveFailed() {
+        if (!scheduleSaveFailed) {
+            scheduleSaveFailed = true
+            notices.scheduleSaveFailed()
+        }
+    }
+
     fun serviceRejected() = supervisor.rejected()
 
-    fun updateService(force: Boolean = false) = supervisor.update(plan.needsService || active > 0, force)
+    fun updateService(force: Boolean = false) = synchronized(serviceLock) {
+        supervisor.update(plan.needsService || pipeline.activeRuns() > 0, force)
+    }
 
     // ---- alarms arriving ----------------------------------------------------------------------
 
@@ -339,11 +363,32 @@ class TriggerRuntime(
         try {
             next = ledger.arrive(arrival, if (current) ({ it.after(nowMillis, zone(), exactNow) }) else null).next
         } catch (failure: IOException) {
-            LOGGER.warning("도착 표시를 쓰지 못했습니다: ${firing.firingId}")
-            // The next alarm must still be set, even if it cannot be written down.
+            LOGGER.warning("도착 표시나 일정을 쓰지 못했습니다: ${firing.firingId}")
+            val markOnDisk = try {
+                ledger.hasMark(firing.firingId)
+            } catch (check: RuntimeException) {
+                false
+            }
+            if (!markOnDisk) {
+                // Nothing on disk says this firing arrived, and the slot did not move. It does not run: a run with no
+                // mark and a slot that still waits for it could be made again, or die with no trace. The slot keeps
+                // the firing, an alarm for the same firing is set a little later, and a late claim records it if nothing else does.
+                inFlight.remove(firing.firingId)
+                if (current) setAlarm(checkNotNull(before).copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false))
+                noteScheduleSaveFailed()
+                return null
+            }
+            // The mark is there; only the slot could not be written. The firing runs (a restart settles the mark
+            // and moves the slot). The next alarm is set only when its slot reached the disk.
             if (current) {
-                next = checkNotNull(before).after(nowMillis, zone(), exactNow)
-                runCatching { ledger.updateSlots { it[firing.key] = checkNotNull(next) } }
+                val moved = checkNotNull(before).after(nowMillis, zone(), exactNow)
+                next = try {
+                    ledger.updateSlots { it[firing.key] = moved }
+                    moved
+                } catch (again: IOException) {
+                    noteScheduleSaveFailed()
+                    null
+                }
             }
         }
         next?.let(::setAlarm)
@@ -471,22 +516,43 @@ class TriggerRuntime(
             val count = ledger.pendingBoot() ?: return
             ready.await()
             val now = clock.now()
-            val submissions = mutableListOf<Submission>()
+            val fired = mutableListOf<Triple<String, String, Submission>>()
+            var unknown = false
             for (registration in plan.matching { it is TriggerSpec.Boot }) {
                 val id = "boot-$count-${registration.macroId}-${registration.index}"
                 val known = id in inFlight || ledger.hasMark(id) || try {
-                    runs.load(registration.macroId, id) != null
+                    runs.has(registration.macroId, id)
                 } catch (failure: IllegalArgumentException) {
                     false
+                } catch (failure: IOException) {
+                    // Not knowing is not "there is none": the boot stays pending and the next start looks again.
+                    unknown = true
+                    true
                 }
-                if (!known) submissions += fire(registration, TriggerEvents.boot(now), id)
+                if (!known) fired += Triple(registration.macroId, id, fire(registration, TriggerEvents.boot(now), id))
+            }
+            // The pending note goes only when every firing left a trace (arrival mark, journal entry or record):
+            // until then a start that dies can still make the firings again, and the fixed ids stop a second run.
+            fired.forEach { it.third.recorded.join() }
+            val journaled = pipeline.journaledIds()
+            val traced = fired.all { (macroId, id, _) ->
+                id in journaled || ledger.hasMark(id) || try {
+                    runs.has(macroId, id)
+                } catch (failure: RuntimeException) {
+                    false
+                } catch (failure: IOException) {
+                    false
+                }
+            }
+            if (unknown || !traced) {
+                LOGGER.warning("부팅 발동의 흔적을 확인하지 못해 대기 표시를 남깁니다.")
+                return
             }
             try {
                 ledger.finishBoot()
             } catch (failure: IOException) {
                 LOGGER.warning("부팅 처리를 마쳤다고 적지 못했습니다. 같은 발동 id라 다음에 다시 만들지 않습니다.")
             }
-            submissions.forEach { it.recorded.join() }
         }
     }
 
@@ -507,6 +573,7 @@ class TriggerRuntime(
 
     companion object {
         const val ALARM_WAIT_MILLIS = 9_000L
+        private const val RETRY_MILLIS = 60_000L
         private val LOGGER: Logger = Logger.getLogger(TriggerRuntime::class.java.name)
     }
 }

@@ -83,7 +83,8 @@ class JsonRunStore(
 ) : RunStore {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("실행 기록 폴더를 만들 수 없습니다.")
-        directory.listFiles()?.filter(File::isDirectory)?.forEach(::reconcile)
+        removeStaleTemporaries(directory)
+        directory.listFiles()?.filter(File::isDirectory)?.forEach { removeStaleTemporaries(it); reconcile(it) }
     }
 
     @Synchronized
@@ -108,27 +109,45 @@ class JsonRunStore(
     override fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult {
         val folder = folder(record.macroId)
         require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
-        if (hasIn(folder, record.id)) return SaveResult.ALREADY_EXISTED
-        val file = File(folder, fileName(record))
-        if (!atomicCreate(file, RunRecordJson.encode(record, yamlHash, kind))) return SaveResult.ALREADY_EXISTED
-        try {
-            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash, kind)))
-        } catch (failure: IOException) {
-            if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
-            throw failure
+        // Every store object of this folder in the process takes the same lock: the check and the create are one step.
+        synchronized(processLock(folder)) {
+            if (hasIn(folder, record.id)) return SaveResult.ALREADY_EXISTED
+            val file = File(folder, fileName(record))
+            val text = RunRecordJson.encode(record, yamlHash, kind)
+            if (!atomicCreate(file, text)) {
+                // The name is taken, by something that is not a readable record of this id (hasIn said no): a half
+                // written file of a crash is replaced, anything else (a folder) fails the save so it is tried again.
+                if (!file.isFile || !file.delete() || !atomicCreate(file, text)) throw IOException("기록 파일 이름을 쓸 수 없습니다: ${file.name}")
+            }
+            try {
+                atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash, kind)))
+            } catch (failure: IOException) {
+                if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
+                throw failure
+            }
+            // The record just saved stays even when it is older than the newest 200: it is the proof that
+            // this firing has its result. The next save's pruning is the one that may remove it.
+            prune(folder, keep = file)
+            return SaveResult.SAVED
         }
-        prune(folder)
-        return SaveResult.SAVED
     }
 
+    /** Throws [IOException] when the folder cannot be listed: "unknown" is never read as "none". */
     @Synchronized
     override fun has(macroId: String, runId: String): Boolean {
         require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }
         return hasIn(folder(macroId), runId)
     }
 
-    private fun hasIn(folder: File, runId: String): Boolean =
-        recordFiles(folder).any { FILE_NAME.matchEntire(it.name)?.groupValues?.get(4) == runId }
+    /** A readable record file of [runId]. A file of that name that cannot be read is not a record. */
+    private fun hasIn(folder: File, runId: String): Boolean {
+        if (!folder.exists()) return false
+        val files = folder.listFiles { file -> file.isFile && FILE_NAME.matches(file.name) }
+            ?: throw IOException("실행 기록 폴더를 읽을 수 없습니다.")
+        return files.any { file ->
+            FILE_NAME.matchEntire(file.name)?.groupValues?.get(4) == runId && read(file)?.record?.id == runId
+        }
+    }
 
     @Synchronized
     fun list(macroId: String? = null): List<RunRecord> {
@@ -244,8 +263,8 @@ class JsonRunStore(
         prune(folder)
     }
 
-    private fun prune(folder: File) {
-        recordFiles(folder).asReversed().drop(200).forEach { file ->
+    private fun prune(folder: File, keep: File? = null) {
+        recordFiles(folder).asReversed().drop(200).filter { it != keep }.forEach { file ->
             if (pruneDelete(file)) {
                 if (!pruneDelete(summaryFile(file)) && summaryFile(file).exists())
                     LOGGER.warning("오래된 실행 기록 요약을 지울 수 없습니다: ${file.name}")
@@ -328,6 +347,10 @@ class JsonRunStore(
     } catch (_: Exception) { null }
 
     private companion object {
+        private val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        fun processLock(folder: File): Any = locks.getOrPut(folder.canonicalPath) { Any() }
+
         val LOGGER: Logger = Logger.getLogger(JsonRunStore::class.java.name)
         val MACRO_ID = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
         val RUN_ID = Regex("[A-Za-z0-9-]+")

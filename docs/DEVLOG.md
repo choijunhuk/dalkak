@@ -336,3 +336,31 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 8 병합 매니페스트 검사. `verifyMergedManifest<Variant>`를 `playRelease`/`fullRelease`까지 등록했다. 릴리스의 병합 매니페스트는 서명 없이 만들어지므로 조립이 필요 없다. 게이트가 부르는 `test{Play,Full}DebugUnitTest`가 네 변형의 검사 모두에 의존한다. 빌드 시간은 검사 태스크가 매니페스트 병합까지만 돈다. 검사 추가로 늘어난 빌드 시간은 재지 않았다(변경 전 기준 시간이 없다).
 - 9 `retired` 누수. 옛 소비자가 끝나면(`invokeOnCompletion`) 스스로 맵에서 빠진다. 시험: `aRetiredConsumerLeavesTheMapWhenItEnds`.
 - 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 3차 리뷰 반영
+
+쓰기가 모두 성공하는 경우는 8개 시점 모두 기록 하나로 확인됐고, 남은 것은 쓰기가 실패하거나 삭제·정리와 겹치는 경로였다. 원칙은 그대로다: 발동 id마다 결과 기록이 정확히 하나이고, 기록은 실제 일어난 일과 맞아야 한다.
+
+**차단 1~5**
+
+1. 복구 순서. 일지 항목이 남은 발동 id(`RUNNING`이어서 "중단됨" 기록을 저장하지 못한 것)는 `recoverStale`이 `inFlight`에 잡고 슬롯만 다음으로 넘긴 뒤 도착 표시 대조에서 건드리지 않는다. 표시는 일지 쪽 기록이 확정되어 `onSettled`가 부를 때만 지워진다. 다음 시작이 일지를 먼저 처리한다. 시험: `aJournalEntryWhoseInterruptedRecordCouldNotBeSavedKeepsItsArrivalMarkFromBeingSettledAsNotStarted`(저장 실패를 가짜 저장소 `FlakyRunStore`로 주입).
+2. 타이머 발동의 쓰기 순서.
+   - 도착 표시를 쓰지 못하면 슬롯을 넘기지 않고 실행하지 않는다(티켓 없음). 같은 발동 id로 60초 뒤 알람을 한 번 더 걸어 다시 시도한다(디스크가 돌아오면 그 알람이 정상 도착으로 실행된다). 이유: 표시 없이 실행하면 슬롯이 아직 그 발동을 기다리는 채로 `QUEUED` 전에 죽을 때 기록이 0개가 된다. 실행하지 않는 쪽이 가장 방어적이고 "놓침" 기록이 사실과 맞다(실제로 실행되지 않았다). 표시는 있는데 슬롯 쓰기만 실패하면 발동은 실행하고(재시작이 표시를 확정하고 슬롯을 넘긴다), 다음 알람은 걸지 않는다(디스크가 모르는 발동 id로 알람을 걸지 않기 위해). 두 경우 모두 일정 저장 실패 표시와 알림이 나온다. 다음 알람은 다음 앱 시작의 `applyPlan`이 다시 만든다(한계).
+   - 알람을 거는 모든 경로(`applyPlan`의 새 슬롯·시각 변경·종류 변경·`rearm`·취소, `commitAlarm`, `claimOverdue`, `moveSlotPast`)가 슬롯이 디스크에 쓰인 뒤에만 알람을 걸거나 취소한다. `applyPlan`은 슬롯 변경 중에는 걸 알람과 취소할 알람을 모아 두었다가 `updateSlots`가 끝난 뒤 처리한다. 쓰기가 실패하면 모아 둔 알람은 걸지 않는다(이미 걸려 있던 알람이 그대로 남는다). 시험: `anArrivalMarkThatCannotBeWrittenKeepsTheSlotRunsNothingAndSetsARetry`, `aSlotThatCannotBeWrittenAfterTheMarkSetsNoAlarmForAnIdTheDiskDoesNotKnow`, `anAlarmIsSetOnlyAfterItsSlotIsOnDisk`.
+3. 삭제와 실행 시작. 실행은 "매크로를 읽은 뒤, 시작 전이 한 단계(`claimStart`)"에서 큐의 삭제 표시(`forgotten`)와 같은 잠금 안에서 판정한다. 삭제 표시가 있으면 액션도 기록도 없이 일지 항목과 도착 표시만 정리한다(`dropUnstarted`). 소비자가 이미 큐에서 꺼낸 요청도 이 판정을 지나므로 다시 만든 매크로를 대상으로 실행되지 않는다(요청이 자신이 제출된 큐 = 매크로 세대를 기억하는 셈이다). `forget`은 대기 중 요청의 일지 항목만 지우고 `journal.deleteMacro`를 부르지 않는다. 충돌 지점의 결정: "삭제된 매크로의 발동은 기록 없이 정리"와 "일지 없이 효과 없음, 결과 확정 전에는 일지 유지"가 부딪히면, 액션이 이미 시작됐으면 일지를 유지한다. 그 실행은 기록 없이 끝나고(`persist`가 저장을 건너뜀) 그때 일지를 지운다. 도중에 프로세스가 죽으면 다음 시작이 "매크로가 없다"고 보고 항목만 지운다. 기존 테스트 `forgettingAMacroClearsItsJournalAndItsQueue`의 기대값을 이에 맞춰 "삭제 직후 일지에 진행 중 실행의 `RUNNING` 항목 하나만 남는다"로 바꿨다(대기 중 둘의 항목은 지워진다는 기존 확인은 그대로다). 시험: `aRequestTheConsumerAlreadyHoldsIsDroppedByTheDeletionAndNeverRunsAgainstTheNewMacro`, `aRunWhoseActionStartedKeepsItsJournalEntryThroughTheDeletionUntilItsResultIsSettled`.
+4. 저장 직후 정리. 저장한 그 호출은 방금 쓴 기록을 보관 한도 정리에서 제외한다(`prune(keep)`). 한도(매크로당 최신 200건)는 이력 정책이다: 발동이 확정되면 도착 표시와 일지가 지워지고 알람은 한 번 울린 뒤 사라지므로 그 발동 id가 다시 올 길은 "200건 이상 뒤에 늦게 도착하는 옛 알람"뿐이고(실제로는 일어나지 않는다), 그 경우 중복 방지가 보관 범위 밖으로 풀려도 기록은 새로 생길 뿐 실행되지는 않는다(`current=false`이면 "시작하지 못함"). 고정 id인 부팅 발동은 대기 표시가 흔적을 확인한 뒤에만 지워지므로 다시 오지 않는다. 그래서 확정 사실을 한도 정리와 무관하게 유지하는 별도 장치는 두지 않았다. 시험: `aRecordSavedOlderThanTheNewestTwoHundredStaysAfterItsOwnSave`.
+5. 목록을 읽지 못하면 닫힌 쪽으로. `has`/`saveIfAbsent`의 존재 확인은 폴더가 있는데 목록이 `null`이면 `IOException`을 던진다("모름"을 "없음"으로 읽지 않는다). 실행 전 확인은 모르면 실행하지 않고 일지 항목과 도착 표시를 남긴다(다음 시작이 처리). 부팅 발동의 "이미 있음" 확인도 같은 규칙이고 모르면 부팅 대기를 지우지 않는다. 시험: `aFolderThatCannotBeListedFailsTheCheckAndTheSaveInsteadOfLookingEmpty`, `aFiringWhoseRecordFolderCannotBeListedDoesNotRunAndKeepsItsJournalEntry`.
+
+**고쳐야 함**
+
+6. id 기준 확정. 매크로 기록 폴더마다 프로세스 전역 잠금(`processLock`, 정규 경로 기준)을 `saveIfAbsent`가 잡아 저장소 객체가 둘이어도 확인과 생성이 한 단계다. "이미 있음"은 읽을 수 있는 기록 파일(이름의 id가 같고 내용이 파싱됨)일 때만 인정한다. 이름이 같은 읽을 수 없는 파일이 있으면(크래시로 반만 쓴 파일) 지우고 다시 만들고, 이름 자리가 폴더이면 `IOException`으로 저장을 실패시켜 일지가 남아 다시 시도되게 한다. 링크를 지원하지 않는 파일 시스템의 대체 경로는 존재 확인 + `ATOMIC_MOVE`에서 `CREATE_NEW` 배타 생성으로 바꿨다(덮어쓰지 않는다. 쓰는 도중 죽으면 반만 쓴 파일이 남지만 위 규칙이 처리한다). 파일 이름 체계는 바꾸지 않았다. 시험: `twoStoreObjectsOnTheSameFolderStillMakeOneRecord`, `aNameTakenByAFolderFailsTheSaveAndAHalfWrittenFileIsReplaced`, `theCreateWithoutALinkNeverReplacesAndOldTemporariesGoAtStart`.
+7. 낡은 실행 수. 파이프라인이 값을 밀어 넣지 않고 `updateService`가 잠금 안에서 현재 값(`pipeline.activeRuns()`)을 읽어 감독자에게 준다. 늦게 도착한 "0"은 새 제출을 지우지 못한다. 시험: `aStaleZeroFromAFinishedRunCannotTakeTheServiceDownUnderANewRun`.
+8. 갱신 타이머. 타이머 작업의 예외를 잡고(스레드가 죽지 않게), 스레드가 이미 죽었으면 새 타이머로 바꾼다. `CountedWake`는 갱신 등록·잠금 잡기·갱신·놓기의 예외를 로그만 남기고 삼켜 제출이 깨지지 않고 큐 개수가 새지 않는다. 시험: `aRenewalThatCannotBeSetOrFailsDoesNotBreakTheRunThatAsksForTheLock`, `theTimerRenewerKeepsWorkingAfterATaskThrew`.
+9. 부팅 대기 표시. 제출 합류(`recorded.join`, 일지 `QUEUED` 확정) 뒤에, 모든 부팅 발동이 흔적(도착 표시, 일지 항목, 기록)을 남겼을 때만 지운다. 확인하지 못하면 표시를 남기고 다음 시작이 다시 본다. 같은 발동 id가 고정이라 흔적이 있는 것은 다시 만들지 않는다. 이전에는 합류 전에 지워서 표시와 일지가 모두 실패하면 부팅 발동이 사라질 수 있었다. 시험: `aBootStaysPendingUntilTheJournalHasItsRunsAndTheStartIsHeldOpenForIt`, `aBootWhoseFiringLeftNoTraceStaysPendingAndIsMadeAgainWithoutDoubling`.
+10. 시작 시 고아 임시 파일. 기록·일지·장부 폴더의 `.<이름>.<무작위>.tmp` 중 1분이 지난 것을 지운다(`removeStaleTemporaries`; 이 프로세스가 쓰는 중인 파일은 건드리지 않는다). 읽을 수 없는 매크로 파일의 슬롯: 사용자가 끈 것이 아니므로 기록 없이 치우지 않는다. `unreadableIds`(`MacroRuntime`이 스냅샷의 `broken`에서 줌)에 있는 매크로의 슬롯과 알람은 `applyPlan`이 남겨 두고, 예정 시각이 지났으면 "놓침"으로 확정한다. 이유: 일시적 읽기 실패로 켜진 매크로의 지난 발동이 조용히 사라지면 안 된다. 시험: `aMacroFileThatCannotBeReadKeepsItsAlarmAndItsOverdueFiringIsMissedNotDropped`. 알려진 한계: 읽을 수 없는 파일의 매크로를 사용자가 끈 것이었다면 놓침이 남는다(파일을 읽지 못하므로 구분할 수 없다).
+
+**시험 보강**
+
+- 거짓 통과 2건: 부팅 시험은 일지 확정을 막아 둔 동안 방송이 끝나지 않고 대기 표시가 남아 있음을 단언한다. 지난 발동 경합 시험은 표시가 쓰인 직후 시작 대조를 끼워 넣고 그 사이 표시가 그대로 있고 기록이 없음을 단언한다(`inFlight` 추가를 표시 뒤로 옮기면 실패).
+- 충돌 시나리오(`crashScenario`)는 기록 개수에 더해 종류와 메시지를 단언한다(시작하지 못함 "arrived only", 중단됨 "interrupted before start"/"interrupted while running", 정상).
+- 각 새 시험은 수정을 임시로 되돌려(변이) 실패하는 것을 확인했다. 확인하지 못한 것은 보고서에 적었다.

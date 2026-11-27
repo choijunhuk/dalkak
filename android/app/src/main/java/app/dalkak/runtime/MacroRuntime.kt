@@ -116,6 +116,7 @@ class MacroRuntime(private val app: Application) {
             supervisor = ServiceSupervisor(AndroidServicePort(app), systemNotices, ServiceStatus.running),
             notices = systemNotices, messages = AndroidRunMessages(app), clock = AndroidClock(),
             docs = { mutableSnapshot.value.macros.map { it.document } },
+            unreadableIds = { mutableSnapshot.value.broken.map { it.id }.toSet() },
             intentEnabled = { mutableIntentEnabled.value },
         )
     }

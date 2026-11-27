@@ -59,13 +59,27 @@ fun interface Renewer {
     companion object {
         /** One daemon timer thread, created on first use. */
         val Timer = object : Renewer {
-            private val timer by lazy { java.util.Timer("dalkak-wake", true) }
+            private var timer = java.util.Timer("dalkak-wake", true)
 
+            @Synchronized
             override fun every(periodMillis: Long, task: Runnable): AutoCloseable {
+                // An exception in a task would end a Timer's thread for good; the task is wrapped so it cannot.
                 val job = object : java.util.TimerTask() {
-                    override fun run() = task.run()
+                    override fun run() {
+                        try {
+                            task.run()
+                        } catch (failure: Exception) {
+                            java.util.logging.Logger.getLogger(Renewer::class.java.name).warning("갱신 작업이 실패했습니다: ${failure.javaClass.simpleName}")
+                        }
+                    }
                 }
-                timer.schedule(job, periodMillis, periodMillis)
+                try {
+                    timer.schedule(job, periodMillis, periodMillis)
+                } catch (dead: IllegalStateException) {
+                    // The thread died anyway (an Error): a new timer replaces it.
+                    timer = java.util.Timer("dalkak-wake", true)
+                    timer.schedule(job, periodMillis, periodMillis)
+                }
                 return AutoCloseable { job.cancel() }
             }
         }
@@ -94,9 +108,19 @@ class CountedWake(
         holders++
         if (holders == 1) {
             heldSince = elapsedMillis()
-            renewal = renewer.every(timeoutMillis / 2) { renew() }
+            // A renewal that cannot be set must not break the run that asked for the lock: the lock then simply runs out.
+            renewal = try {
+                renewer.every(timeoutMillis / 2) { renew() }
+            } catch (failure: RuntimeException) {
+                LOGGER.warning("CPU 잠금 갱신을 등록하지 못했습니다: ${failure.javaClass.simpleName}")
+                null
+            }
         }
-        lock.acquire(timeoutMillis)
+        try {
+            lock.acquire(timeoutMillis)
+        } catch (failure: RuntimeException) {
+            LOGGER.warning("CPU 잠금을 잡지 못했습니다: ${failure.javaClass.simpleName}")
+        }
     }
 
     @Synchronized
@@ -106,7 +130,11 @@ class CountedWake(
         if (holders == 0) {
             renewal?.close()
             renewal = null
-            lock.release()
+            try {
+                lock.release()
+            } catch (failure: RuntimeException) {
+                LOGGER.warning("CPU 잠금을 놓지 못했습니다: ${failure.javaClass.simpleName}")
+            }
         }
     }
 
@@ -116,9 +144,17 @@ class CountedWake(
         if (elapsedMillis() - heldSince > ceilingMillis) {
             renewal?.close()
             renewal = null
-            java.util.logging.Logger.getLogger(CountedWake::class.java.name).warning("실행이 너무 오래 이어져 CPU 잠금 갱신을 멈춥니다.")
+            LOGGER.warning("실행이 너무 오래 이어져 CPU 잠금 갱신을 멈춥니다.")
             return
         }
-        lock.acquire(timeoutMillis)
+        try {
+            lock.acquire(timeoutMillis)
+        } catch (failure: RuntimeException) {
+            LOGGER.warning("CPU 잠금 갱신에 실패했습니다: ${failure.javaClass.simpleName}")
+        }
+    }
+
+    private companion object {
+        val LOGGER: java.util.logging.Logger = java.util.logging.Logger.getLogger(CountedWake::class.java.name)
     }
 }

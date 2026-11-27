@@ -58,10 +58,13 @@ class RunPipelineTest {
         val handler: ActionHandler = ActionHandler { _, _ -> emptyMap() },
         dir: File = temporary.root,
         val beforeExecute: () -> Unit = {},
+        journalHook: (RunJournal.Entry) -> Unit = {},
+        runsWrap: (JsonRunStore) -> app.dalkak.store.RunStore = { it },
     ) {
         val macros = MacroStore(File(dir, "macros"))
-        val runs = JsonRunStore(File(dir, "runs"))
-        val journal = RunJournal(File(dir, "journal"))
+        val store = JsonRunStore(File(dir, "runs"))
+        val runs: app.dalkak.store.RunStore = runsWrap(store)
+        val journal = RunJournal(File(dir, "journal"), journalHook)
         val recorded = AtomicInteger()
         val acquired = AtomicInteger()
         val released = AtomicInteger()
@@ -147,7 +150,7 @@ class RunPipelineTest {
         assertEquals("interrupted while running", record.failureReason)
         assertTrue(after.journal.list().isEmpty())
         // It reaches the "needs a look" list on the home screen.
-        assertEquals(listOf(record.id), after.runs.listUnreviewedFailures(setOf("deposit"), emptySet()).map { it.id })
+        assertEquals(listOf(record.id), after.store.listUnreviewedFailures(setOf("deposit"), emptySet()).map { it.id })
         // The next start has nothing left to do.
         assertTrue(after.pipeline.recoverInterrupted(setOf("deposit")).isEmpty())
         assertEquals(1, after.summaries().size)
@@ -222,7 +225,7 @@ class RunPipelineTest {
         // The version the trigger was registered with is kept.
         assertEquals("2.0.0", record.macroVersion)
         assertTrue(rig.journal.list().isEmpty())
-        assertEquals(1, rig.runs.listUnreviewedFailures(setOf("deposit"), emptySet()).size)
+        assertEquals(1, rig.store.listUnreviewedFailures(setOf("deposit"), emptySet()).size)
     }
 
     @Test
@@ -336,7 +339,8 @@ class RunPipelineTest {
         runBlocking { submissions.forEach { it.recorded.join() }; withTimeout(5_000) { started.await() } }
         assertEquals(3, rig.journal.list().size)
         rig.pipeline.forget("deposit")
-        assertTrue(rig.journal.list().isEmpty())
+        // The waiting ones lose their entries; the run whose action has started keeps its entry until its result is settled.
+        assertEquals(listOf(RunJournal.Stage.RUNNING), rig.journal.list().map { it.stage })
         gate.complete(Unit)
         // The one in progress ends without a record; the waiting ones never run.
         runBlocking { withTimeout(5_000) { while (rig.pipeline.activeRuns() > 0) delay(10) } }
@@ -438,6 +442,65 @@ class RunPipelineTest {
             a.join(); b.join()
         }
         rig.waitIdle()
+        assertEquals(rig.acquired.get(), rig.released.get())
+    }
+
+    // ---- M3a third review ----
+
+    @Test
+    fun aRequestTheConsumerAlreadyHoldsIsDroppedByTheDeletionAndNeverRunsAgainstTheNewMacro() {
+        val executed = AtomicInteger()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val rig = Rig(
+            handler = { _, _ -> executed.incrementAndGet(); emptyMap() },
+            journalHook = { entry -> if (entry.stage == RunJournal.Stage.QUEUED) release.await() },
+        )
+        rig.macros.save(macroYaml)
+        // The consumer takes the request out of the queue and waits for its "queued" entry, which is held back.
+        rig.pipeline.submit(rig.request())
+        Thread.sleep(200)
+        // The macro is deleted and made again under the same id, while the request is held.
+        rig.macros.delete("deposit")
+        rig.pipeline.forget("deposit")
+        rig.macros.save(macroYaml.replace("version: 2.0.0", "version: 3.0.0"))
+        release.countDown()
+        rig.waitIdle()
+        assertEquals(0, executed.get())
+        assertTrue(rig.summaries().isEmpty())
+        assertTrue(rig.journal.list().isEmpty())
+        assertEquals(rig.acquired.get(), rig.released.get())
+    }
+
+    @Test
+    fun aRunWhoseActionStartedKeepsItsJournalEntryThroughTheDeletionUntilItsResultIsSettled() {
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val rig = Rig(handler = { _, _ -> started.complete(Unit); gate.await(); emptyMap() })
+        rig.macros.save(macroYaml)
+        runBlocking { rig.pipeline.submit(rig.request()).recorded.join(); withTimeout(5_000) { started.await() } }
+        rig.macros.delete("deposit")
+        rig.pipeline.forget("deposit")
+        assertEquals(listOf(RunJournal.Stage.RUNNING), rig.journal.list().map { it.stage })
+        gate.complete(Unit)
+        rig.waitIdle()
+        assertTrue(rig.journal.list().isEmpty())
+        assertTrue(rig.summaries().isEmpty())
+    }
+
+    @Test
+    fun aFiringWhoseRecordFolderCannotBeListedDoesNotRunAndKeepsItsJournalEntry() {
+        val ran = AtomicInteger()
+        lateinit var flaky: FlakyRunStore
+        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() }, runsWrap = { FlakyRunStore(it).also { s -> flaky = s } })
+        rig.macros.save(macroYaml)
+        flaky.failHas = true
+        runBlocking {
+            rig.pipeline.submit(RunRequest("deposit", RunContext(TriggerEvent("time.at"), runId = "firing-9"), null, "2.0.0")).recorded.join()
+        }
+        rig.waitIdle()
+        assertEquals(0, ran.get())
+        assertEquals(listOf("firing-9"), rig.journal.list().map { it.runId })
+        assertTrue(rig.summaries().isEmpty())
         assertEquals(rig.acquired.get(), rig.released.get())
     }
 }

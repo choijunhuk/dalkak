@@ -1,6 +1,7 @@
 package app.dalkak.runtime
 
 import app.dalkak.store.atomicWrite
+import app.dalkak.store.removeStaleTemporaries
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -11,7 +12,11 @@ import java.util.logging.Logger
  * The write-ahead note of a run. An entry is written before a run is accepted and removed only after
  * its final record is on disk, so a process that dies in between leaves an entry the next start finds.
  */
-class RunJournal(private val directory: File) {
+class RunJournal(
+    private val directory: File,
+    /** Test seam: runs before an entry is written, outside the journal's lock. */
+    private val beforeWrite: (Entry) -> Unit = {},
+) {
     enum class Stage { QUEUED, RUNNING }
 
     data class Entry(
@@ -26,10 +31,16 @@ class RunJournal(private val directory: File) {
 
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("실행 일지 폴더를 만들 수 없습니다.")
+        removeStaleTemporaries(directory)
+    }
+
+    fun write(entry: Entry) {
+        beforeWrite(entry)
+        writeLocked(entry)
     }
 
     @Synchronized
-    fun write(entry: Entry) = atomicWrite(file(entry.runId), JSONObject().apply {
+    private fun writeLocked(entry: Entry) = atomicWrite(file(entry.runId), JSONObject().apply {
         put("runId", entry.runId)
         put("macroId", entry.macroId)
         put("macroVersion", entry.macroVersion)
