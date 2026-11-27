@@ -69,6 +69,24 @@ class FailureAlertsTest {
     }
 
     @Test
+    fun aManualRunStartedFromTheWidgetOrTheTileNotifiesWhenItFailsAndANormalManualRunStillDoesNot() {
+        alerts.runRecorded(record(id = "from-widget", trigger = "manual"), RunKind.NORMAL, startedAway = true)
+        alerts.runRecorded(record(id = "from-screen", trigger = "manual"), RunKind.NORMAL)
+        assertEquals(listOf("from-widget"), posted.map { it.runId })
+        // A success of such a run ends the count like any other.
+        alerts.runRecorded(record(id = "ok", trigger = "manual", status = RunStatus.SUCCESS), RunKind.NORMAL, startedAway = true)
+        alerts.runRecorded(record(id = "again", trigger = "manual"), RunKind.NORMAL, startedAway = true)
+        assertEquals("Name of deposit failed x1", posted.last().title)
+    }
+
+    @Test
+    fun aWidgetRunThatWasDroppedForAFullQueueNotifiesOnceADay() {
+        alerts.runRecorded(record(id = "d1", trigger = "manual"), RunKind.DROPPED, startedAway = true)
+        alerts.runRecorded(record(id = "d2", trigger = "manual"), RunKind.DROPPED, startedAway = true)
+        assertEquals(listOf("dropped:deposit"), posted.map { it.tag })
+    }
+
+    @Test
     fun failuresInARowOfOneMacroShareOneNotificationAndASuccessStartsTheCountAgain() {
         alerts.runRecorded(record(id = "a"), RunKind.NORMAL)
         alerts.runRecorded(record(id = "b"), RunKind.NORMAL)

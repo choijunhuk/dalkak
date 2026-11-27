@@ -3,4 +3,9 @@
     <!-- DESIGN.md 3절 surface 라이트 -->
     <color name="window_background">#FAFAFC</color>
     <color name="ic_launcher_background">#3D5AFE</color>
+    <!-- 위젯: DESIGN.md 3절 surfaceContainer, outline, text, sub (라이트) -->
+    <color name="widget_background">#FFFFFF</color>
+    <color name="widget_outline">#E2E3EA</color>
+    <color name="widget_text">#1B1C22</color>
+    <color name="widget_sub">#5A5D69</color>
 </resources>

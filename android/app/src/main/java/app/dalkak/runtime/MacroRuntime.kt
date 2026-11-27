@@ -55,6 +55,15 @@ import app.dalkak.store.RunPage
 import app.dalkak.store.StoredMacro
 import app.dalkak.store.StoredRun
 import app.dalkak.summarizeActionInput
+import app.dalkak.launchers.LauncherBindings
+import app.dalkak.launchers.LauncherRuns
+import app.dalkak.launchers.LauncherSource
+import app.dalkak.launchers.LauncherState
+import app.dalkak.launchers.LauncherSurfaces
+import app.dalkak.launchers.LauncherTapper
+import app.dalkak.launchers.TapResult
+import app.dalkak.launchers.isLauncherSource
+import app.dalkak.launchers.launcherState
 import app.dalkak.triggers.AndroidAlarmPort
 import app.dalkak.triggers.BootReceiver
 import app.dalkak.triggers.DiskLedgerFile
@@ -72,15 +81,18 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Everything that runs macros, kept for the life of the process so the screen and the background
@@ -130,6 +142,10 @@ class MacroRuntime(private val app: Application) {
             dailyAllowed = noticeGate::allow,
         )
     }
+
+    /** Runs the widget and the tile started that have no record yet. */
+    val launcherRuns = LauncherRuns()
+    val launcherBindings by lazy { LauncherBindings(app.getSharedPreferences("launchers", Application.MODE_PRIVATE)) }
 
     /** Requests that could not go out because the device was offline; sent when it can, at least once. */
     val outbox: Outbox by lazy {
@@ -187,8 +203,17 @@ class MacroRuntime(private val app: Application) {
             messages = AndroidRunMessages(app),
             hashOf = ::macroYamlHash,
             onRecorded = ::afterRecorded,
-            onRecordSaved = { record, kind -> alerts.runRecorded(record, kind) },
+            onRecordSaved = { record, kind, source ->
+                // The source comes from the firing in the ledger, not from memory: a restart's recovered record keeps it.
+                alerts.runRecorded(record, kind, startedAway = isLauncherSource(source))
+                // The record is in the snapshot already (onRecorded came first): the widget and the tile show the result.
+                if (launcherRuns.finish(record.id) != null) LauncherSurfaces.refresh(app)
+            },
             deleteQueued = { outbox.deleteMacro(it) },
+            forgetLaunchers = {
+                launcherBindings.forgetMacro(it)
+                LauncherSurfaces.refresh(app)
+            },
             onWriteFailed = { messages.trySend(R.string.run_record_write_failed) },
             wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
         )
@@ -260,6 +285,8 @@ class MacroRuntime(private val app: Application) {
             // After the plan: the ledger is known now, so the queue can tell which macros are being deleted.
             outbox.start()
             refreshHealth()
+            // Widgets drawn before the macros were read had only a remembered name.
+            LauncherSurfaces.refresh(app)
         }
     }
 
@@ -482,6 +509,8 @@ class MacroRuntime(private val app: Application) {
             }
         }
         refreshHealth()
+        // A record of the macro changes what its widget and the tile show (last result).
+        LauncherSurfaces.refresh(app)
     }
 
     // ---- running ------------------------------------------------------------------------------
@@ -499,6 +528,72 @@ class MacroRuntime(private val app: Application) {
                 TriggerRuntime.Manual.QUEUE_FULL -> R.string.run_queue_full
                 TriggerRuntime.Manual.NOT_ACCEPTED -> R.string.run_not_accepted
             },
+        )
+    }
+
+    // ---- widget and quick settings tile -------------------------------------------------------
+
+    private val launcherTapper by lazy {
+        LauncherTapper(
+            // The one macro file that was chosen: the list of macros and the run history (slow on a first start) are not waited for.
+            load = macros::load,
+            deleting = triggers::deletionPending,
+            runs = launcherRuns,
+            ledgerReady = {
+                withTimeoutOrNull(LEDGER_WAIT_MILLIS) {
+                    while (!triggers.canAccept()) delay(LEDGER_POLL_MILLIS)
+                    true
+                } == true
+            },
+            submit = { macro, event, runId ->
+                val id = macro.document.metadata.id
+                // The file read for this press is still the macro's file (a deletion and a new macro under the same id between would differ).
+                triggers.submitManual(macro, false, event, runId) { macros.load(id)?.yaml == macro.yaml }
+            },
+        )
+    }
+
+    /**
+     * A press on the widget or the tile. Reads the chosen macro's file and accepts the firing in the ledger like a run
+     * from the screen does, without waiting for the macro list or the run history; the run itself waits for the start
+     * in [TriggerRuntime]. A press that cannot be accepted by the deadline is noted ([launcherRefused]): the widget says
+     * "could not run". Off the main thread: it reads the file and writes the ledger.
+     */
+    suspend fun tapLauncher(macroId: String, source: LauncherSource): TapResult = withContext(Dispatchers.IO) {
+        launcherTapper.tap(macroId, source).also {
+            LauncherSurfaces.refresh(app)
+            when (it) {
+                TapResult.STARTED, TapResult.QUEUE_FULL -> redrawLater(LauncherRuns.STALE_MILLIS)
+                TapResult.NOT_ACCEPTED, TapResult.NOT_READY -> redrawLater(LauncherRuns.REFUSED_MILLIS)
+                TapResult.NOT_FOUND -> Unit
+            }
+        }
+    }
+
+    /** A press that did not finish in time: the widget says it could not run (and is drawn again when that ends). */
+    fun launcherRefused(macroId: String) {
+        launcherRuns.refuse(macroId)
+        LauncherSurfaces.refresh(app)
+        redrawLater(LauncherRuns.REFUSED_MILLIS)
+    }
+
+    /** "Running" and "could not run" end by the clock: the surfaces are drawn again just after, so neither stays on for good. */
+    private fun redrawLater(afterMillis: Long) {
+        scope.launch {
+            delay(afterMillis + 1_000L)
+            LauncherSurfaces.refresh(app)
+        }
+    }
+
+    /** What a widget or the tile shows now; null while the macros are not read yet. */
+    fun launcherStateOf(macroId: String?, source: LauncherSource): LauncherState? {
+        val snapshot = mutableSnapshot.value
+        if (snapshot.loading) return null
+        val deleting = ledger.current()?.deleting?.keys.orEmpty()
+        return launcherState(
+            macroId, source, snapshot.macros.map { it.document }, deleting, snapshot.records,
+            running = macroId != null && launcherRuns.running(macroId),
+            refused = macroId != null && launcherRuns.refused(macroId),
         )
     }
 
@@ -521,6 +616,8 @@ class MacroRuntime(private val app: Application) {
         }
         triggers.applyPlan()
         refreshHealth()
+        // Every save, switch, delete and trigger change ends here: the widgets and the tile follow the macros.
+        LauncherSurfaces.refresh(app)
     }
 
     fun setIntentTriggersEnabled(enabled: Boolean) {
@@ -640,6 +737,9 @@ class MacroRuntime(private val app: Application) {
         private const val FAILURE_ALERTS = "failure_alerts_enabled"
         private const val REVIEWED_DELIVERIES = "reviewed_deliveries"
         private const val WAKE_LIMIT_MILLIS = 10L * 60_000L
+        // Less than the time a broadcast may be held ([LauncherTapReceiver]).
+        private const val LEDGER_WAIT_MILLIS = 6_000L
+        private const val LEDGER_POLL_MILLIS = 250L
     }
 }
 

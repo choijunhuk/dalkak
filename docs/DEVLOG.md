@@ -716,3 +716,65 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 프로세스가 복원되면 알림 탭 인텐트가 다시 와서 같은 실행 화면이 한 번 더 열릴 수 있다.
 - 연속 실패 횟수는 메모리에만 있다.
 - 복구 알람(프로세스 회수 뒤)과 API 26~32의 실패 알림은 기기에서 확인하지 않았다.
+
+## 2026-11-28 M3c 위젯·빠른 설정 타일
+
+설계서 8절의 `manual` 출처(`source: app | widget | tile`) 가운데 위젯과 타일을 추가했다. 새 의존성과 권한은 없다(플랫폼 `AppWidgetProvider`/`RemoteViews`와 `TileService`).
+
+**결정과 이유**
+
+1. **대상 매크로**: 켜져 있고 `when`에 `manual`이 있으며 그 `source`가 비었거나 해당 위치(`widget`/`tile`)인 것. `source: app`만 있으면 나오지 않는다. 문자열이 아닌 값은 "빈 값"으로 보지 않는다. 삭제가 시작된 매크로는 목록이 아직 가지고 있어도 대상이 아니다(`launchables`).
+2. **실행 경로**: 누름은 앱 안의 방송(내보내지 않은 `LauncherTapReceiver`, `FLAG_IMMUTABLE`, 위젯마다 다른 data URI)이나 타일 서비스로 들어와 `MacroRuntime.tapLauncher` → `TriggerRuntime.submitManual`(화면의 수동 실행과 같은 길)로 **장부에 발동을 받아들인 뒤** 실행한다. 트리거 값은 `{source: widget|tile}`이라 템플릿에서 `trigger.source`로 읽는다. 시작(계획·복구)이 끝나기 전의 누름은 기존대로 ARRIVED로 받아 두었다가 시작 뒤에 실행한다. 수신기는 `goAsync()`로 받아들임이 끝날 때까지 방송을 붙잡고(상한 9초), 장부 쓰기는 IO 스레드에서 한다. 누름이 프로세스를 새로 띄운 경우 매크로 목록이 읽힐 때까지(최대 8초) 기다린 뒤 누른다. 매크로별 대기열 규칙(대기 상한 10, 넘치면 "버려짐" 기록)은 그대로다. 매크로는 위젯이 기억한 id로 찾고 인텐트에 실린 값은 쓰지 않는다.
+3. **`submitManual`에 `runId`**: 위젯·타일이 "실행 중"과 실패 알림을 실행 id로 따라가야 해서, 호출자가 id를 정할 수 있게 선택 인자를 더했다(기본은 지금처럼 무작위).
+4. **실패 알림**: 위젯·타일에서 시작한 실행은 사용자가 직접 눌렀지만 앱을 보고 있지 않으므로 수동 실행으로 보아 알림에서 빼지 않고 **포함**한다(`FailureAlerts.startedAway`). 그 실행 id는 메모리(`LauncherRuns`)에만 있다. 프로세스가 죽은 뒤 복구된 "시작하지 못함" 기록은 이 표시를 잃어 알리지 않는다. 앱 화면의 수동 실행은 그대로 알리지 않는다.
+5. **"실행 중" 표시**: 위젯은 누르는 즉시 이름과 "실행 중…"을 그린다(디스크를 읽기 전에, 위젯이 기억한 이름으로). 기록이 저장되면(`onRecordSaved`) 마지막 결과(✓/✕ 성공·실패·버려짐 + 상대 시각)로 바뀐다. 타일은 누르면 바로 활성, 기록이 저장되면 비활성과 부제. 기록이 끝내 오지 않아도 15분 뒤에는 "실행 중"으로 보지 않는다. 상대 시각은 다시 그릴 때만 바뀐다(위젯은 주기 갱신을 하지 않는다. `updatePeriodMillis=0`).
+6. **다르게 결정한 것**
+   - **타일을 처음 추가했을 때** 선택 화면을 바로 열지 않는다. `onTileAdded`에서는 액티비티를 시작할 수 없어서, 타일이 "매크로 고르기"로 나오고 누르면(또는 길게 누르면) 선택 화면이 열린다.
+   - 잠금 화면에서는 선택 화면뿐 아니라 **실행도** `unlockAndRun`으로 잠금 해제 뒤에 한다(기기와 외부에 효과를 내는 매크로이므로).
+   - 위젯 제공자 `receiver`는 **`exported=false`**. 공식 문서의 Views 위젯 예제가 `false`이고(Glance 예제는 `true`), 시스템 프로세스의 방송은 내보내지 않은 구성요소도 받는다. 에뮬레이터에서 위젯이 갱신되는지 확인 필요(아래).
+   - 누름이 장부에 받아들여지지 않으면(`NOT_ACCEPTED`) 위젯은 이전 모습으로 돌아갈 뿐 알림은 없다. 화면의 수동 실행이 쓰는 안내 메시지 채널은 앱 화면이 있을 때만 의미가 있다.
+7. **매니페스트(보호 수단)**
+   - `LauncherWidgetProvider`(receiver): `exported=false`, `APPWIDGET_UPDATE` 필터.
+   - `LauncherTapReceiver`(receiver): `exported=false`, 필터 없음. 앱이 위젯에 붙인 불변 PendingIntent만 닿는다.
+   - `LauncherTileService`(service): `exported=true`, `android.permission.BIND_QUICK_SETTINGS_TILE`(시스템만 가짐), 필터는 `QS_TILE` 하나.
+   - `LauncherPickerActivity`(activity): `exported=true`(홈 화면과 시스템이 시작). 필터는 `APPWIDGET_CONFIGURE`와 `QS_TILE_PREFERENCES` 둘뿐이고, 다른 액션·위젯 id 0 이하·이 앱 위젯이 아닌 id·이 앱 타일이 아닌 구성요소 이름은 거부하며, 저장하는 매크로는 그 순간 목록에 있는 대상 매크로에 한한다.
+   - 병합 매니페스트 허용 목록과 검사(`app/build.gradle.kts`)에 위 구성요소를 보호 수단과 함께 적고, 선택 화면·타일·제공자의 필터 액션이 정해진 것과 다르면 빌드가 실패한다. `AppManifestTest`도 같은 내용을 확인한다.
+
+**공식 문서로 확인한 것**: 타일 서비스 선언(`exported=true`, `BIND_QUICK_SETTINGS_TILE`, `QS_TILE` 필터, 라벨 18자 이하), `ACTION_QS_TILE_PREFERENCES` 액티비티가 길게 누름을 대신한다는 것, 안전하지 않은 동작은 `unlockAndRun`, `onTileAdded`의 의미(developer.android.com/develop/ui/views/quicksettings-tiles). 위젯 설정 액티비티는 `APPWIDGET_CONFIGURE` 필터로 선언하고 결과에 `EXTRA_APPWIDGET_ID`를 담아 `RESULT_OK`, 취소는 `RESULT_CANCELED`(develop/ui/compose/glance/configuration). 위젯 제공자 선언과 `exported`(develop/ui/compose/glance/create-app-widget, Views 예제는 `false`). `startActivityAndCollapse(Intent)`는 API 34에서 폐기되어 34 이상은 `PendingIntent`로 부른다(lint `StartActivityAndCollapseDeprecated`가 막아서 낮은 버전 분기에만 억제를 달았다).
+
+**테스트(JVM, Robolectric 없음)**: `LauncherRulesTest` 17개(대상 선택 규칙의 `source` 조합·꺼짐·`manual` 없음·삭제 진행 중, 위젯 상태 "찾을 수 없음", 선택 화면 인자 검증, 눌렀을 때 `source`가 실린 수동 실행 제출, 받아들여지지 않은 누름, 15분 뒤 "실행 중" 해제), `FailureAlertsTest` 2개(위젯 실행은 알림·화면 수동 실행은 계속 제외, 버려짐 하루 한 번), `TriggerRuntimeTest` 3개(누름이 장부에 받아들여지고 실행이 `trigger.source`를 봄, 시작 전 누름은 ARRIVED로 기다렸다 실행, 12번 연타는 10개 실행·2개 버려짐), `AppManifestTest` 2개 추가. 수정을 되돌려 실패하는지 확인한 것: 실패 알림 포함 조건, 트리거 값의 `source`, `source` 비교. 모두 9개 테스트가 실패했다가 복구 뒤 통과.
+
+**기기에서만 확인되는 것**: 위젯 갱신(`exported=false` 제공자), 위젯 설정 화면 흐름, 타일 추가·길게 누름·잠금 화면, `goAsync` 시간, 다크 모드 색, 48dp 터치 영역과 접근성 라벨 읽기.
+
+### 리뷰 1회차 반영 (2026-11-28)
+
+1. **깨진 extras로 선택 화면이 죽음**: `pickerRequestOf`가 액션을 먼저 보고 그 액션의 extras만 읽는다(`widgetId`, `tileComponent`는 람다). 읽다가 `RuntimeException`(API 26의 `BadParcelableException` 포함)이 나면 거부(`RESULT_CANCELED`로 종료). 타일 쪽의 옛 `"?"` 반환은 이 거부로 대체했다.
+2. **같은 id로 다시 만든 매크로를 옛 위젯이 실행**: 삭제 절차(`RunPipeline.finishDeletion`)에서 기록을 지운 직후, 장부가 삭제를 끝내기(id가 풀리기) 바로 앞에 `forgetLaunchers`를 끼워 그 매크로를 가리키는 위젯·타일 연결을 지운다(`LauncherBindings.forgetMacro`). 삭제 표시는 이미 확정이라 되돌릴 일이 없고, 다시 시도되면 다시 지운다. 지워진 위젯은 "매크로를 찾을 수 없어요", 타일은 "매크로 고르기".
+3. **다시 그리기가 옛 연결을 되써서 다른 매크로가 실행됨**: 다시 그리기는 연결을 읽기만 한다(이름 되쓰기 삭제. 이름은 연결을 고를 때만 저장되므로 매크로 이름을 바꾸면 위젯의 "기억한 이름"은 옛 이름으로 남지만 그것은 처음 읽히기 전 임시 표시에만 쓰인다). 누름 `PendingIntent`에 그릴 때의 매크로 id를 싣고(`EXTRA_MACRO`), 누름이 현재 연결과 다른 id로 그려진 것이면(`tapTarget`) 실행하지 않고 다시 그리기만 한다.
+4. **첫 시작이 8초를 넘기면 누름이 사라짐**: 누름은 매크로 목록·기록 이력(`mutableSnapshot`)을 기다리지 않는다. 고른 매크로 파일 하나만 읽어(`MacroStore.load`) 대상 규칙(켜짐, `manual`과 `source`, 삭제 진행 중 아님)을 확인하고 장부에 받아들이기까지 수신기 시간 안에 끝낸다. 받아들이는 순간 파일이 같은 파일인지 다시 읽어 비교한다(삭제 뒤 같은 id로 다시 만든 것을 옛 내용으로 실행하지 않게). 장부가 아직 알려지지 않았으면(`TriggerRuntime.canAccept`) 최대 6초 기다리고, 넘기면 `NOT_READY`로 거부하며 위젯·타일이 2분 동안 "실행하지 못했어요"를 보인다(`LauncherRuns.refuse`). 받아들여지지 않은 누름(`NOT_ACCEPTED`)과 수신기 기한(9초) 초과도 같게 알린다. 계획(`ready`)은 받아들이기에 필요하지 않다: 계획이 없으면 장부의 세대를 쓰고, 실행은 기존처럼 복구가 끝난 뒤 시작한다.
+5. **선호 설정 읽기가 메인 스레드를 막음**: 위젯 다시 그리기(`refresh`)·누름 처리·삭제 처리·선택 저장은 IO에서 연결을 읽고 쓴다(`SharedPreferences`는 처음 `edit()`/`get`에서 디스크를 기다린다). 그리기는 한 번에 하나씩, 요청 순서대로(`limitedParallelism(1)`) 해서 마지막 그리기가 가장 새 상태를 읽는다. 타일의 `onStartListening`·`onClick`도 IO에서 읽고 메인에서 그린다.
+6. **매크로 변경 뒤 위젯이 옛 모습**: 저장·복제·켜고 끄기·`macro.enable/disable`·삭제·트리거 변경은 모두 `syncPlan`에서 끝나므로 거기서, 기록이 생길 때는 `afterRecorded`에서 위젯과 타일을 다시 그린다. 매크로별로 고르지 않고 전부 다시 그린다(그리기가 가볍다).
+7. **재시작 뒤 실패 알림 표시를 잃음**: 장부의 발동(`Firing`)에 `source`를 더해 디스크에 남긴다(옛 장부에는 없으므로 null로 읽는다). 기록이 저장될 때(`settle`) 장부에서 읽어 `onRecordSaved`에 싣고, 실패 알림은 그 값(`isLauncherSource`)으로 정한다. 메모리 표시(`FailureAlerts.startedAway` 생성자 인자)는 없앴다. 재시작 뒤 복구된 "시작하지 못함"도 위젯 출처면 알린다.
+8. **"실행 중"이 영원히 남을 수 있음**: 누름 뒤 15분(+1초)에 다시 그리기를 예약한다(`redrawLater`). 같은 방식으로 "실행하지 못했어요"도 2분 뒤 걷힌다. 프로세스가 죽으면 예약도 사라지지만 다음 시작에서 `start()`가 다시 그린다. 실행이 끝나면 즉시 갱신하는 것은 그대로다.
+
+**바꾸지 않은 결정**
+- 위젯을 올린 런처(사용자가 고른 홈 앱)는 누름 `PendingIntent`를 사용자 누름 없이도 보낼 수 있다. 위젯 구조상 피할 수 없고, 사용자가 그 홈 앱에 위젯을 놓기로 한 것이므로 한 번 누르기 실행을 유지한다.
+- 받아들인 뒤 `RUNNING` 전에 프로세스가 죽은 누름은 기존 장부 규칙대로 "시작하지 못함"으로 기록한다. 다시 실행하지 않고, 사용자가 다시 누르면 된다.
+- 다른 앱이 자기가 올리지 않은 위젯 id로 선택 화면을 열 수 있지만, 저장은 사용자가 직접 고를 때만 된다.
+
+**테스트(추가)**: `LauncherRulesTest`(깨진 extras 거부, 액션별 extras만 읽기, 옛 그리기의 누름은 실행 없음, 삭제가 연결을 지움, 선택 파일 하나만 읽는 누름, 장부 준비 실패 거부, 거부 표시), `RunPipelineTest`(삭제 끝 직전에 연결 지움), `TriggerRuntimeTest`(재시작 뒤 복구된 위젯 실행 실패 알림, 화면 실행은 `source` 없음), `FailureAlertsTest`(새 인자). 수정을 Edit로 되돌려 실패를 확인한 것: 1(`catch` 범위), 2(삭제 때 연결 지움 호출·`forgetMacro`), 3(`tapTarget`), 4(장부 준비 확인), 7(기록 때 장부에서 `source` 읽기): 7개 테스트가 실패했다가 복구 뒤 통과. 6(`syncPlan`·`afterRecorded`의 다시 그리기 호출)과 5(IO 전환), 8(예약)은 안드로이드 클래스가 필요해 JVM 테스트로 재현하지 못했다(6은 다시 그릴 때 읽는 상태 규칙만 테스트).
+
+### M3c 병합 (2026-11-28)
+
+리뷰 2회차(Codex, Claude Sonnet) 모두 재현된 차단 없음. 두 리뷰어 모두 바꾸지 않은 결정 3건(런처가 누름 없이 `PendingIntent`를 보낼 수 있음, 받아들인 뒤 죽은 누름은 "시작하지 못함", 다른 앱이 이 앱 위젯 id로 선택 화면을 열 수 있으나 저장은 사용자 선택뿐)을 받아들일 만하다고 판정했다. Codex가 `source` 필드가 없는 이전 장부를 읽어 손상 없이 `source = null`로 읽힘을 확인했다.
+
+에뮬레이터(API 36)에서 확인: 위젯이 런처 목록에 나오고, 놓으면 위젯용 매크로만 고르는 선택 화면, 놓은 위젯이 이름과 상태를 보이고 누르면 실행(`trigger.source = widget`)되어 "✓ 성공"·"✕ 실패 · 방금 전"으로 갱신, 실패는 실패 알림; 타일은 추가 뒤 처음 누르면 선택 화면, 고른 뒤 누르면 실행(`trigger.source = tile`); 충돌·ANR 0건.
+
+후속 과제로 넘긴 지적(모두 코드 읽기에서 나온 타이밍 경합, 기기 미재현):
+- 누름이 매크로 id를 잡은 뒤 파일을 읽기 전에 삭제와 같은 id 재생성이 끝나면 새 매크로가 실행될 수 있다.
+- 위젯을 A에서 B로 다시 고른 직후, 런처가 아직 A를 그리는 동안 누르면 공유된 누름 토큰이 B를 실을 수 있다(`FLAG_UPDATE_CURRENT`).
+- 9초 제한이 장부 받아들이기 직후에 걸리면 위젯은 "실행하지 못했어요"를 보이지만 실제로는 실행된다. 다시 누르면 두 번 실행된다. `tapLauncher` 반환 뒤 실행 중 여부를 보고 판정할 것.
+- 위젯에 실행 중 재누름 방지가 없다(연타하면 두 번 실행).
+- 프로세스가 죽은 뒤에는 "실행 중" 표시가 다음 갱신까지 남을 수 있다.
+- 컴포넌트 없이 연 `QS_TILE_PREFERENCES` 선택 화면에 겹침 방지(`filterTouchesWhenObscured`)가 없다.
+- 필드가 빠진 원본 장부 JSON을 직접 읽는 테스트가 없다(리뷰 실험으로만 확인).

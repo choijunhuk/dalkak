@@ -103,8 +103,16 @@ class RunPipeline(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     /** Called after a record for the macro is on disk. [triggerType] is what started it. */
     private val onRecorded: suspend (macroId: String, triggerType: String) -> Unit = { _, _ -> },
-    /** Called once for each record that was saved (never for a dry run), with what kind of record it is. */
-    private val onRecordSaved: (RunRecord, RunKind) -> Unit = { _, _ -> },
+    /**
+     * Called once for each record that was saved (never for a dry run), with what kind of record it is and the
+     * `source` its firing carried in the ledger (a restart's recovered records too), null when it had none.
+     */
+    private val onRecordSaved: (RunRecord, RunKind, String?) -> Unit = { _, _, _ -> },
+    /**
+     * Removes what points at the macro from the widget and the tile. Runs in the deletion right before the ledger
+     * ends it (the id is free after that), so a macro made again under the id is not the one an old widget runs.
+     */
+    private val forgetLaunchers: (macroId: String) -> Unit = {},
     /**
      * Removes the macro's waiting requests of the delivery queue. Runs in the deletion before the records go, so a
      * delivery that ends later cannot write next to a record that is gone. Throws [IOException] to be tried again.
@@ -364,6 +372,8 @@ class RunPipeline(
 
     /** The firing is DONE in the ledger: its record, then it leaves. Also the way a restart finishes a DONE firing it found. */
     private suspend fun settle(firingId: String, record: RunRecord, yamlHash: String?, kind: RunKind) {
+        // Read before the firing leaves the ledger.
+        val source = ledger.current()?.firings?.get(firingId)?.source
         val saved = retrying("기록") { saveRecord(firingId, record, yamlHash, kind) }
         if (saved == Saved.CANNOT) {
             // Not removed: an accepted outcome never leaves without its record. The status check counts it.
@@ -374,7 +384,7 @@ class RunPipeline(
         if (saved == Saved.SAVED) {
             onRecorded(record.macroId, record.triggerType)
             try {
-                onRecordSaved(record, kind)
+                onRecordSaved(record, kind, source)
             } catch (failure: RuntimeException) {
                 LOGGER.warning("실행 알림을 처리하지 못했습니다: ${failure.javaClass.simpleName}")
             }
@@ -504,6 +514,7 @@ class RunPipeline(
         }
         deleteQueued(macroId)
         runs.deleteMacro(macroId)
+        forgetLaunchers(macroId)
         ledger.transact({ state -> state.forgetMacro(macroId, session) to state.slots.values.filter { it.macroId == macroId }.map { it.key } }) { _, keys ->
             slotsGone(keys)
         }
