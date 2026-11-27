@@ -3,7 +3,10 @@ package app.dalkak.runtime
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
+import android.content.pm.PackageManager
 import android.os.Build
+import app.dalkak.BuildConfig
+import app.dalkak.actions.SmsPermissions
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.StringRes
@@ -683,6 +686,10 @@ class MacroRuntime(private val app: Application) {
                 latestIssueMacroId = issues.maxByOrNull { it.endedAt }?.macroId,
                 usesNotificationTrigger = current.usesNotification,
                 notificationAccessAllowed = app.packageName in NotificationManagerCompat.getEnabledListenerPackages(app),
+                usesSmsReceive = BuildConfig.IS_FULL && current.usesSms,
+                smsReceiveAllowed = app.checkSelfPermission(SmsPermissions.RECEIVE) == PackageManager.PERMISSION_GRANTED,
+                usesSmsSend = BuildConfig.IS_FULL && needs.sendsSms,
+                smsSendAllowed = app.checkSelfPermission(SmsPermissions.SEND) == PackageManager.PERMISSION_GRANTED,
                 unsupportedSsidTriggers = current.problems.count { it.kind == ProblemKind.SSID_NOT_SUPPORTED },
                 firstUnsupportedSsidMacroId = current.problems.firstOrNull { it.kind == ProblemKind.SSID_NOT_SUPPORTED }?.macroId,
                 problemTriggers = others.size,
@@ -758,6 +765,7 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun queueFull(limit: Int) = app.getString(R.string.run_dropped_queue_full, limit)
     override fun tooOften() = app.getString(R.string.run_dropped_too_often)
     override fun notificationsTooOften(limit: Int) = app.getString(R.string.run_dropped_notifications_too_often, limit)
+    override fun smsTooOften(limit: Int) = app.getString(R.string.run_dropped_sms_too_often, limit)
     override fun missedWhileOff() = app.getString(R.string.run_missed_while_off)
     override fun notStartedJournal() = app.getString(R.string.run_not_started_journal)
     override fun notStartedTriggerChanged() = app.getString(R.string.run_not_started_trigger_changed)

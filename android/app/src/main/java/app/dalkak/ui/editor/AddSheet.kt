@@ -146,10 +146,10 @@ private fun ChoiceRow(choice: AddChoice, onClick: () -> Unit) {
         Column(Modifier.padding(start = 8.dp).weight(1f)) {
             Text(choice.title(), style = MaterialTheme.typography.bodyLarge)
             definition?.osNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            if (definition != null && !definition.runsToday()) {
+            definition?.notRunningText()?.let { notRunningText ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Icon(DalkakIcons.Minus, contentDescription = null, tint = LocalDalkakColors.current.warning)
-                    Text(stringResource(R.string.not_running_yet), style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(notRunningText), style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

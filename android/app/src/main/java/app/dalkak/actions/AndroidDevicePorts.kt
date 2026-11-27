@@ -21,7 +21,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -90,6 +92,16 @@ internal class AndroidFailureText(private val context: Context) : FailureText {
             Failure.MACRO_WRITE_FAILED -> R.string.fail_macro_write_failed
             Failure.WIFI_UNREADABLE -> R.string.fail_wifi_unreadable
             Failure.WIFI_SSID_UNSUPPORTED -> R.string.fail_wifi_ssid_unsupported
+            Failure.VIBRATE_NONE -> R.string.fail_vibrate_none
+            Failure.SMS_NUMBER_INVALID -> R.string.fail_sms_number_invalid
+            Failure.SMS_TEXT_EMPTY -> R.string.fail_sms_text_empty
+            Failure.SMS_TOO_LONG -> R.string.fail_sms_too_long
+            Failure.SMS_NO_PERMISSION -> R.string.fail_sms_no_permission
+            Failure.SMS_RADIO_OFF -> R.string.fail_sms_radio_off
+            Failure.SMS_NO_SERVICE -> R.string.fail_sms_no_service
+            Failure.SMS_REFUSED -> R.string.fail_sms_refused
+            Failure.SMS_FAILED -> R.string.fail_sms_failed
+            Failure.SMS_UNKNOWN -> R.string.fail_sms_unknown
         },
     )
 }
@@ -234,6 +246,24 @@ internal class AndroidRingerPort(private val context: Context) : RingerPort {
         AudioManager.RINGER_MODE_SILENT -> "silent"
         AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
         else -> "normal"
+    }
+}
+
+// VibratorManager is API 31; the plain Vibrator service (deprecated from 31 only as an entry point) serves older devices.
+internal class AndroidVibratorPort(private val context: Context) : VibratorPort {
+    @Suppress("DEPRECATION")
+    private val vibrator: Vibrator? by lazy {
+        if (Build.VERSION.SDK_INT >= 31) context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        else context.getSystemService(Vibrator::class.java)
+    }
+
+    override fun available() = vibrator?.hasVibrator() == true
+    override fun start(millis: Long) {
+        vibrator?.vibrate(VibrationEffect.createOneShot(millis, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
+    override fun cancel() {
+        vibrator?.cancel()
     }
 }
 

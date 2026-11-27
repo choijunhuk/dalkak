@@ -29,6 +29,7 @@ class AppManifestTest {
                 "android.permission.SYSTEM_ALERT_WINDOW",
                 "android.permission.ACCESS_NOTIFICATION_POLICY",
                 "android.permission.ACCESS_NETWORK_STATE",
+                "android.permission.VIBRATE",
             ),
             (0 until permissions.length).map { name(permissions.item(it) as Element) }.toSet(),
         )

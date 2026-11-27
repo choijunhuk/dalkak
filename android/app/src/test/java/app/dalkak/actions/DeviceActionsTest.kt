@@ -1,5 +1,6 @@
 package app.dalkak.actions
 
+import app.dalkak.BuildConfig
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
 import app.dalkak.engine.run.BuiltIns
@@ -482,12 +483,12 @@ class DeviceActionsTest {
     // ---- the table of what runs ------------------------------------------------------------------------------
 
     @Test
-    fun everyRegistryActionRunsExceptSmsAndVibrate() {
-        assertEquals(12, ANDROID_ACTION_IDS.size)
+    fun everyRegistryActionRunsExceptSmsSendInThePlayBuild() {
+        // vibrate is in both builds; sms.send only in full (the play build has no handler for it).
+        assertEquals(if (BuildConfig.IS_FULL) 14 else 13, ANDROID_ACTION_IDS.size)
         val registry = Registry.definitions.filter { it.kind == Kind.ACTION }.map { it.id }.toSet()
         val missing = registry - ANDROID_ACTION_IDS - BuiltIns.actions
-        // vibrate is neither one of the twelve nor built in: it needs the VIBRATE permission, which this piece does not add.
-        assertEquals(setOf("sms.send", "vibrate"), missing)
+        assertEquals(if (BuildConfig.IS_FULL) emptySet() else setOf("sms.send"), missing)
         assertTrue(ANDROID_ACTION_IDS.all { it in registry })
         assertTrue("wifi.is_connected" in ANDROID_CONDITION_IDS)
     }

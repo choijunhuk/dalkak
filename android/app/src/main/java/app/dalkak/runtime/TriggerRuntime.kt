@@ -15,6 +15,8 @@ import app.dalkak.triggers.LedgerState
 import app.dalkak.triggers.NotificationDedupe
 import app.dalkak.triggers.NotificationInfo
 import app.dalkak.triggers.NotificationRules
+import app.dalkak.triggers.SmsInfo
+import app.dalkak.triggers.SmsRules
 import app.dalkak.triggers.Outcome
 import app.dalkak.triggers.RateLimiter
 import app.dalkak.triggers.Registration
@@ -112,6 +114,7 @@ class TriggerRuntime(
     private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
     private val notificationLimiter = RateLimiter(max = NOTIFICATION_LIMIT, windowMillis = 60_000L)
     private val notificationSeen = NotificationDedupe()
+    private val smsLimiter = RateLimiter(max = NOTIFICATION_LIMIT, windowMillis = 60_000L)
 
     /** A notification waiting for the runtime, and the end of its handling (the [Job] the listener's call returns). */
     private class QueuedNotification(val info: NotificationInfo, val done: CompletableDeferred<Unit>)
@@ -770,6 +773,57 @@ class TriggerRuntime(
         ) { TriggerEvents.notification(info, now) }
     }
 
+    /** A text message waiting for the runtime, and what ends the broadcast that carried it. */
+    private val smsIntake = Channel<Pair<List<SmsInfo>, () -> Unit>>(Channel.UNLIMITED)
+    private val smsQueued = AtomicInteger()
+
+    /**
+     * Messages of one `SMS_RECEIVED` broadcast (on the main thread). They go into an ordered queue (one consumer on
+     * [io], like notifications) because accepting writes the ledger; [done] runs when they are handled, so the receiver
+     * holds the broadcast open until then. A queue past [SMS_QUEUE_LIMIT] refuses the new broadcast (counted in the log, no
+     * content) and ends it at once. Nothing of a message is ever logged.
+     */
+    fun receiveSms(messages: List<SmsInfo>, done: () -> Unit) {
+        if (smsQueued.get() >= SMS_QUEUE_LIMIT) {
+            LOGGER.warning("문자 대기열이 가득 차 새 문자를 버립니다.")
+            done()
+            return
+        }
+        smsQueued.incrementAndGet()
+        smsIntake.trySend(messages to done)
+    }
+
+    private suspend fun handleQueuedSms() {
+        for ((messages, done) in smsIntake) {
+            try {
+                // A broadcast may be held a short time only; a runtime that is not ready by then still takes the messages, the receiver just stops waiting.
+                messages.forEach { onSms(it) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: RuntimeException) {
+                LOGGER.warning("문자를 처리하지 못했습니다: ${failure.javaClass.simpleName}")
+            } finally {
+                smsQueued.decrementAndGet()
+                done()
+            }
+        }
+    }
+
+    /**
+     * Starts every macro with a matching `sms.received` trigger: one macro once however many of its triggers match,
+     * at most [NOTIFICATION_LIMIT] times a minute for each macro (the same value as notifications), all of one message
+     * in one transaction. Waits for the plan like [onNotification]. Returns how many macros it started. The `play`
+     * build has no such trigger in its plan, so nothing matches there.
+     */
+    suspend fun onSms(info: SmsInfo): Int {
+        ready.await()
+        val now = clock.now()
+        return fireLimited(
+            plan.registrations.filter { (it.spec as? TriggerSpec.SmsReceived)?.let { spec -> SmsRules.matches(spec, info) } == true },
+            smsLimiter, now, dropped = { messages.smsTooOften(NOTIFICATION_LIMIT) },
+        ) { TriggerEvents.sms(info, now) }
+    }
+
     /** [matching] (the registrations an event is for) become firings, one per macro, within what [limiter] allows. */
     private fun fireLimited(
         matching: List<Registration>, limiter: RateLimiter, now: Instant,
@@ -886,6 +940,7 @@ class TriggerRuntime(
     // Last, after every property: the consumer starts on another thread and reads them.
     init {
         scope.launch(io) { handleQueuedNotifications() }
+        scope.launch(io) { handleQueuedSms() }
     }
 
     companion object {
@@ -899,6 +954,9 @@ class TriggerRuntime(
 
         /** Runs of one macro a minute from notifications (a busy chat room posts faster than that; `intent.received` allows 6). */
         const val NOTIFICATION_LIMIT = 20
+
+        /** Broadcasts of text messages waiting for the runtime: messages are rare next to notifications, so a small bound. */
+        const val SMS_QUEUE_LIMIT = 16
         private const val UNKNOWN_GENERATION = -1L
         private const val RETRY_MILLIS = 60_000L
         private const val DAY_MILLIS = 24L * 3_600_000L

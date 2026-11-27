@@ -21,13 +21,15 @@ enum class Failure {
     TTS_INIT, TTS_LANGUAGE, TTS_FAILED,
     MACRO_ID_INVALID, MACRO_NOT_FOUND, MACRO_DELETING, MACRO_UNREADABLE, MACRO_WRITE_FAILED,
     WIFI_UNREADABLE, WIFI_SSID_UNSUPPORTED,
+    VIBRATE_NONE,
+    SMS_NUMBER_INVALID, SMS_TEXT_EMPTY, SMS_TOO_LONG, SMS_NO_PERMISSION, SMS_RADIO_OFF, SMS_NO_SERVICE, SMS_REFUSED, SMS_FAILED, SMS_UNKNOWN,
 }
 
 fun interface FailureText {
     fun of(failure: Failure): String
 }
 
-private fun FailureText.fail(failure: Failure): Nothing = throw ActionFailure(of(failure))
+internal fun FailureText.fail(failure: Failure): Nothing = throw ActionFailure(of(failure))
 
 // ---- ports: every platform call sits behind one of these, so JVM tests can swap it ----------------------
 

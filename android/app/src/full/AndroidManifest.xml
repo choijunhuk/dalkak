@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the `full` build (GitHub distribution) reads and sends text messages. The `play` build has none of this: Play policy
+     allows these permissions only for a default SMS app or a few exceptions (design doc, section 3). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- sms.received. A runtime permission: asked once, when a macro that waits for a message is saved or turned on. -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <!-- sms.send. A runtime permission too. -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+
+    <!-- Devices without a phone can install the app; the SMS steps then fail with a plain message. -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+
+    <application>
+        <!-- sms.received. Exported because the system sends the broadcast; android.permission.BROADCAST_SMS is required of the sender
+             (Telephony.Sms.Intents.SMS_RECEIVED_ACTION documentation), and only the telephony system holds it. -->
+        <receiver
+            android:name=".triggers.SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

@@ -56,6 +56,15 @@ data class ParameterSpec(
     }
 }
 
+/**
+ * Actions the engine never repeats, whatever the step's `retry` says: a second attempt after a failure whose outcome is
+ * unknown (the send may have gone out) would send the same message twice. `sms.send` is the one today.
+ */
+val NO_RETRY_ACTIONS: Set<String> = setOf("sms.send")
+
+/** Actions whose handler gets the step's `timeout` (in milliseconds) as an extra parameter, to keep its own deadline inside the step's. */
+val TIMEOUT_AWARE_ACTIONS: Set<String> = setOf("http.request", "sms.send")
+
 fun ParameterType.accepts(value: Any?): Boolean = when (this) {
     ParameterType.STRING -> value is String
     ParameterType.INTEGER -> value is Byte || value is Short || value is Int || value is Long

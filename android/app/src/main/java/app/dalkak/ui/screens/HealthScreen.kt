@@ -80,6 +80,8 @@ private fun healthMessage(item: HealthItem): String {
         )
         HealthItemId.POLICY_ACCESS -> stringResource(if (ok) R.string.health_policy_ok else R.string.health_policy_attention)
         HealthItemId.NOTIFICATION_ACCESS -> stringResource(if (ok) R.string.health_notification_access_ok else R.string.health_notification_access_attention)
+        HealthItemId.SMS_RECEIVE_PERMISSION -> stringResource(if (ok) R.string.health_sms_receive_ok else R.string.health_sms_receive_attention)
+        HealthItemId.SMS_SEND_PERMISSION -> stringResource(if (ok) R.string.health_sms_send_ok else R.string.health_sms_send_attention)
         HealthItemId.WIFI_NAME_UNSUPPORTED -> stringResource(R.string.health_wifi_name_attention, item.count)
         HealthItemId.UNDELIVERED -> stringResource(
             if (item.detail < 1) R.string.health_undelivered_recent else R.string.health_undelivered_attention, item.count, item.detail,
@@ -101,6 +103,7 @@ private fun healthActionLabel(action: HealthAction): String = stringResource(
         HealthAction.OPEN_OVERLAY_SETTINGS -> R.string.health_overlay_action
         HealthAction.OPEN_POLICY_SETTINGS -> R.string.health_policy_action
         HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS -> R.string.health_notification_access_action
+        HealthAction.REQUEST_SMS_PERMISSION -> R.string.health_sms_action
     },
 )
 

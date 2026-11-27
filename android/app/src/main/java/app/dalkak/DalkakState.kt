@@ -8,6 +8,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.dalkak.actions.SmsPermissions
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.RunContext
 import app.dalkak.engine.run.RunRecord
@@ -72,13 +73,41 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
 
     suspend fun deliveries(macroId: String, runId: String): List<DeliveryView> = runtime.deliveries(macroId, runId)
 
+    /** The text message permissions to explain and ask for now (the `full` build only); null when nothing is to be asked. */
+    val smsExplain = MutableStateFlow<List<String>?>(null)
+
+    /**
+     * Asked once, the first time a saved or turned-on macro needs a text message permission that is missing (like the
+     * notification permission: after this, the status check carries the button). Never in the `play` build.
+     */
+    private fun askSmsPermissions(document: MacroDoc, enabled: Boolean = document.metadata.enabled) {
+        if (!BuildConfig.IS_FULL || !enabled ||preferences.getBoolean(ASKED_SMS, false)) return
+        val missing = SmsPermissions.neededBy(document).filter { app.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) smsExplain.value = missing
+    }
+
+    fun smsPermissionResult() {
+        preferences.edit { putBoolean(ASKED_SMS, true) }
+        smsExplain.value = null
+        runtime.refreshHealth()
+    }
+
+    fun dismissSmsExplain() {
+        preferences.edit { putBoolean(ASKED_SMS, true) }
+        smsExplain.value = null
+    }
+
     suspend fun save(editorId: String, yaml: String, previousId: String?): StoredMacro? =
-        runtime.save(editorId, yaml, previousId)
+        runtime.save(editorId, yaml, previousId)?.also { askSmsPermissions(it.document) }
 
     suspend fun duplicate(id: String, newId: String, newName: String): StoredMacro? =
         runtime.duplicate(id, newId, newName)
 
-    fun setEnabled(id: String, enabled: Boolean) = runtime.setEnabled(id, enabled)
+    fun setEnabled(id: String, enabled: Boolean) {
+        runtime.setEnabled(id, enabled)
+        if (enabled) runtime.snapshot.value.macros.firstOrNull { it.document.metadata.id == id }
+            ?.let { askSmsPermissions(it.document, enabled = true) }
+    }
 
     fun delete(id: String) {
         pendingPermission.removeAll { it.macro.document.metadata.id == id }
@@ -159,6 +188,7 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val ASKED_NOTIFICATIONS = "asked_notifications"
+        const val ASKED_SMS = "asked_sms"
     }
 }
 

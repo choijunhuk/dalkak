@@ -15,6 +15,7 @@ import app.dalkak.engine.model.StepOptions
 import app.dalkak.engine.model.WhenOffline
 import app.dalkak.engine.model.durationMillis
 import app.dalkak.engine.registry.Kind
+import app.dalkak.engine.registry.NO_RETRY_ACTIONS
 import app.dalkak.engine.registry.ParameterType
 import app.dalkak.engine.registry.Registry
 import app.dalkak.engine.registry.Risk
@@ -289,6 +290,9 @@ object MacroValidator {
                 }
                 if (retry.whenOffline == WhenOffline.QUEUE && options.saveAs != null) {
                     error("$path.save_as", fallback, "대기열로 보낸 요청은 응답을 다음 단계에 넘길 수 없어요", IssueCode.QUEUED_SAVE_AS)
+                }
+                if (typeId in NO_RETRY_ACTIONS && retry.max > 0) {
+                    warning("$path.retry", fallback, "${typeId}는 같은 문자가 두 번 가지 않도록 다시 시도하지 않아요. retry는 무시돼요.")
                 }
                 if (retry.max !in 0..MAX_RETRIES) error("$path.retry.max", fallback, "retry.max는 0부터 $MAX_RETRIES 사이여야 합니다.", IssueCode.RETRY_MAX_RANGE)
                 if (durationMillis(retry.backoff)?.let { it <= MAX_RETRY_BACKOFF_MILLIS } != true) {

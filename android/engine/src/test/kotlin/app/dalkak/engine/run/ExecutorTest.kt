@@ -884,6 +884,38 @@ class ExecutorTest {
         assertEquals(emptySet(), seenActions.toSet() intersect BuiltIns.actions)
     }
 
+    @Test
+    fun smsSendIsNeverRetriedAndGetsTheStepTimeoutButAnotherActionStillRetries() = runTest {
+        val document = macro("""
+            do:
+              - sms.send:
+                  to: '+821012345678'
+                  text: hi
+                  retry: {max: 3}
+                  timeout: 5s
+        """)
+        var attempts = 0
+        var timeout: Any? = null
+        val result = Executor(ActionHandler { _, params -> attempts++; timeout = params["timeout"]; throw ActionFailure("unknown") })
+            .run(document, RunContext(event))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertEquals(1, attempts)
+        assertEquals(5_000L, timeout)
+
+        var notifyAttempts = 0
+        Executor(ActionHandler { _, _ -> notifyAttempts++; throw ActionFailure("no") })
+            .run(macro("do:\n  - notify:\n      title: t\n      text: x\n      retry: {max: 2}"), RunContext(event))
+        assertEquals(3, notifyAttempts)
+    }
+
+    @Test
+    fun smsSendWithRetryGetsAValidatorWarning() {
+        val document = macro("do:\n  - sms.send:\n      to: '+821012345678'\n      text: hi\n      retry: {max: 2}")
+        val issues = MacroValidator.validate(document)
+        assertTrue(issues.any { it.severity == app.dalkak.engine.validate.Severity.WARNING && it.path.endsWith("retry") })
+        assertTrue(issues.none { it.severity == app.dalkak.engine.validate.Severity.ERROR })
+    }
+
     private fun macro(body: String, id: String = "test-macro"): MacroDoc =
         parse("dalkak: 1\nid: $id\nname: Test\nversion: 1.0.0\nwhen: [{manual: {}}]\n" + body.trimIndent())
 

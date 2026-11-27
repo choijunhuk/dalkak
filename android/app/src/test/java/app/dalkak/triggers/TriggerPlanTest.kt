@@ -216,7 +216,7 @@ class TriggerPlanTest {
             setOf(
                 "manual", "time.at", "time.every", "battery.level", "power.connected", "power.disconnected", "boot.completed", "intent.received",
                 "wifi.connected", "wifi.disconnected", "notification.received",
-            ),
+            ) + if (app.dalkak.BuildConfig.IS_FULL) setOf("sms.received") else emptySet(),
             ANDROID_TRIGGER_IDS,
         )
         // Every id in the table is a trigger the registry knows.

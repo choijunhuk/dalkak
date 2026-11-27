@@ -71,8 +71,13 @@ val allowedPermissions = setOf(
     "android.permission.SYSTEM_ALERT_WINDOW",
     "android.permission.ACCESS_NOTIFICATION_POLICY",
     "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.VIBRATE",
     // The signature-level "<applicationId>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" that androidx.core adds is added per variant below.
 )
+
+// Text messages exist in the full variant only (src/full/AndroidManifest.xml). The play variant is checked against the list above
+// as it is, so a text message permission or receiver in it fails the build.
+val fullOnlyPermissions = setOf("android.permission.RECEIVE_SMS", "android.permission.SEND_SMS")
 
 // Every component in the merged manifest: its permission when it is exported, "-" when it is not exported.
 val allowedComponents = mapOf(
@@ -94,6 +99,9 @@ val allowedComponents = mapOf(
     "androidx.profileinstaller.ProfileInstallReceiver" to "android.permission.DUMP",
 )
 
+// Only the full variant has these. The system sends SMS_RECEIVED, so the receiver is exported; BROADCAST_SMS keeps every other sender out.
+val fullOnlyComponents = mapOf("app.dalkak.triggers.SmsReceiver" to "android.permission.BROADCAST_SMS")
+
 androidComponents {
     onVariants { variant ->
         val capitalized = variant.name.replaceFirstChar { it.uppercase() }
@@ -101,8 +109,9 @@ androidComponents {
             val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
             inputs.file(manifest)
             val applicationId = variant.applicationId
-            val permissionsAllowed = allowedPermissions
-            val componentsAllowed = allowedComponents
+            val isFull = variant.flavorName == "full"
+            val permissionsAllowed = if (isFull) allowedPermissions + fullOnlyPermissions else allowedPermissions
+            val componentsAllowed = if (isFull) allowedComponents + fullOnlyComponents else allowedComponents
             doLast {
                 val document = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply { isNamespaceAware = false }
                     .newDocumentBuilder().parse(manifest.get().asFile)
@@ -181,6 +190,18 @@ androidComponents {
                     val found = actionsOf(component)
                     if (found != null && found != wanted) problems += "$component intent filter actions differ: $found"
                 }
+                if (isFull) {
+                    val receivers = document.getElementsByTagName("receiver")
+                    val sms = (0 until receivers.length).map { receivers.item(it) as org.w3c.dom.Element }
+                        .firstOrNull { attr(it, "name") == "app.dalkak.triggers.SmsReceiver" }
+                    if (sms == null) {
+                        problems += "SMS receiver missing from the merged manifest of the full variant"
+                    } else {
+                        val actions = sms.getElementsByTagName("action")
+                        val names = (0 until actions.length).map { attr(actions.item(it) as org.w3c.dom.Element, "name") }
+                        if (names != listOf("android.provider.Telephony.SMS_RECEIVED")) problems += "SMS receiver intent filter actions differ: $names"
+                    }
+                }
                 if (problems.isNotEmpty()) {
                     throw GradleException("Merged manifest of $capitalized differs from the allow list in app/build.gradle.kts:\n" + problems.joinToString("\n") { "  - $it" })
                 }
@@ -193,4 +214,11 @@ androidComponents {
 // release build needs no signing) hangs on them.
 tasks.matching { it.name.matches(Regex("test(Play|Full)DebugUnitTest")) }.configureEach {
     dependsOn(Callable { tasks.matching { it.name.startsWith("verifyMergedManifest") }.toList() })
+    // SmsBuildVariantTest reads this variant's merged manifest and fails when the file is missing.
+    dependsOn("process${name.removePrefix("test").removeSuffix("UnitTest")}Manifest")
+}
+
+// The gate runs only testPlayDebugUnitTest, so it also runs the full variant's own tests (src/testFull).
+tasks.matching { it.name == "testPlayDebugUnitTest" }.configureEach {
+    dependsOn("testFullDebugUnitTest")
 }

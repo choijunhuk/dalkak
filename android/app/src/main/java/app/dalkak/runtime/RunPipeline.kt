@@ -43,6 +43,7 @@ interface RunMessages {
 
     /** The same for notifications, which have a limit of their own. */
     fun notificationsTooOften(limit: Int): String = tooOften()
+    fun smsTooOften(limit: Int): String = tooOften()
     fun missedWhileOff(): String
     fun notStartedJournal(): String
     fun notStartedTriggerChanged(): String

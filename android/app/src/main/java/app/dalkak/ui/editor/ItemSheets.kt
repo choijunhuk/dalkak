@@ -225,7 +225,7 @@ fun DefinitionSheet(
     ) {
         Text(definition.describe(params), style = MaterialTheme.typography.bodyLarge)
         definition.osNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (!definition.runsToday()) NotRunningNote()
+        definition.notRunningText()?.let { NotRunningNote(it) }
         if (definition.kind == Kind.TRIGGER && definition.id.startsWith("wifi.") && (params["ssid"] as? String).orEmpty().isNotEmpty()) {
             Text(stringResource(R.string.trigger_wifi_ssid_unsupported), style = MaterialTheme.typography.bodySmall, color = LocalDalkakColors.current.warning)
         }
@@ -258,10 +258,10 @@ fun DefinitionSheet(
 }
 
 @Composable
-fun NotRunningNote() {
+fun NotRunningNote(@androidx.annotation.StringRes text: Int = R.string.not_running_yet) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(DalkakIcons.Minus, contentDescription = null, tint = LocalDalkakColors.current.warning)
-        Text(stringResource(R.string.not_running_yet), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(text), style = MaterialTheme.typography.bodySmall)
     }
 }
 

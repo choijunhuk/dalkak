@@ -15,7 +15,9 @@ import app.dalkak.engine.model.WhenOffline
 import app.dalkak.engine.spi.QueueParams
 import app.dalkak.engine.model.durationMillis
 import app.dalkak.engine.registry.Kind
+import app.dalkak.engine.registry.NO_RETRY_ACTIONS
 import app.dalkak.engine.registry.Registry
+import app.dalkak.engine.registry.TIMEOUT_AWARE_ACTIONS
 import app.dalkak.engine.registry.accepts
 import app.dalkak.engine.spi.ActionHandler
 import app.dalkak.engine.spi.Clock
@@ -210,7 +212,7 @@ class Executor(
             }
             val start = clock.monotonicMillis()
             val options = (item as? Step.Action)?.options ?: StepOptions()
-            val retries = if (context.dryRun) 0 else options.retry?.max?.coerceIn(0, MAX_RETRIES) ?: 0
+            val retries = if (context.dryRun || item.typeId in NO_RETRY_ACTIONS) 0 else options.retry?.max?.coerceIn(0, MAX_RETRIES) ?: 0
             try {
                 while (true) {
                     trace.attempts++
@@ -270,7 +272,7 @@ class Executor(
                     val params = resolved(frame, item.typeId, Kind.ACTION, item.parameters)
                     trace.input = snapshotFields(summarizeActionInput(item.typeId, params, item.options))
                     val http = item.typeId == "http.request"
-                    val timeout = if (http) item.options.timeout?.let(::durationMillis) else null
+                    val timeout = if (item.typeId in TIMEOUT_AWARE_ACTIONS) item.options.timeout?.let(::durationMillis) else null
                     val queued = http && item.options.retry?.whenOffline == WhenOffline.QUEUE
                     var actionParams = if (timeout == null) params else params + ("timeout" to timeout)
                     if (queued) {
