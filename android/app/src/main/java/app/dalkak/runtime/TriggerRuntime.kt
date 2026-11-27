@@ -2,17 +2,19 @@ package app.dalkak.runtime
 
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.RunContext
+import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.service.ServiceSupervisor
-import app.dalkak.store.MacroStore
+import app.dalkak.store.MacroSource
 import app.dalkak.store.RunKind
-import app.dalkak.store.RunStore
+import app.dalkak.store.StoredMacro
 import app.dalkak.triggers.AlarmSlot
-import app.dalkak.triggers.Arrival
+import app.dalkak.triggers.Firing
 import app.dalkak.triggers.FiringLedger
-import app.dalkak.triggers.LedgerReadException
+import app.dalkak.triggers.Outcome
 import app.dalkak.triggers.RateLimiter
 import app.dalkak.triggers.Registration
+import app.dalkak.triggers.Stage
 import app.dalkak.triggers.TriggerEvents
 import app.dalkak.triggers.TriggerPlan
 import app.dalkak.triggers.TriggerSpec
@@ -21,7 +23,7 @@ import app.dalkak.triggers.planTriggers
 import java.io.IOException
 import java.time.ZoneId
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -42,23 +44,25 @@ data class AlarmFiring(
     val key: String get() = "$macroId#$index"
 }
 
-/** [current] is false when the alarm's slot has moved on or is gone, so this firing must not run. */
-class AlarmTicket(val firing: AlarmFiring, val current: Boolean)
+/** An alarm firing the ledger accepted: it is ARRIVED on disk and waits to be run. */
+class AlarmTicket(val firing: AlarmFiring)
 
 /**
- * The firing ledger in motion. Every firing of a trigger gets an id, leaves an arrival mark on disk
- * before anything else is done with it, and ends with exactly one record under that id: a run
- * (success, failure or skipped), interrupted, not started, dropped or missed. Nothing here needs
- * Android: alarms, the service, notices and the clock come in through [AlarmPort], [ServiceSupervisor],
- * [Notices] and [Clock].
+ * Triggers in motion: alarms, broadcasts, boots and manual runs become firings in the ledger, and the plan
+ * of the enabled macros becomes the alarm slots. Every firing exists from the moment its arrival is
+ * committed to the ledger and ends with at most one record (exactly one once storage works). Nothing here
+ * needs Android: alarms, the service, notices and the clock come in through ports.
  *
- * Start order matters (see [publish]): the plan is made and published before [ready] is released, so
- * an alarm that wakes a fresh process waits for a plan instead of seeing an empty one.
+ * Start order: [recoverStale] (firings a process that died left), then [releaseStart] (plan published,
+ * slots put in line, boot checked) and only then are this process's firings run. Firings that arrive
+ * before that are accepted (ARRIVED) and wait.
+ *
+ * Lock order: plan lock (coroutine mutex) before a macro's record lock (in the pipeline) before the ledger
+ * lock. Inside the ledger lock only the state is computed and written, and alarms are set or cancelled.
  */
 class TriggerRuntime(
     private val scope: CoroutineScope,
-    private val macros: MacroStore,
-    private val runs: RunStore,
+    private val macros: MacroSource,
     private val pipeline: RunPipeline,
     private val ledger: FiringLedger,
     private val alarms: AlarmPort,
@@ -69,38 +73,50 @@ class TriggerRuntime(
     private val docs: () -> List<MacroDoc>,
     /** Ids of macro files that exist but cannot be read now. Their slots are kept: only what the user turned off or deleted is let go. */
     private val unreadableIds: () -> Set<String> = { emptySet() },
+    /** False while the macro folder could not be read: an unknown inventory must not look like "no macros". */
+    private val listingKnown: () -> Boolean = { true },
+    private val bootCount: () -> Int? = { null },
     private val intentEnabled: () -> Boolean = { true },
     private val zone: () -> ZoneId = { ZoneId.systemDefault() },
     private val waitMillis: Long = ALARM_WAIT_MILLIS,
 ) {
+    /** This process. A firing in the ledger with another session was left by a process that died. */
+    private val session = UUID.randomUUID().toString()
+
+    /** The plan is published (the service and the status check wait for this). */
     private val ready = CompletableDeferred<Unit>()
+
+    /** The firings left by a dead process are settled and the slots are in line: this process's firings may run. */
+    private val recovered = CompletableDeferred<Unit>()
+    private val staleSettled = AtomicBoolean(false)
     private val planLock = Mutex()
-    private val bootLock = Mutex()
-    private val commitLock = Any()
-
-    /** Firings that arrived in this process and have no final record yet. A restart's cleanup leaves them alone. */
-    private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
-
-    /** Test seam: runs inside the slot lock, right before an alarm is checked against the disk and set. */
-    internal var beforeAlarmSet: (AlarmSlot) -> Unit = {}
-
     private val serviceLock = Any()
 
-    /** The alarm schedule could not be written the last time it was changed (disk full and the like). */
+    /** The plan and the macro generations it was made with, read together by every trigger. */
+    private class Published(val plan: TriggerPlan, val generations: Map<String, Long>) {
+        fun generation(macroId: String) = generations[macroId] ?: 0L
+    }
+
+    @Volatile
+    private var published = Published(TriggerPlan(emptyList(), emptyList()), emptyMap())
+
+    val plan: TriggerPlan get() = published.plan
+
+    /** The last change of the alarm slots could not be written (disk full and the like). */
     @Volatile
     var scheduleSaveFailed = false
         private set
 
-    val activeRuns: Int get() = pipeline.activeRuns()
-
+    /** The ledger could not be read: everything waits ("held"). */
     @Volatile
-    var plan: TriggerPlan = TriggerPlan(emptyList(), emptyList())
+    var ledgerUnreadable = false
         private set
 
+    val activeRuns: Int get() = pipeline.activeRuns()
+
     init {
-        // The number is not passed on: each call reads the current one inside the lock, so a late "0" from a
-        // run that ended cannot take the service down after a newer submission.
+        // Each call reads the current number inside the lock, so a late "0" cannot take the service down after a newer submission.
         pipeline.onActivity = { updateService() }
     }
 
@@ -108,365 +124,158 @@ class TriggerRuntime(
 
     val isReady: Boolean get() = ready.isCompleted
 
-    /** Called by the pipeline when a firing has its final record: its arrival mark can go. */
-    fun settle(firingId: String) {
-        try {
-            ledger.resolve(firingId)
-        } catch (failure: IOException) {
-            LOGGER.warning("도착 표시를 지우지 못했습니다. 다음 대조에서 다시 확인합니다: $firingId")
-        } catch (failure: IllegalArgumentException) {
-            LOGGER.warning("올바르지 않은 도착 표시입니다: $firingId")
+    /** Damaged ledger put aside in the last 24 hours (the status check shows it). */
+    fun ledgerDamageLast24h(): Int {
+        val at = ledger.current()?.damagedAtMillis ?: return 0
+        return if (clock.now().toEpochMilli() - at < DAY_MILLIS) 1 else 0
+    }
+
+    // ---- the ledger is known or held -------------------------------------------------------------
+
+    /**
+     * True when the ledger is known. Reading is tried again at every call while it is not, so the next trigger
+     * or screen opening is the next chance. While it is unknown nothing runs, no alarm is set or cancelled,
+     * nothing is erased, and the user is told.
+     */
+    private fun ensureKnown(finishStart: Boolean = true): Boolean {
+        val load = ledger.load()
+        if (load == FiringLedger.Load.UNKNOWN) {
+            if (!ledgerUnreadable) {
+                ledgerUnreadable = true
+                notices.ledgerUnreadable()
+            }
+            return false
         }
-        inFlight.remove(firingId)
+        if (load == FiringLedger.Load.KNOWN) return true
+        ledgerUnreadable = false
+        if (load == FiringLedger.Load.LOADED_AFTER_DAMAGE) notices.ledgerDamaged()
+        // Read for the first time in the middle of a process that started without it: finish the start now.
+        if (finishStart && ready.isCompleted) scope.launch { applyPlan(rearm = true) }
+        return true
     }
 
     // ---- start --------------------------------------------------------------------------------
 
-    /**
-     * First step of a start: settle what the process that died left (journal entries, then arrival marks).
-     * The rule everywhere below: what cannot be read is unknown, and unknown is never "nothing" or "done".
-     * For an id whose state is unknown nothing runs, no record is written, nothing is erased or moved, the
-     * user is told once, and the next start looks again.
-     */
-    suspend fun recoverStale(liveMacroIds: Set<String>?) {
-        try {
-            pipeline.recoverInterrupted(liveMacroIds)
-            val left = pipeline.journalScan()
-            noteReadable("journal")
-            // A journal entry that is still there is a run whose result could not be settled (the "interrupted" record
-            // was not saved), and a file that cannot be read may be one. Its arrival mark must not be settled as "not
-            // started": the run may have started. The id is held and its slot moved on; the next start settles it first.
-            (left.entries.map { it.runId } + left.unreadable).forEach { id -> if (inFlight.add(id)) moveSlotPast(id) }
-            if (left.unreadable.isNotEmpty()) noteUnreadable("journal")
-            settleCorruptJournal(left.corrupt, liveMacroIds)
-        } catch (failure: IOException) {
-            // The journal cannot be listed: whether any run is unsettled is unknown, so no arrival mark is settled either.
-            noteUnreadable("journal")
-            return
-        }
-        reconcileArrivals(liveMacroIds)
-        tellAboutLedgerDamage()
+    /** First step of a start, before the screen's snapshot is made: what a process that died left is settled. */
+    fun recoverStale(liveMacroIds: Set<String>?) {
+        if (!ensureKnown() || liveMacroIds == null || !staleSettled.compareAndSet(false, true)) return
+        pipeline.recover(session, liveMacroIds)
     }
 
-    /**
-     * A journal file that was read to the end and is not a valid entry: proven damage. What it said (a run that
-     * was accepted, maybe running) is gone; if the firing has an arrival mark, the honest record is "interrupted,
-     * may have run". Without a mark nothing says which macro it was, so it is only counted.
-     */
-    private suspend fun settleCorruptJournal(ids: Set<String>, liveMacroIds: Set<String>?) {
-        if (ids.isEmpty()) return
-        val marks = try {
-            ledger.scanMarks().marks.associateBy { it.firingId }
-        } catch (failure: IOException) {
-            noteUnreadable("marks")
-            return
-        }
-        for (id in ids) {
-            if (!inFlight.add(id)) continue
-            val mark = marks[id]
-            val settled = if (mark == null || (liveMacroIds != null && mark.macroId !in liveMacroIds)) true else {
-                moveSlotPast(id) && pipeline.recordSystem(
-                    mark.macroId, mark.macroVersion, mark.typeId, RunKind.INTERRUPTED, messages.interrupted(true), id,
-                )
-            }
-            if (!settled) continue
-            try {
-                pipeline.journalFinish(id)
-                ledger.recordDamage()
-            } catch (failure: IOException) {
-                LOGGER.warning("망가진 일지를 치우지 못했습니다: $id")
-            }
-            if (mark == null) inFlight.remove(id)
-        }
-    }
+    /** Last step of a start, after the snapshot exists: publish the plan, put the slots in line, check the boot, let runs go. */
+    suspend fun releaseStart() = applyPlan(rearm = true)
 
-    // ---- what could not be read ---------------------------------------------------------------
-
-    private val unreadableSources = ConcurrentHashMap.newKeySet<String>()
-
-    /** True while some ledger, journal or state file cannot be read (shown by the status check). */
-    val ledgerUnreadable: Boolean get() = unreadableSources.isNotEmpty()
-
-    private fun noteUnreadable(source: String) {
-        if (unreadableSources.add(source)) notices.ledgerUnreadable()
-    }
-
-    private fun noteReadable(source: String) {
-        unreadableSources.remove(source)
-    }
-
-    private fun noteUnreadableIfRead(failure: IOException, source: String) {
-        if (failure is LedgerReadException) noteUnreadable(source)
-    }
-
-    /** Damaged ledger files put aside in the last 24 hours (shown by the status check). */
-    fun ledgerDamageLast24h(): Int = try {
-        ledger.damageSince(System.currentTimeMillis() - 24L * 3_600_000L)
-    } catch (failure: IOException) {
-        0
-    } catch (failure: RuntimeException) {
-        0
-    }
-
-    private fun tellAboutLedgerDamage() {
-        try {
-            if (ledger.takeDamageNotice()) notices.ledgerDamaged()
-        } catch (failure: IOException) {
-            noteUnreadableIfRead(failure, "state")
-        }
-    }
-
-    /**
-     * Last step of a start, after the snapshot exists: publish the plan and release what waited for it,
-     * then (unless the macro folder could not be read, which would look like "no macros") put alarms in
-     * line, run a pending boot and bring the service up or down.
-     */
-    suspend fun releaseStart(touchAlarms: Boolean) {
-        publish()
-        if (touchAlarms) {
-            applyPlan(rearm = true)
-            fireBootIfPending()
-        } else updateService()
-    }
-
-    /**
-     * Marks left by a process that died: each is a firing without its final record. The journal was
-     * recovered before this, so what is left has no journal entry either and did not start.
-     */
-    private suspend fun reconcileArrivals(liveMacroIds: Set<String>?) {
-        val scan = try {
-            ledger.discardCorruptMarks()
-            ledger.scanMarks()
-        } catch (failure: IOException) {
-            noteUnreadable("marks")
-            return
-        }
-        noteReadable("marks")
-        if (scan.unreadable.isNotEmpty()) {
-            // A mark that cannot be read is held: its firing neither runs nor is settled until it can be read.
-            scan.unreadable.forEach { inFlight.add(it) }
-            noteUnreadable("marks")
-        }
-        for (mark in scan.marks) {
-            // Taking the id is one step with the check: a firing this process is handling is not ours to settle.
-            if (!inFlight.add(mark.firingId)) continue
-            settleMark(mark, liveMacroIds)
-        }
-    }
-
-    /** [mark]'s firing id is in [inFlight] already: whoever put it there hands the mark over here. */
-    private suspend fun settleMark(mark: Arrival, liveMacroIds: Set<String>?) {
-        if (liveMacroIds != null && mark.macroId !in liveMacroIds) {
-            settle(mark.firingId)
-            return
-        }
-        // A firing that is settled here never runs, so its slot must not wait for it: an alarm set again for
-        // it would arrive and run a firing that has a "not started" record.
-        if (!moveSlotPast(mark.firingId)) {
-            // The slot may still wait for this firing and could not be moved: a record now would be followed by a run.
-            LOGGER.warning("일정을 넘기지 못해 도착한 발동을 확정하지 않습니다. 다음 시작에 다시 시도합니다: ${mark.firingId}")
-            return
-        }
-        val saved = pipeline.recordSystem(
-            mark.macroId, mark.macroVersion, mark.typeId,
-            if (mark.missed) RunKind.MISSED else RunKind.NOT_STARTED,
-            if (mark.missed) messages.missedWhileOff() else messages.notStartedArrived(), mark.firingId,
-        )
-        if (!saved) {
-            LOGGER.warning("도착한 발동의 기록을 쓰지 못했습니다. 다음 대조에서 다시 시도합니다: ${mark.firingId}")
-            inFlight.remove(mark.firingId)
-        }
-    }
-
-    /** False when the slot could not be read or written; true when it was moved or no slot waits for the firing. */
-    private fun moveSlotPast(firingId: String): Boolean = synchronized(commitLock) {
-        try {
-            val nowMillis = clock.now().toEpochMilli()
-            val exactNow = alarms.canScheduleExact()
-            val next = ledger.updateSlots { slots ->
-                val slot = slots.values.firstOrNull { it.firingId == firingId } ?: return@updateSlots null
-                slot.after(nowMillis, zone(), exactNow).also { slots[slot.key] = it }
-            }
-            next?.let(::setAlarm)
-            true
-        } catch (failure: IOException) {
-            LOGGER.warning("일정을 다음 발동으로 넘기지 못했습니다: $firingId")
-            noteUnreadableIfRead(failure, "schedule")
-            false
-        }
-    }
-
-    /** Makes the plan from what is on screen and on disk, then lets everything that waited for it go. */
-    fun publish() {
-        plan = planTriggers(docs().toList())
+    private fun publish(next: TriggerPlan, generations: Map<String, Long>) {
+        published = Published(next, generations)
         ready.complete(Unit)
     }
 
     // ---- plan and alarms ----------------------------------------------------------------------
 
     /**
-     * Brings alarms and service in line with the enabled macros, changing only what differs. An alarm
-     * whose trigger definition is the same is left alone, so opening the screen cannot push today's
-     * delayed run to tomorrow. [rearm]: the process or the device just started, or the exact alarm
-     * permission changed, so alarms that may have been lost are set again with the same time and id.
-     * [clockChanged]: wall clock times are worked out again.
+     * Brings slots, alarms and service in line with the enabled macros, changing only what differs. An alarm
+     * whose trigger definition is the same is left alone, so opening the screen cannot push today's delayed
+     * run to tomorrow. [rearm]: the process or device just started or the exact alarm permission changed, so
+     * alarms that may have been lost are set again with the same time and id. [clockChanged]: wall clock times
+     * are worked out again. Overdue slots become "missed" in the same transaction.
      */
     suspend fun applyPlan(rearm: Boolean = false, clockChanged: Boolean = false) {
-        val claimed = planLock.withLock {
+        planLock.withLock {
+            // A deletion holds this lock too, so the macros and the generations read here belong together.
+            val known = ensureKnown(finishStart = false)
             val next = planTriggers(docs().toList())
-            plan = next
-            val nowMillis = clock.now().toEpochMilli()
-            val zoneNow = zone()
-            val exactNow = alarms.canScheduleExact()
-            val timed = next.registrations.filter { it.spec is TriggerSpec.At || it.spec is TriggerSpec.Every }
-            val wanted = timed.map { it.key }.toSet()
-            val unreadable = unreadableIds()
-            val lost = claimOverdue(nowMillis, zoneNow, exactNow, wanted, unreadable)
-            // Alarms are set and cancelled only after the slots they belong to are on disk: an alarm
-            // for an id the disk does not know replaces the one the disk still waits for.
-            val toSet = mutableListOf<AlarmSlot>()
-            val toCancel = mutableListOf<String>()
-            // One lock for every change of a slot together with the alarm that goes with it: two paths cannot
-            // leave the alarm of an older id behind the newer slot on disk.
-            synchronized(commitLock) {
-            try {
-                ledger.updateSlots { slots ->
-                    toSet.clear()
-                    toCancel.clear()
-                    // A file that cannot be read now (maybe only for a moment) keeps its slot and alarm: it was not turned off.
-                    (slots.keys - wanted).filter { slots.getValue(it).macroId !in unreadable }.forEach { key ->
-                        toCancel += key
-                        slots.remove(key)
-                    }
-                    for (reg in timed) {
-                        val slot = slots[reg.key]
-                        val expectedExact = reg.spec is TriggerSpec.At && exactNow
-                        when {
-                            slot == null || slot.revision != reg.revision -> {
-                                val created = AlarmSlot.of(reg, AlarmSlot.firstDue(reg, nowMillis, zoneNow), expectedExact)
-                                slots[reg.key] = created
-                                toSet += created
-                            }
-                            clockChanged && slot.typeId == "time.at" && slot.dueMillis > nowMillis &&
-                                AlarmSlot.firstDue(reg, nowMillis, zoneNow) != slot.dueMillis -> {
-                                val moved = slot.after(nowMillis, zoneNow, expectedExact)
-                                slots[reg.key] = moved
-                                toSet += moved
-                            }
-                            slot.exact != expectedExact -> {
-                                val changed = slot.copy(exact = expectedExact, macroVersion = reg.macroVersion)
-                                slots[reg.key] = changed
-                                toSet += changed
-                            }
-                            else -> {
-                                if (slot.macroVersion != reg.macroVersion) slots[reg.key] = slot.copy(macroVersion = reg.macroVersion)
-                                if (rearm) toSet += slot
-                            }
-                        }
-                    }
-                }
-                scheduleSaveFailed = false
-                noteReadable("schedule")
-                toCancel.forEach(::cancelAlarm)
-                toSet.forEach(::setAlarm)
-            } catch (failure: IOException) {
-                // The rest of the start (pending boot, service, records of lost alarms) goes on.
-                LOGGER.warning("알람 일정을 읽거나 저장하지 못했습니다: ${failure.message}")
-                if (failure is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
-            }
-            }
-            lost
+            publish(next, ledger.current()?.generations.orEmpty())
+            if (!known || !listingKnown()) return@withLock
+            val first = !recovered.isCompleted
+            if (first) recoverStale(macros.idsOnDisk())
+            val claimed = updateSlots(next, rearm || first, clockChanged)
+            claimed.forEach { pipeline.settleDone(it) }
+            checkBoot(next)
+            if (first) recovered.complete(Unit)
         }
-        // Outside the plan lock: writing records can take a while.
-        val live = macros.idsOnDisk()
-        claimed.forEach { settleMark(it, live) }
-        tellAboutLedgerDamage()
         updateService()
     }
 
-    /**
-     * Alarms whose time is past the grace and that never arrived: each gets an arrival mark (made
-     * "missed") and its slot moves to the next firing in one step, so a late delivery of the old alarm
-     * finds the slot gone and cannot make a second outcome. Slots of macros that are no longer wanted
-     * ([wanted]: turned off or deleted) are not claimed: what a user switched off was not missed, and
-     * the time of the switch-off is not known, so they leave without a record.
-     */
-    private fun claimOverdue(
-        nowMillis: Long, zone: ZoneId, exactNow: Boolean, wanted: Set<String>, unreadable: Set<String>,
-    ): List<Arrival> {
-        val lost = mutableListOf<Arrival>()
-        val slots = try {
-            ledger.slots()
-        } catch (failure: IOException) {
-            // The schedule cannot be seen: nothing is claimed as missed from a schedule that is not known.
-            noteUnreadableIfRead(failure, "schedule")
-            return lost
-        }
-        for (slot in slots.values) {
-            if (!TriggerTime.overdue(slot.dueMillis, nowMillis, slot.exact)) continue
-            if (slot.key !in wanted && slot.macroId !in unreadable) continue
-            // Before the mark is written: a reconcile that reads the mark must find the id already taken.
-            if (!inFlight.add(slot.firingId)) continue
-            val arrival = Arrival(slot.firingId, slot.macroId, slot.macroVersion, slot.typeId, slot.revision, nowMillis, missed = true)
-            try {
-                var next: AlarmSlot? = null
-                val result = synchronized(commitLock) {
-                    ledger.arrive(arrival, { it.after(nowMillis, zone, exactNow).also { n -> next = n } }, ifAbsent = true)
-                        .also { if (it.written) next?.let(::setAlarm) }
+    /** One transaction for the whole plan. Returns the ids of the overdue firings it made "missed" (DONE, record still to write). */
+    private fun updateSlots(next: TriggerPlan, rearm: Boolean, clockChanged: Boolean): List<String> {
+        val nowMillis = clock.now().toEpochMilli()
+        val zoneNow = zone()
+        val exactNow = alarms.canScheduleExact()
+        val timed = next.registrations.filter { it.spec is TriggerSpec.At || it.spec is TriggerSpec.Every }
+        val wanted = timed.map { it.key }.toSet()
+        val unreadable = unreadableIds()
+        class Change(val claimed: List<String>, val toSet: List<AlarmSlot>, val toCancel: List<String>)
+        return try {
+            ledger.transact({ state ->
+                val slots = state.slots.toMutableMap()
+                val firings = state.firings.toMutableMap()
+                val claimed = mutableListOf<String>()
+                val toSet = linkedMapOf<String, AlarmSlot>()
+                val toCancel = mutableListOf<String>()
+                // A slot past its grace never arrived: "missed", and the slot moves on, in this one write. A slot of a
+                // macro that was turned off or deleted is not claimed: what the user switched off was not missed.
+                for (slot in state.slots.values) {
+                    if (!TriggerTime.overdue(slot.dueMillis, nowMillis, slot.exact)) continue
+                    if (slot.key !in wanted && slot.macroId !in unreadable) continue
+                    if (slot.firingId in firings) continue
+                    firings[slot.firingId] = Firing(
+                        slot.firingId, slot.macroId, state.generation(slot.macroId), slot.macroVersion, slot.typeId, slot.revision,
+                        Stage.DONE, nowMillis, session, slot.dueMillis,
+                        outcome = Outcome(RunKind.MISSED, RunStatus.FAILED, nowMillis, nowMillis, messages.missedWhileOff()),
+                    )
+                    claimed += slot.firingId
+                    slot.after(nowMillis, zoneNow, exactNow).also { slots[slot.key] = it; toSet[slot.key] = it }
                 }
-                // A mark that is there (or may be: unknown) belongs to the start's reconcile; the id stays held.
-                if (!result.written) continue
-                lost += arrival
-            } catch (failure: IOException) {
-                inFlight.remove(slot.firingId)
-                noteUnreadableIfRead(failure, "schedule")
-                LOGGER.warning("놓친 알람을 장부에 적지 못했습니다. 다음 적용에서 다시 시도합니다: ${slot.key}")
-            }
-        }
-        return lost
-    }
-
-    /**
-     * Sets the alarm of a slot that is on disk. Under the same lock as every slot change, and only when the disk
-     * still names this firing for the key: an older id must never end up as the last one set for a key.
-     */
-    private fun setAlarm(slot: AlarmSlot) = synchronized(commitLock) {
-        beforeAlarmSet(slot)
-        val onDisk = try {
-            ledger.slot(slot.key)
+                // A file that cannot be read now (maybe only for a moment) keeps its slot and alarm: it was not turned off.
+                (slots.keys - wanted).filter { slots.getValue(it).macroId !in unreadable }.forEach { key ->
+                    toCancel += key
+                    toSet.remove(key)
+                    slots.remove(key)
+                }
+                for (reg in timed) {
+                    val slot = slots[reg.key]
+                    val expectedExact = reg.spec is TriggerSpec.At && exactNow
+                    when {
+                        slot == null || slot.revision != reg.revision ->
+                            AlarmSlot.of(reg, AlarmSlot.firstDue(reg, nowMillis, zoneNow), expectedExact).also { slots[reg.key] = it; toSet[reg.key] = it }
+                        clockChanged && slot.typeId == "time.at" && slot.dueMillis > nowMillis &&
+                            AlarmSlot.firstDue(reg, nowMillis, zoneNow) != slot.dueMillis ->
+                            slot.after(nowMillis, zoneNow, expectedExact).also { slots[reg.key] = it; toSet[reg.key] = it }
+                        slot.exact != expectedExact ->
+                            slot.copy(exact = expectedExact, macroVersion = reg.macroVersion).also { slots[reg.key] = it; toSet[reg.key] = it }
+                        else -> {
+                            if (slot.macroVersion != reg.macroVersion) slots[reg.key] = slot.copy(macroVersion = reg.macroVersion)
+                            if (rearm) toSet.putIfAbsent(reg.key, slots.getValue(reg.key))
+                        }
+                    }
+                }
+                state.copy(slots = slots, firings = firings) to Change(claimed, toSet.values.toList(), toCancel)
+            }) { _, change ->
+                // Under the ledger lock, after the write: the alarm set last for a key is always the slot on disk.
+                change.toCancel.forEach(::cancelAlarm)
+                change.toSet.forEach(::setAlarm)
+            }.also { scheduleSaveFailed = false }.claimed
         } catch (failure: IOException) {
-            // Cannot tell what the disk names: no alarm is set from here.
-            noteUnreadableIfRead(failure, "schedule")
-            return@synchronized
+            // Nothing changed: the alarms already set stay, and the next application tries again.
+            LOGGER.warning("알람 일정을 저장하지 못했습니다: ${failure.message}")
+            noteScheduleSaveFailed()
+            emptyList()
         }
-        if (onDisk?.firingId != slot.firingId) {
-            LOGGER.warning("일정이 이미 바뀌어 낡은 알람은 걸지 않습니다: ${slot.key}")
-            return@synchronized
-        }
-        rawSetAlarm(slot)
     }
 
-    private fun rawSetAlarm(slot: AlarmSlot) {
+    private fun setAlarm(slot: AlarmSlot, retry: Boolean = false) {
         try {
-            alarms.set(slot)
+            alarms.set(slot, retry)
         } catch (failure: RuntimeException) {
             LOGGER.warning("알람을 걸지 못했습니다: ${slot.key}: ${failure.javaClass.simpleName}")
         }
     }
 
-    /** Cancels the alarm of [key] only when the slot is really gone from the disk. */
-    private fun cancelAlarm(key: String) = synchronized(commitLock) {
-        val gone = try {
-            ledger.slot(key) == null
-        } catch (failure: IOException) {
-            false
-        }
-        if (gone) {
-            try {
-                alarms.cancel(key)
-            } catch (failure: RuntimeException) {
-                LOGGER.warning("알람을 취소하지 못했습니다: $key")
-            }
+    private fun cancelAlarm(key: String) {
+        try {
+            alarms.cancel(key)
+        } catch (failure: RuntimeException) {
+            LOGGER.warning("알람을 취소하지 못했습니다: $key")
         }
     }
 
@@ -486,102 +295,63 @@ class TriggerRuntime(
     // ---- alarms arriving ----------------------------------------------------------------------
 
     /**
-     * The first thing an alarm does, on the receiver's own thread: write "this firing arrived" to disk
-     * and move the slot to the next firing and set that alarm. Returns null for a delivery of a firing
-     * this process already has.
+     * The first thing an alarm does, on the receiver's own thread, as one transaction: when the alarm's firing
+     * is the one its slot waits for, the firing is added (ARRIVED) and the slot moves to the next firing, whose
+     * alarm is set after the write. A firing that is in progress already (a repeated delivery) or that is no
+     * longer anywhere (settled long ago, or its slot moved on) is ignored: whether it ran is never asked of the
+     * records, so pruning old records cannot make a firing run again. Returns null when nothing is to be run.
      */
-    fun commitAlarm(firing: AlarmFiring): AlarmTicket? = synchronized(commitLock) {
-        // Before the mark is written, for the same reason as in claimOverdue.
-        if (!inFlight.add(firing.firingId)) return null
+    fun commitAlarm(firing: AlarmFiring): AlarmTicket? {
+        // Held: the slot on disk still names this firing; it is set again or claimed as missed once the ledger is read.
+        if (!ensureKnown()) return null
         val nowMillis = clock.now().toEpochMilli()
-        val before = try {
-            ledger.slot(firing.key)
-        } catch (failure: IOException) {
-            // Whether this firing is the one the slot waits for is unknown: it does not run, nothing is written, and
-            // the same firing is tried again soon (the intent carries all an alarm needs).
-            inFlight.remove(firing.firingId)
-            noteUnreadableIfRead(failure, "schedule")
-            rawSetAlarm(
-                AlarmSlot(
-                    firing.key, firing.macroId, firing.index, firing.revision, firing.macroVersion, firing.typeId,
-                    0, 0, 0L, nowMillis + RETRY_MILLIS, firing.firingId, false,
-                ),
-            )
-            return null
-        }
-        val current = before?.firingId == firing.firingId
-        val arrival = Arrival(
-            firing.firingId, firing.macroId, before?.macroVersion ?: firing.macroVersion, firing.typeId, firing.revision, nowMillis,
-        )
+        val zoneNow = zone()
         val exactNow = alarms.canScheduleExact()
-        var next: AlarmSlot? = null
-        try {
-            next = ledger.arrive(arrival, if (current) ({ it.after(nowMillis, zone(), exactNow) }) else null).next
+        return try {
+            ledger.transact({ state ->
+                val slot = state.slots[firing.key]
+                if (slot == null || slot.firingId != firing.firingId) return@transact state to null
+                val arrived = Firing(
+                    firing.firingId, slot.macroId, state.generation(slot.macroId), slot.macroVersion, slot.typeId, slot.revision,
+                    Stage.ARRIVED, nowMillis, session, slot.dueMillis,
+                )
+                val next = slot.after(nowMillis, zoneNow, exactNow)
+                state.copy(slots = state.slots + (slot.key to next), firings = state.firings + (arrived.id to arrived)) to next
+            }) { _, next -> next?.let { setAlarm(it) } }?.let { AlarmTicket(firing) }
         } catch (failure: IOException) {
-            LOGGER.warning("도착 표시나 일정을 쓰지 못했습니다: ${firing.firingId}")
-            val markOnDisk = try {
-                ledger.hasMark(firing.firingId)
-            } catch (check: RuntimeException) {
-                false
+            // Not accepted: nothing on disk changed. The same firing is tried again a little later, by an alarm of
+            // its own identity so it cannot replace the slot's alarm.
+            LOGGER.warning("도착한 알람을 장부에 적지 못했습니다. 잠시 뒤 다시 시도합니다: ${firing.firingId}")
+            noteScheduleSaveFailed()
+            ledger.current()?.slots?.get(firing.key)?.takeIf { it.firingId == firing.firingId }?.let {
+                setAlarm(it.copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false), retry = true)
             }
-            if (!markOnDisk) {
-                // Nothing on disk says this firing arrived, and the slot did not move. It does not run: a run with no
-                // mark and a slot that still waits for it could be made again, or die with no trace. The slot keeps
-                // the firing, an alarm for the same firing is set a little later, and a late claim records it if nothing else does.
-                inFlight.remove(firing.firingId)
-                if (current) setAlarm(checkNotNull(before).copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false))
-                if (failure is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
-                return null
-            }
-            // The mark is there; only the slot could not be written. The firing runs (a restart settles the mark
-            // and moves the slot). The next alarm is set only when its slot reached the disk.
-            if (current) {
-                val moved = checkNotNull(before).after(nowMillis, zone(), exactNow)
-                next = try {
-                    ledger.updateSlots { it[firing.key] = moved }
-                    moved
-                } catch (again: IOException) {
-                    if (again is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
-                    null
-                }
-            }
+            null
         }
-        next?.let(::setAlarm)
-        AlarmTicket(firing, current)
     }
 
     /**
-     * What follows the commit: wait for the plan, then run (or record why not). [done] ends the
-     * broadcast once the run is on the journal, or after [waitMillis] whichever is first; the work
-     * itself does not stop then, and the arrival mark covers a process that dies before it finishes.
+     * What follows the commit: wait for the start to finish, then run (or record why not). [done] ends the
+     * broadcast once the run is queued in the ledger, or after [waitMillis] whichever is first; the work itself
+     * does not stop then, and the ledger covers a process that dies before it finishes.
      */
     fun dispatchAlarm(ticket: AlarmTicket, done: () -> Unit) {
         val queued = CompletableDeferred<Unit>()
         scope.launch {
             try {
-                ready.await()
+                recovered.await()
                 val firing = ticket.firing
                 val registration = plan.registrations.firstOrNull { it.key == firing.key }
-                if (!ticket.current || registration == null || registration.revision != firing.revision) {
+                if (registration == null || registration.revision != firing.revision) {
                     // The trigger changed or was removed since the alarm was set: no run, and no new alarm from the old definition.
-                    if (macroExists(firing.macroId)) {
-                        val saved = pipeline.recordSystem(
-                            firing.macroId, firing.macroVersion, firing.typeId, RunKind.NOT_STARTED,
-                            messages.notStartedTriggerChanged(), firing.firingId,
-                        )
-                        if (!saved) notices.runRecordLost()
-                    } else settle(firing.firingId)
+                    pipeline.finishWith(firing.firingId, RunKind.NOT_STARTED, messages.notStartedTriggerChanged()).join()
                 } else {
                     val now = clock.now()
                     val event = when (val spec = registration.spec) {
                         is TriggerSpec.At -> TriggerEvents.at(spec, now)
-                        is TriggerSpec.Every -> TriggerEvents.every(spec, now)
-                        else -> null
+                        else -> TriggerEvents.every(spec as TriggerSpec.Every, now)
                     }
-                    if (event == null) settle(firing.firingId)
-                    else pipeline.submit(
-                        RunRequest(firing.macroId, RunContext(event, runId = firing.firingId), null, registration.macroVersion),
-                    ).recorded.join()
+                    pipeline.submit(RunRequest(firing.macroId, RunContext(event, runId = firing.firingId), null, registration.macroVersion)).recorded.join()
                 }
             } finally {
                 queued.complete(Unit)
@@ -593,28 +363,47 @@ class TriggerRuntime(
         }
     }
 
-    private fun macroExists(id: String): Boolean = macros.idsOnDisk()?.contains(id) ?: true
-
     // ---- other triggers -----------------------------------------------------------------------
 
-    /** A firing of a trigger that is not waited for by alarm. It gets its id and arrival mark first, then runs. */
-    fun fire(registration: Registration, event: TriggerEvent, firingId: String = UUID.randomUUID().toString()): Submission {
-        commitArrival(Arrival(firingId, registration.macroId, registration.macroVersion, registration.spec.typeId, registration.revision, clock.now().toEpochMilli()))
-        return pipeline.submit(
-            RunRequest(registration.macroId, RunContext(event, runId = firingId), null, registration.macroVersion),
-        )
+    /**
+     * Accepts [firing] (ARRIVED, or DONE with an outcome) in one transaction. False when it was not accepted:
+     * the ledger is held or the write failed (nothing on disk names it, so there is nothing to record), the id
+     * is already there, or the macro was deleted since the plan was made.
+     */
+    private fun accept(firing: Firing): Boolean {
+        if (!ensureKnown()) return false
+        return try {
+            ledger.transact({ state -> state.accept(firing)?.let { it to true } ?: (state to false) })
+        } catch (failure: IOException) {
+            LOGGER.warning("발동을 장부에 적지 못했습니다: ${firing.id}: ${failure.message}")
+            notices.runRecordLost()
+            false
+        }
     }
 
-    private fun commitArrival(arrival: Arrival) {
-        synchronized(commitLock) {
-            inFlight += arrival.firingId
-            try {
-                ledger.arrive(arrival)
-            } catch (failure: IOException) {
-                // The journal is the next net; if that fails too, the pipeline tells the user.
-                LOGGER.warning("도착 표시를 쓰지 못했습니다: ${arrival.firingId}")
-            }
+    private fun arrival(id: String, macroId: String, generation: Long, version: String, typeId: String) =
+        Firing(id, macroId, generation, version, typeId, null, Stage.ARRIVED, clock.now().toEpochMilli(), session)
+
+    /** Runs an accepted firing once the start is finished (at once when it is). False when the queue refused it at once. */
+    private fun submitWhenRecovered(request: RunRequest): Boolean {
+        if (recovered.isCompleted) return pipeline.submit(request).accepted
+        scope.launch {
+            recovered.await()
+            pipeline.submit(request)
         }
+        return true
+    }
+
+    /**
+     * A firing of a trigger that is not waited for by alarm (battery, power, intent). It exists once its arrival
+     * is committed; a broadcast whose arrival cannot be written is lost and the user is told. Returns whether it was accepted.
+     */
+    fun fire(registration: Registration, event: TriggerEvent, firingId: String = UUID.randomUUID().toString()): Boolean {
+        val current = published
+        val firing = arrival(firingId, registration.macroId, current.generation(registration.macroId), registration.macroVersion, registration.spec.typeId)
+        if (!accept(firing)) return false
+        submitWhenRecovered(RunRequest(registration.macroId, RunContext(event, runId = firingId), null, registration.macroVersion))
+        return true
     }
 
     /** A trigger that fires for every registration of the kinds [matches] accepts. */
@@ -623,10 +412,46 @@ class TriggerRuntime(
     }
 
     /**
-     * A broadcast with the action a macro listens for. [senderTrusted] is the receiver's check of who
-     * sent it. The switch is read again here because unregistering a receiver is asynchronous. One
-     * broadcast starts a macro once however many of its triggers listen for the action, and the limit
-     * is per macro and counted on the elapsed-time clock. Returns how many macros it started.
+     * A run the user asked for on screen. [isLive] is the screen's word that the macro exists; it is asked
+     * after the generation is read, so a deletion in between is caught by the ledger. Dry runs have no effects
+     * and no firing. Returns whether the run was accepted.
+     */
+    enum class Manual { REQUESTED, QUEUE_FULL, NOT_ACCEPTED }
+
+    fun submitManual(macro: StoredMacro, dryRun: Boolean, trigger: TriggerEvent, isLive: () -> Boolean): Manual {
+        val id = macro.document.metadata.id
+        val generation = published.generation(id)
+        if (!isLive()) return Manual.NOT_ACCEPTED
+        val context = RunContext(trigger, dryRun = dryRun)
+        val request = RunRequest(id, context, macro, macro.document.metadata.version)
+        val queued = if (dryRun) pipeline.submit(request).accepted else {
+            if (!accept(arrival(context.runId, id, generation, macro.document.metadata.version, trigger.typeId))) return Manual.NOT_ACCEPTED
+            submitWhenRecovered(request)
+        }
+        return if (queued) Manual.REQUESTED else Manual.QUEUE_FULL
+    }
+
+    /**
+     * Deletes a macro: under the plan lock (no plan is applied in between), the ledger forgets it, its queue is
+     * dropped, then [deleteFile] and its records go. The plan is made again without it. Throws [IOException]
+     * when the ledger cannot be written (nothing is deleted then) or the file or records cannot be removed.
+     */
+    suspend fun deleteMacro(id: String, deleteFile: () -> Unit) {
+        if (!ensureKnown()) throw IOException("발동 장부를 읽을 수 없어 매크로를 지우지 않았습니다.")
+        planLock.withLock {
+            try {
+                pipeline.deleteMacro(id, { keys -> keys.forEach(::cancelAlarm) }, deleteFile)
+            } finally {
+                publish(planTriggers(docs().toList()), ledger.current()?.generations.orEmpty())
+            }
+        }
+    }
+
+    /**
+     * A broadcast with the action a macro listens for. [senderTrusted] is the receiver's check of who sent it.
+     * The switch is read again here because unregistering a receiver is asynchronous. One broadcast starts a
+     * macro once however many of its triggers listen for the action, and the limit is per macro and counted on
+     * the elapsed-time clock. Returns how many macros it started.
      */
     suspend fun onIntent(action: String, extras: Map<String, Any?>, senderTrusted: Boolean): Int {
         if (!senderTrusted || !intentEnabled()) return 0
@@ -636,15 +461,13 @@ class TriggerRuntime(
         plan.registrations.filter { (it.spec as? TriggerSpec.IntentReceived)?.action == action }
             .groupBy { it.macroId }.values.map { it.first() }.forEach { registration ->
                 when (intentLimiter.check(registration.macroId, clock.elapsedMillis())) {
-                    RateLimiter.Decision.ALLOWED -> {
-                        fire(registration, TriggerEvents.intent(action, extras, now))
-                        started++
-                    }
+                    RateLimiter.Decision.ALLOWED -> if (fire(registration, TriggerEvents.intent(action, extras, now))) started++
                     RateLimiter.Decision.REFUSED_FIRST -> {
-                        val saved = pipeline.recordSystem(
-                            registration.macroId, registration.macroVersion, "intent.received", RunKind.DROPPED, messages.tooOften(),
-                        )
-                        if (!saved) notices.runRecordLost()
+                        // Not a firing of the macro: a note that the limit was reached, written once per window like a firing that ended dropped.
+                        val nowMillis = now.toEpochMilli()
+                        val note = arrival(UUID.randomUUID().toString(), registration.macroId, published.generation(registration.macroId), registration.macroVersion, "intent.received")
+                            .copy(stage = Stage.DONE, outcome = Outcome(RunKind.DROPPED, RunStatus.FAILED, nowMillis, nowMillis, messages.tooOften()))
+                        if (accept(note)) pipeline.settleDone(note.id)
                     }
                     RateLimiter.Decision.REFUSED -> Unit
                 }
@@ -655,85 +478,35 @@ class TriggerRuntime(
     // ---- device start -------------------------------------------------------------------------
 
     /**
-     * The first thing a `BOOT_COMPLETED` does, on the receiver's thread. It is a real boot only when the
-     * device's boot counter is new; then the boot is written down as pending, before the plan exists.
+     * One transaction: when the device's boot counter is not the one the ledger handled, the counter is
+     * recorded and the `boot.completed` firings of that boot are added (ARRIVED). Their ids come from the
+     * counter. Done at every start and every `BOOT_COMPLETED`, so a broadcast that was missed or whose write
+     * failed is caught later; a `BOOT_COMPLETED` that was not a boot (a force-stopped app opened again on
+     * Android 15) has the same counter and makes nothing. The first start of the app only remembers the counter.
      */
-    fun noteBootBroadcast(bootCount: Int?): Boolean = try {
-        ledger.beginBoot(bootCount)
-    } catch (failure: IOException) {
-        // Unknown whether this is a new boot: boot macros do not run for it (they would run again if it was not one).
-        LOGGER.warning("부팅을 장부에 적지 못했습니다.")
-        noteUnreadableIfRead(failure, "state")
-        false
-    }
-
-    /**
-     * What the disk says about a boot firing: true (an arrival mark, a journal entry or a record is there), false
-     * (all three are confirmed absent) or null (something could not be read). Memory ([inFlight]) is not evidence.
-     */
-    private fun bootEvidence(macroId: String, id: String, journal: RunJournal.Scan): Boolean? {
-        if (ledger.hasMark(id) || journal.entries.any { it.runId == id }) return true
-        if (id in journal.unreadable || id in journal.corrupt) return null
-        if (ledger.markMayExist(id)) return null
-        return try {
-            runs.has(macroId, id)
-        } catch (failure: IllegalArgumentException) {
-            false
-        } catch (failure: IOException) {
-            null
-        }
-    }
-
-    /** The `boot.completed` firings of a boot that is pending. Each has a fixed id, so a repeat after a crash adds none. */
-    suspend fun fireBootIfPending() {
-        bootLock.withLock {
-            val count = try {
-                ledger.pendingBoot()
-            } catch (failure: IOException) {
-                // Whether a boot is pending is unknown: nothing runs and nothing is cleared.
-                noteUnreadableIfRead(failure, "state")
-                return
-            } ?: return
-            ready.await()
-            val now = clock.now()
-            val registrations = plan.matching { it is TriggerSpec.Boot }
-            val before = try {
-                pipeline.journalScan()
-            } catch (failure: IOException) {
-                noteUnreadable("journal")
-                return
-            }
-            val fired = mutableListOf<Triple<String, String, Submission>>()
-            var unknown = false
-            for (registration in registrations) {
-                val id = "boot-$count-${registration.macroId}-${registration.index}"
-                when (bootEvidence(registration.macroId, id, before)) {
-                    true -> Unit
-                    null -> unknown = true
-                    false -> fired += Triple(registration.macroId, id, fire(registration, TriggerEvents.boot(now), id))
+    private fun checkBoot(next: TriggerPlan) {
+        val count = bootCount() ?: return
+        val registrations = next.matching { it is TriggerSpec.Boot }
+        val made = try {
+            ledger.transact({ state ->
+                when (state.bootCount) {
+                    count -> state to emptyList()
+                    null -> state.copy(bootCount = count) to emptyList()
+                    else -> {
+                        val firings = registrations.map { reg ->
+                            arrival("boot-$count-${reg.macroId}-${reg.index}", reg.macroId, state.generation(reg.macroId), reg.macroVersion, "boot.completed")
+                        }.filter { it.id !in state.firings }
+                        state.copy(bootCount = count, firings = state.firings + firings.associateBy { it.id }) to firings
+                    }
                 }
-            }
-            // The pending note goes only when the DISK shows every firing (arrival mark, journal entry or record):
-            // until then a start that dies can still make the firings again, and the fixed ids stop a second run.
-            fired.forEach { it.third.recorded.join() }
-            val after = try {
-                pipeline.journalScan()
-            } catch (failure: IOException) {
-                noteUnreadable("journal")
-                return
-            }
-            val traced = fired.all { (macroId, id, _) -> bootEvidence(macroId, id, after) == true }
-            if (unknown || !traced) {
-                LOGGER.warning("부팅 발동의 흔적을 확인하지 못해 대기 표시를 남깁니다.")
-                if (unknown) noteUnreadable("boot")
-                return
-            }
-            noteReadable("boot")
-            try {
-                ledger.finishBoot()
-            } catch (failure: IOException) {
-                LOGGER.warning("부팅 처리를 마쳤다고 적지 못했습니다. 같은 발동 id라 다음에 다시 만들지 않습니다.")
-            }
+            })
+        } catch (failure: IOException) {
+            LOGGER.warning("부팅을 장부에 적지 못했습니다. 다음 시작에 다시 확인합니다.")
+            return
+        }
+        val now = clock.now()
+        made.forEach { firing ->
+            submitWhenRecovered(RunRequest(firing.macroId, RunContext(TriggerEvents.boot(now), runId = firing.id), null, firing.macroVersion))
         }
     }
 
@@ -744,7 +517,6 @@ class TriggerRuntime(
                 withTimeoutOrNull(waitMillis) {
                     ready.await()
                     applyPlan(rearm = true, clockChanged = clockChanged)
-                    fireBootIfPending()
                 }
             } finally {
                 done()
@@ -755,6 +527,7 @@ class TriggerRuntime(
     companion object {
         const val ALARM_WAIT_MILLIS = 9_000L
         private const val RETRY_MILLIS = 60_000L
+        private const val DAY_MILLIS = 24L * 3_600_000L
         private val LOGGER: Logger = Logger.getLogger(TriggerRuntime::class.java.name)
     }
 }

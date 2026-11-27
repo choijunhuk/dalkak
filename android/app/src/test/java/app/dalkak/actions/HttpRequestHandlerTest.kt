@@ -16,7 +16,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -285,34 +284,28 @@ class HttpRequestHandlerTest {
         assertFalse("cancelled call reached server", received.await(500, TimeUnit.MILLISECONDS))
     }
 
+    /**
+     * The property: a timed-out attempt's transport is closed before the next attempt starts. One server thread
+     * takes the connections in order, so nothing depends on how threads are scheduled: when the second attempt's
+     * connection is accepted, the client's close of the first must already be in the first socket (on loopback the
+     * first's FIN or RST is queued before the second's SYN). Only a client that started the retry while the first
+     * transport was open would make that read wait. The server sends a byte every 100 ms, so the socket's own read
+     * timeout (the step timeout too) never ends an attempt: only the step's timeout does, and the close must follow it.
+     */
     @Test
     fun timedOutRetryWaitsForPreviousTransportToClose() = runBlocking {
-        val active = AtomicInteger(0)
-        val maxActive = AtomicInteger(0)
-        val closed = CountDownLatch(2)
         server.start()
         ServerSocket(0).use { listener ->
-            listener.soTimeout = 5_000
-            val serving = executor.submit {
-                repeat(2) {
-                    val socket = listener.accept()
-                    executor.submit {
-                        socket.use {
-                            it.soTimeout = 3_000
-                            val input = it.getInputStream().bufferedReader()
-                            while (input.readLine().isNotEmpty()) Unit
-                            val count = active.incrementAndGet()
-                            maxActive.accumulateAndGet(count) { previous, current -> maxOf(previous, current) }
-                            try {
-                                it.getOutputStream().write(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nx".toByteArray(),
-                                )
-                                it.getOutputStream().flush()
-                                if (input.read() == -1) closed.countDown()
-                            } finally {
-                                active.decrementAndGet()
-                            }
-                        }
+            listener.soTimeout = 10_000
+            val serving = executor.submit<List<Boolean>> {
+                listener.accept().use { first ->
+                    readRequest(first)
+                    executor.submit { trickle(first) }
+                    listener.accept().use { second ->
+                        val firstClosedBeforeSecond = endOfStream(first, waitMillis = 200)
+                        readRequest(second)
+                        executor.submit { trickle(second) }
+                        listOf(firstClosedBeforeSecond, endOfStream(second, waitMillis = 5_000))
                     }
                 }
             }
@@ -327,11 +320,51 @@ class HttpRequestHandlerTest {
 
             assertEquals(RunStatus.FAILED, record.status)
             assertEquals(2, record.steps.single().attempts)
-            assertTrue("both transports must close", closed.await(3, TimeUnit.SECONDS))
-            assertEquals("retry overlap", 1, maxActive.get())
-            serving.get(3, TimeUnit.SECONDS)
+            assertEquals("first closed before the retry connected, and the retry closed too", listOf(true, true), serving.get(10, TimeUnit.SECONDS))
         }
         Unit
+    }
+
+    /** Reads up to the end of the request head, or to the end of the stream if the client gave up first. */
+    private fun readRequest(socket: java.net.Socket) {
+        socket.soTimeout = 5_000
+        val input = socket.getInputStream()
+        var last = 0
+        while (true) {
+            val byte = input.read()
+            if (byte < 0) return
+            last = (last shl 8) or byte
+            if (last == 0x0d0a0d0a) return
+        }
+    }
+
+    /** A response that promises much more than it sends and sends it slowly, until the client closes (or 10 s). */
+    private fun trickle(socket: java.net.Socket) {
+        try {
+            val output = socket.getOutputStream()
+            output.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n".toByteArray())
+            repeat(100) {
+                output.write('x'.code)
+                output.flush()
+                Thread.sleep(100)
+            }
+        } catch (_: java.io.IOException) {
+            // The client closed: the close is what endOfStream looks for.
+        } catch (_: InterruptedException) {
+            // The test is over.
+        }
+    }
+
+    /** True when the client closed its side (end of stream or reset) within [waitMillis]. */
+    private fun endOfStream(socket: java.net.Socket, waitMillis: Int): Boolean = try {
+        socket.soTimeout = waitMillis
+        val input = socket.getInputStream()
+        while (input.read() >= 0) Unit
+        true
+    } catch (_: java.net.SocketTimeoutException) {
+        false
+    } catch (_: java.io.IOException) {
+        true
     }
 
     @Test

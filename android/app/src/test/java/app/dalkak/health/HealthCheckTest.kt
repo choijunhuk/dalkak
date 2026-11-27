@@ -1,6 +1,7 @@
 package app.dalkak.health
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -110,5 +111,23 @@ class HealthCheckTest {
         assertEquals(HealthLevel.ATTENTION, report.level)
         assertTrue(report.items.any { it.id == HealthItemId.SCHEDULE_SAVE_FAILED })
         assertEquals(2, report.items.first { it.id == HealthItemId.LEDGER_DAMAGE }.count)
+    }
+
+    @Test
+    fun aLastingProblemIsToldAtMostOnceADayAcrossStarts() {
+        val saved = HashMap<String, Long>()
+        var now = 1_000_000_000L
+        fun gate() = app.dalkak.runtime.DailyGate({ saved[it] ?: 0L }, { key, time -> saved[key] = time }, { now })
+        assertTrue(gate().allow("ledger_unreadable"))
+        // A new process (a new gate) the same day: not again. Another problem is its own.
+        assertFalse(gate().allow("ledger_unreadable"))
+        assertTrue(gate().allow("schedule_save_failed"))
+        now += 23L * 3_600_000L
+        assertFalse(gate().allow("ledger_unreadable"))
+        now += 2L * 3_600_000L
+        assertTrue(gate().allow("ledger_unreadable"))
+        // A clock set back does not silence it for good.
+        now -= 30L * 24 * 3_600_000L
+        assertTrue(gate().allow("ledger_unreadable"))
     }
 }

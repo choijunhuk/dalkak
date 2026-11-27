@@ -81,9 +81,9 @@ data class RunSummary(
 class JsonRunStore(
     private val directory: File,
     /**
-     * Asked at every pruning: returns what says whether a run id can still be called back by a recovery source
-     * (arrival mark, journal entry, a slot's current firing, a pending boot). The record of such an id is never
-     * pruned: removing it would let a restart run that firing again. If this throws, nothing is pruned.
+     * Asked at every pruning: says whether a run id is still in the firing ledger (a firing whose record may be
+     * written again after a restart). Such a record is never pruned. If this throws (the ledger is unknown),
+     * nothing is pruned.
      */
     private val protect: () -> (String) -> Boolean = { { false } },
     private val pruneDelete: (File) -> Boolean = File::delete,
@@ -151,8 +151,11 @@ class JsonRunStore(
 
     /** A readable record file of [runId]. A file of that name that cannot be read is not a record. */
     private fun hasIn(folder: File, runId: String): Boolean {
-        if (!folder.exists()) return false
-        val files = folder.listFiles { file -> file.isFile && FILE_NAME.matches(file.name) }
+        // Only a folder confirmed absent means "no record"; exists()/isFile read a failed stat as "not there".
+        if (Files.notExists(folder.toPath())) return false
+        // A name whose stat fails is read below, and that read failing is "unknown", not "absent": only a name proven
+        // to be a folder is passed over (isFile would also pass over the ones it could not look at).
+        val files = folder.listFiles { file -> FILE_NAME.matches(file.name) && !Files.isDirectory(file.toPath()) }
             ?: throw IOException("실행 기록 폴더를 읽을 수 없습니다.")
         return files.any { file ->
             FILE_NAME.matchEntire(file.name)?.groupValues?.get(4) == runId && readStrict(file)?.record?.id == runId
@@ -194,7 +197,8 @@ class JsonRunStore(
         val endMillis = end.toEpochMilli()
         return retainedFiles(folder(macroId)).count { file ->
             val millis = file.name.substringBefore('.').toLongOrNull()
-            millis != null && millis >= startMillis && millis < endMillis && summaryFile(file).isFile
+            // A record whose summary is missing (its write failed) still counts when the full record reads.
+            millis != null && millis >= startMillis && millis < endMillis && (summaryFile(file).isFile || read(file) != null)
         }
     }
 
@@ -358,7 +362,10 @@ class JsonRunStore(
                 summary(safe, stored.yamlHash, stored.kind)
             }
         }
-        return readSummary(sidecar)
+        // A summary that cannot be read must not hide the run: the full record says the same.
+        return readSummary(sidecar) ?: read(recordFile)?.let { stored ->
+            summary(stored.record.withoutHttpRequestPayloads(), stored.yamlHash, stored.kind)
+        }
     }
 
     private fun readSummary(file: File): RunSummary? = try {

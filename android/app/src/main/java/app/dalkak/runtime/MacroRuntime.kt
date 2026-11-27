@@ -34,6 +34,7 @@ import app.dalkak.store.StoredRun
 import app.dalkak.summarizeActionInput
 import app.dalkak.triggers.AndroidAlarmPort
 import app.dalkak.triggers.BootReceiver
+import app.dalkak.triggers.DiskLedgerFile
 import app.dalkak.triggers.FiringLedger
 import java.io.File
 import java.io.IOException
@@ -69,13 +70,12 @@ class MacroRuntime(private val app: Application) {
     )
 
     private val macros by lazy { MacroStore(File(app.filesDir, "macros")) }
-    private val runs by lazy { JsonRunStore(File(app.filesDir, "runs"), protect = RecoverySources(ledger, journal)::snapshot) }
-    private val journal by lazy { RunJournal(File(app.filesDir, "run-journal")) }
-    private val ledger by lazy { FiringLedger(File(app.filesDir, "firing-ledger")) }
+    private val runs by lazy { JsonRunStore(File(app.filesDir, "runs"), protect = ::inLedger) }
+    private val ledger by lazy { FiringLedger(DiskLedgerFile(File(app.filesDir, "firing-ledger"))) }
     private val uiPreferences = app.getSharedPreferences("run_ui", Application.MODE_PRIVATE)
     private val settings = app.getSharedPreferences("dalkak_settings", Application.MODE_PRIVATE)
     private val alarms by lazy { AndroidAlarmPort(app) }
-    private val systemNotices = AndroidNotices(app)
+    private val systemNotices = AndroidNotices(app, app.getSharedPreferences("notices", Application.MODE_PRIVATE))
     private val disk = Mutex()
     private val mutableSnapshot = MutableStateFlow(DalkakSnapshot())
     private val mutableHealth = MutableStateFlow(HealthReport.Empty)
@@ -92,7 +92,7 @@ class MacroRuntime(private val app: Application) {
             scope = scope,
             macros = macros,
             runs = runs,
-            journal = journal,
+            ledger = ledger,
             executorFor = { lookup ->
                 Executor(
                     AndroidActions(app), AndroidConditions(app),
@@ -103,8 +103,6 @@ class MacroRuntime(private val app: Application) {
             hashOf = ::macroYamlHash,
             onRecorded = ::afterRecorded,
             onWriteFailed = { messages.trySend(R.string.run_record_write_failed) },
-            onUnrecordable = systemNotices::runRecordLost,
-            onSettled = { triggers.settle(it) },
             wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
         )
     }
@@ -112,11 +110,13 @@ class MacroRuntime(private val app: Application) {
     /** The firing ledger, the plan and the alarms. The receivers talk to this directly. */
     val triggers: TriggerRuntime by lazy {
         TriggerRuntime(
-            scope = scope, macros = macros, runs = runs, pipeline = pipeline, ledger = ledger, alarms = alarms,
+            scope = scope, macros = macros, pipeline = pipeline, ledger = ledger, alarms = alarms,
             supervisor = ServiceSupervisor(AndroidServicePort(app), systemNotices, ServiceStatus.running),
             notices = systemNotices, messages = AndroidRunMessages(app), clock = AndroidClock(),
             docs = { mutableSnapshot.value.macros.map { it.document } },
             unreadableIds = { mutableSnapshot.value.broken.map { it.id }.toSet() },
+            listingKnown = { listingRead },
+            bootCount = { BootReceiver.bootCount(app) },
             intentEnabled = { mutableIntentEnabled.value },
         )
     }
@@ -126,21 +126,27 @@ class MacroRuntime(private val app: Application) {
 
     fun serviceRejected() = triggers.serviceRejected()
 
+    /** A run id the ledger still holds: its record must not be pruned. Throws while the ledger is unknown (nothing is pruned then). */
+    private fun inLedger(): (String) -> Boolean {
+        val state = ledger.current() ?: throw IOException("발동 장부를 알 수 없습니다.")
+        return { id -> id in state.firings || state.slots.values.any { it.firingId == id } }
+    }
+
     /**
-     * The order is the point. Journal and arrival marks of a process that died are settled first. Then the
-     * snapshot, then the plan is published and only then are waiting alarms, boots and services let go
-     * ([TriggerRuntime.publish]). Alarms and service are put in line with the plan last.
+     * The order is the point. What a process that died left in the ledger is settled first. Then the
+     * snapshot, then the plan is published, the slots are put in line and the boot is checked; only then do
+     * this process's firings run ([TriggerRuntime.releaseStart]).
      */
     fun start() {
         scope.launch { ServiceStatus.running.collect { refreshHealth() } }
         scope.launch(Dispatchers.IO) {
+            removeOldLedgerFiles()
             val initial = guarded(R.string.storage_read_failed) {
+                // Throws when the folder cannot be listed: then nothing below runs and the start leaves alarms alone.
                 val listing = macros.listAll()
                 val onDisk = macros.idsOnDisk()
-                // Skip the cleanup when the macro directory could not be read.
                 onDisk?.let(runs::deleteOrphans)
-                // First thing after a start: runs that were on the journal never finished.
-                // Then the firings that arrived and got no further.
+                // First thing after a start: the firings a process that died left in the ledger.
                 triggers.recoverStale(onDisk)
                 val ids = listing.macros.map { it.document.metadata.id }.toSet()
                 DalkakSnapshot(
@@ -154,11 +160,21 @@ class MacroRuntime(private val app: Application) {
             }
             listingRead = initial != null
             mutableSnapshot.value = initial ?: DalkakSnapshot(loading = false)
-            runCatching { ledger.rememberBootIfUnknown(BootReceiver.bootCount(app)) }
-            // An unreadable macro folder looks like "no macros": the alarms are not touched on that.
-            triggers.releaseStart(touchAlarms = listingRead)
+            // An unreadable macro folder looks like "no macros": then only the plan is published (see listingKnown).
+            triggers.releaseStart()
             refreshHealth()
         }
+    }
+
+    /**
+     * The files of the ledger before it was one file (arrival marks, schedule, state, run journal). The branch
+     * that wrote them never shipped, so they are not converted: they go.
+     */
+    private fun removeOldLedgerFiles() {
+        val folder = File(app.filesDir, "firing-ledger")
+        listOf(File(app.filesDir, "run-journal"), File(folder, "arrived"), File(folder, "schedule.json"), File(folder, "state.json"),
+            File(folder, "schedule.broken.json"), File(folder, "state.broken.json"))
+            .forEach { if (!it.deleteRecursively()) java.util.logging.Logger.getLogger("MacroRuntime").warning("옛 장부 파일을 지우지 못했습니다: ${it.name}") }
     }
 
     @Volatile
@@ -178,13 +194,14 @@ class MacroRuntime(private val app: Application) {
         scope.launch { writeMacro { macros.setEnabled(id, enabled) } }
     }
 
+    /**
+     * The macro leaves the screen first (a plan made from then on does not see it), then the ledger forgets it,
+     * its file and its records go ([TriggerRuntime.deleteMacro]). When that fails the screen reads the disk again.
+     */
     fun delete(id: String) {
         scope.launch {
             disk.withLock {
-                guarded(R.string.storage_delete_failed) {
-                    withContext(Dispatchers.IO) { macros.delete(id) }
-                    pipeline.forget(id)
-                    mutableSnapshot.update { state ->
+                mutableSnapshot.update { state ->
                         state.copy(
                             macros = state.macros.filterNot { it.document.metadata.id == id },
                             broken = state.broken.filterNot { it.id == id },
@@ -194,7 +211,12 @@ class MacroRuntime(private val app: Application) {
                             savedEditorIds = state.savedEditorIds.filterValues { it != id },
                         )
                     }
-                    withContext(Dispatchers.IO) { runs.deleteMacro(id) }
+                val deleted = guarded(R.string.storage_delete_failed) {
+                    withContext(Dispatchers.IO) { triggers.deleteMacro(id) { macros.delete(id) } }
+                }
+                if (deleted == null) guarded(R.string.storage_read_failed) {
+                    val listing = withContext(Dispatchers.IO) { macros.listAll() }
+                    mutableSnapshot.update { it.copy(macros = listing.macros, broken = listing.broken) }
                 }
             }
             syncPlan()
@@ -206,6 +228,7 @@ class MacroRuntime(private val app: Application) {
             guarded(R.string.storage_write_failed) {
                 val saved = withContext(Dispatchers.IO) { write() }
                 val listing = withContext(Dispatchers.IO) { macros.listAll() }
+                listingRead = true
                 mutableSnapshot.update { state ->
                     val editors = if (editorId == null) state.savedEditorIds else state.savedEditorIds + (editorId to saved.document.metadata.id)
                     state.copy(macros = listing.macros, broken = listing.broken, savedEditorIds = editors)
@@ -283,11 +306,16 @@ class MacroRuntime(private val app: Application) {
     /** A run the user asked for on screen. It shares the queue and the records with trigger runs. */
     fun submitManual(macro: StoredMacro, dryRun: Boolean, trigger: TriggerEvent = TriggerEvent("manual")) {
         val id = macro.document.metadata.id
-        if (mutableSnapshot.value.macros.none { it.document.metadata.id == id }) return
-        val submission = pipeline.submit(
-            RunRequest(id, RunContext(trigger, dryRun = dryRun), macro, macro.document.metadata.version),
+        val accepted = triggers.submitManual(macro, dryRun, trigger) {
+            mutableSnapshot.value.macros.any { it.document.metadata.id == id }
+        }
+        messages.trySend(
+            when (accepted) {
+                TriggerRuntime.Manual.REQUESTED -> R.string.run_requested
+                TriggerRuntime.Manual.QUEUE_FULL -> R.string.run_queue_full
+                TriggerRuntime.Manual.NOT_ACCEPTED -> R.string.run_not_accepted
+            },
         )
-        messages.trySend(if (submission.accepted) R.string.run_requested else R.string.run_queue_full)
     }
 
     // ---- triggers and service -----------------------------------------------------------------
@@ -413,4 +441,5 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun notStartedTriggerChanged() = app.getString(R.string.run_not_started_trigger_changed)
     override fun notStartedArrived() = app.getString(R.string.run_not_started_arrived)
     override fun unexpectedFailure() = app.getString(R.string.run_failed_unexpected)
+    override fun detailLost() = app.getString(R.string.run_detail_lost)
 }

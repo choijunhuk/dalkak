@@ -1,10 +1,13 @@
 package app.dalkak.triggers
 
+import app.dalkak.engine.run.RunStatus
+import app.dalkak.store.RunKind
 import app.dalkak.store.atomicWrite
 import app.dalkak.store.removeStaleTemporaries
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -12,13 +15,12 @@ import java.util.logging.Logger
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A ledger file could not be read (I/O error, permission): what it holds is unknown, which is not the same as empty or damaged. */
+/** The ledger file could not be read (I/O error, permission): what it holds is unknown, which is not the same as empty or damaged. */
 class LedgerReadException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
- * One alarm the app has promised to wait for. It is on disk, one per registration, so a process that
- * knows nothing (a fresh start, a receiver woken by the alarm) can still say what the alarm was for
- * and when the next one is due. [firingId] names the one firing this slot is waiting for.
+ * One alarm the app has promised to wait for, one per registration. [firingId] names the one firing this
+ * slot waits for; the alarm set for the slot carries that id.
  */
 data class AlarmSlot(
     val key: String,
@@ -62,324 +64,348 @@ data class AlarmSlot(
     }
 }
 
-/** "This firing arrived." Written before anything else is done with a trigger. */
-data class Arrival(
-    val firingId: String,
-    val macroId: String,
-    val macroVersion: String,
-    val typeId: String,
-    /** The trigger definition the firing was made for; null for triggers that are not waited for by alarm. */
-    val revision: String?,
-    val arrivedAtMillis: Long,
-    /** The firing never arrived: the app made this mark itself when it found the alarm overdue. */
-    val missed: Boolean = false,
+/** A firing moves one way only: arrived, queued, running, done. */
+enum class Stage { ARRIVED, QUEUED, RUNNING, DONE }
+
+/** What a firing came to, written with [Stage.DONE] so its record can be made again after a restart. */
+data class Outcome(
+    val kind: RunKind,
+    val status: RunStatus,
+    val startedAtMillis: Long,
+    val endedAtMillis: Long,
+    /** The start of the failure reason, or the whole sentence of a record the app writes itself. */
+    val reason: String?,
 )
 
-/** What [FiringLedger.arrive] did: [written] is false when [FiringLedger.arrive] was told to skip a firing that has a mark. */
-data class ArriveResult(val written: Boolean, val next: AlarmSlot?)
+/** A firing that was accepted and has not left the ledger yet. */
+data class Firing(
+    val id: String,
+    val macroId: String,
+    /** The macro's generation when the firing was accepted: a macro deleted and made again under the same id is another one. */
+    val generation: Long,
+    val macroVersion: String,
+    val typeId: String,
+    /** The trigger definition of an alarm firing; null for other triggers. */
+    val revision: String?,
+    val stage: Stage,
+    val arrivedAtMillis: Long,
+    /** The process that accepted it. A firing of another process is what a process that died left. */
+    val session: String,
+    val dueMillis: Long? = null,
+    val yamlHash: String? = null,
+    val outcome: Outcome? = null,
+    /** The macro was deleted while this firing ran: it leaves without a record. */
+    val orphaned: Boolean = false,
+)
 
 /**
- * The disk side of the firing ledger: the alarm slots (what is waited for) and the arrival marks
- * (what arrived and has no final record yet). Reads and writes are atomic file replacements, so a
- * process that dies leaves either the old or the new content. Nothing here needs Android.
+ * Everything the ledger holds, as one immutable value. The functions here are the transitions: each
+ * returns the new state, or null when the transition is refused (a step back, a repeat, an unknown id).
  */
-class FiringLedger(
-    private val directory: File,
-    /** Test seam: runs right after an arrival mark is on disk, before the slot is moved. */
-    private val afterMarkWritten: () -> Unit = {},
+data class LedgerState(
+    val slots: Map<String, AlarmSlot> = emptyMap(),
+    val firings: Map<String, Firing> = emptyMap(),
+    /** The device boot counter whose `boot.completed` firings were made; null before the first start. */
+    val bootCount: Int? = null,
+    val generations: Map<String, Long> = emptyMap(),
+    /** When a damaged ledger file was put aside (shown by the status check for a day). */
+    val damagedAtMillis: Long? = null,
 ) {
-    private val marksDirectory = File(directory, "arrived")
-    private val scheduleFile = File(directory, "schedule.json")
-    private val stateFile = File(directory, "state.json")
+    fun generation(macroId: String): Long = generations[macroId] ?: 0L
+
+    /**
+     * Adds a firing. Null when the id is already there (the existing one stays: one id never enters the
+     * queue twice) or when the macro has been deleted since the caller looked (another generation).
+     */
+    fun accept(firing: Firing): LedgerState? {
+        require(ID.matches(firing.id) && MACRO_ID.matches(firing.macroId)) { "올바르지 않은 발동입니다." }
+        if (firing.id in firings || firing.generation != generation(firing.macroId)) return null
+        require((firing.stage == Stage.DONE) == (firing.outcome != null)) { "끝난 발동만 결과를 가집니다." }
+        return copy(firings = firings + (firing.id to firing))
+    }
+
+    /** Moves a firing forward to [to] (not to [Stage.DONE]: see [finish]). Null for an absent id, a step back or a repeat. */
+    fun advance(id: String, to: Stage, yamlHash: String? = null): LedgerState? {
+        require(to != Stage.DONE)
+        val firing = firings[id] ?: return null
+        if (firing.stage >= to || firing.orphaned || firing.generation != generation(firing.macroId)) return null
+        return copy(firings = firings + (id to firing.copy(stage = to, yamlHash = yamlHash ?: firing.yamlHash)))
+    }
+
+    /**
+     * Writes the firing's outcome. A firing whose macro was deleted while it ran leaves instead (no record).
+     * Null for an absent id or one that is done already.
+     */
+    fun finish(id: String, outcome: Outcome): LedgerState? {
+        val firing = firings[id] ?: return null
+        if (firing.stage == Stage.DONE) return null
+        if (firing.orphaned) return copy(firings = firings - id)
+        return copy(firings = firings + (id to firing.copy(stage = Stage.DONE, outcome = outcome)))
+    }
+
+    /** The firing leaves: its record is on disk, or its macro is gone. */
+    fun remove(id: String): LedgerState? = if (id in firings) copy(firings = firings - id) else null
+
+    /**
+     * A deleted macro: its slots and the firings that did not start go, a running one stays until it ends
+     * (then leaves without a record), and the macro's generation moves on.
+     */
+    fun forgetMacro(macroId: String): LedgerState = copy(
+        slots = slots.filterValues { it.macroId != macroId },
+        firings = firings.mapNotNull { (id, firing) ->
+            when {
+                firing.macroId != macroId -> id to firing
+                firing.stage == Stage.RUNNING -> id to firing.copy(orphaned = true)
+                else -> null
+            }
+        }.toMap(),
+        generations = generations + (macroId to generation(macroId) + 1),
+    )
+
+    companion object {
+        val ID = Regex("[A-Za-z0-9-]{1,128}")
+        val MACRO_ID = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
+    }
+}
+
+/** The one file of the ledger. [read] returns null only when the file is confirmed absent and throws when it cannot be read. */
+interface LedgerFile {
+    fun read(): String?
+    fun write(text: String)
+
+    /** Moves a damaged file out of the way (one copy is kept). */
+    fun putAside()
+}
+
+class DiskLedgerFile(private val directory: File) : LedgerFile {
+    private val file = File(directory, "ledger.json")
 
     init {
-        if (!marksDirectory.isDirectory && !marksDirectory.mkdirs()) throw IOException("발동 장부 폴더를 만들 수 없습니다.")
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("발동 장부 폴더를 만들 수 없습니다.")
         removeStaleTemporaries(directory)
-        removeStaleTemporaries(marksDirectory)
     }
 
-    // ---- slots --------------------------------------------------------------------------------
-
-    @Synchronized
-    fun slots(): Map<String, AlarmSlot> = readSlots()
-
-    @Synchronized
-    fun slot(key: String): AlarmSlot? = readSlots()[key]
-
-    /** Changes the slots as one step: nothing else reads or writes them while [change] runs. */
-    @Synchronized
-    fun <T> updateSlots(change: (MutableMap<String, AlarmSlot>) -> T): T {
-        val slots = readSlots().toMutableMap()
-        val result = change(slots)
-        writeSlots(slots)
-        return result
-    }
-
-    // ---- arrivals -----------------------------------------------------------------------------
-
-    /**
-     * Records that a firing arrived and, when [advance] is given and the slot of [Arrival.firingId] is
-     * still waiting for it, moves the slot to the next firing in the same step. Returns what was written and the new slot.
-     */
-    @Synchronized
-    fun arrive(arrival: Arrival, advance: ((AlarmSlot) -> AlarmSlot)? = null, ifAbsent: Boolean = false): ArriveResult {
-        if (ifAbsent && markMayExist(arrival.firingId)) return ArriveResult(false, null)
-        atomicWrite(markFile(arrival.firingId), JSONObject().apply {
-            put("firingId", arrival.firingId)
-            put("macroId", arrival.macroId)
-            put("macroVersion", arrival.macroVersion)
-            put("typeId", arrival.typeId)
-            put("revision", arrival.revision ?: JSONObject.NULL)
-            put("arrivedAt", arrival.arrivedAtMillis)
-            put("missed", arrival.missed)
-        }.toString())
-        afterMarkWritten()
-        if (advance == null) return ArriveResult(true, null)
-        val slots = readSlots().toMutableMap()
-        val current = slots.values.firstOrNull { it.firingId == arrival.firingId } ?: return ArriveResult(true, null)
-        val next = advance(current)
-        slots[current.key] = next
-        writeSlots(slots)
-        return ArriveResult(true, next)
-    }
-
-    /** True only when the mark file is there. A stat that fails says nothing: see [markMayExist]. */
-    @Synchronized
-    fun hasMark(firingId: String): Boolean = markFile(firingId).isFile
-
-    /** False only when the mark is confirmed absent: a mark that may be there ("unknown") counts as there. */
-    @Synchronized
-    fun markMayExist(firingId: String): Boolean = !Files.notExists(markFile(firingId).toPath())
-
-    /**
-     * The marks in three kinds: [marks] (read, valid), [corrupt] (read to the end and not a valid mark:
-     * proven damage) and [unreadable] (the read failed: unknown). The ids of the last two are file names.
-     */
-    class MarkScan(val marks: List<Arrival>, val corrupt: List<File>, val unreadable: Set<String>)
-
-    /** Throws [LedgerReadException] when the folder cannot be listed: then no mark is known. */
-    @Synchronized
-    fun scanMarks(): MarkScan {
-        val files = marksDirectory.listFiles { f -> f.name.endsWith(".json") }
-            ?: throw LedgerReadException("도착 표시 폴더를 읽을 수 없습니다.")
-        val marks = mutableListOf<Arrival>()
-        val corrupt = mutableListOf<File>()
-        val unreadable = mutableSetOf<String>()
-        for (file in files) {
-            val text = try {
-                file.readText(Charsets.UTF_8)
-            } catch (failure: IOException) {
-                LOGGER.warning("도착 표시를 읽지 못했습니다(상태를 알 수 없음): ${file.name}")
-                unreadable += file.name.removeSuffix(".json")
-                continue
-            }
-            try {
-                val json = JSONObject(text)
-                val mark = Arrival(
-                    json.getString("firingId"), json.getString("macroId"), json.getString("macroVersion"),
-                    json.getString("typeId"), if (json.isNull("revision")) null else json.getString("revision"),
-                    json.getLong("arrivedAt"), json.optBoolean("missed", false),
-                )
-                if (file.name == "${mark.firingId}.json") marks += mark else corrupt += file
-            } catch (failure: Exception) {
-                corrupt += file
-            }
-        }
-        return MarkScan(marks.sortedBy { it.arrivedAtMillis }, corrupt, unreadable)
-    }
-
-    fun marks(): List<Arrival> = scanMarks().marks
-
-    /**
-     * Removes mark files that were read to the end and are not valid marks (or whose name is not their
-     * firing id): they can never be settled. A file that could not be read is NOT removed: it may be fine.
-     * Returns how many were removed; each is logged and counted as ledger damage.
-     */
-    @Synchronized
-    fun discardCorruptMarks(): Int {
-        var removed = 0
-        for (file in scanMarks().corrupt) {
-            if (file.delete()) {
-                LOGGER.warning("망가진 도착 표시를 치웠습니다: ${file.name}")
-                noteDamage()
-                removed++
-            } else LOGGER.warning("망가진 도착 표시를 치우지 못했습니다: ${file.name}")
-        }
-        return removed
-    }
-
-    /** The arrival mark goes away once the firing has its final record. */
-    @Synchronized
-    fun resolve(firingId: String) {
-        // deleteIfExists tells "was not there" from "could not delete"; File.exists() reads both as false.
-        Files.deleteIfExists(markFile(firingId).toPath())
-    }
-
-    // ---- boot ---------------------------------------------------------------------------------
-
-    /**
-     * Called for every `BOOT_COMPLETED`. It is a real boot when the device's boot counter differs from
-     * the last one seen; then the boot is pending until [finishBoot]. Android 15 also sends the
-     * broadcast when a force-stopped app is opened again, with the same counter.
-     */
-    @Synchronized
-    fun beginBoot(bootCount: Int?): Boolean {
-        val state = readState()
-        val seen = if (state.has("bootCount")) state.getInt("bootCount") else null
-        if (bootCount == null || bootCount == seen) return false
-        state.put("bootCount", bootCount)
-        state.put("bootPending", bootCount)
-        atomicWrite(stateFile, state.toString())
-        return true
-    }
-
-    /** The boot counter of a device whose counter has never been seen (first start of the app). */
-    @Synchronized
-    fun rememberBootIfUnknown(bootCount: Int?) {
-        val state = readState()
-        if (bootCount == null || state.has("bootCount")) return
-        state.put("bootCount", bootCount)
-        atomicWrite(stateFile, state.toString())
-    }
-
-    /** The boot counter whose `boot.completed` firings have not all been made yet. */
-    @Synchronized
-    fun pendingBoot(): Int? = readState().let { if (it.has("bootPending")) it.getInt("bootPending") else null }
-
-    @Synchronized
-    fun finishBoot() {
-        val state = readState()
-        if (!state.has("bootPending")) return
-        state.remove("bootPending")
-        atomicWrite(stateFile, state.toString())
-    }
-
-    // ---- damage -------------------------------------------------------------------------------
-
-    /** How many damaged ledger files were put aside at or after [sinceMillis] (the count is kept with the time of the last one). */
-    @Synchronized
-    fun damageSince(sinceMillis: Long): Int = readState().let { if (it.optLong("damageAt", 0L) >= sinceMillis) it.optInt("damageCount", 0) else 0 }
-
-    /** True once per new damage: the caller tells the user. */
-    @Synchronized
-    fun takeDamageNotice(): Boolean {
-        val state = readState()
-        if (!state.optBoolean("damageNotice", false)) return false
-        state.remove("damageNotice")
+    override fun read(): String? {
+        // notExists is true only when the file is known to be absent; a stat that fails is "unknown" and the read below throws.
+        if (Files.notExists(file.toPath())) return null
         return try {
-            atomicWrite(stateFile, state.toString())
-            true
+            file.readText(Charsets.UTF_8)
         } catch (failure: IOException) {
-            false
+            throw LedgerReadException("발동 장부를 읽을 수 없습니다.", failure)
         }
     }
 
-    /** Counts one damaged ledger file (and has the user told once). */
-    @Synchronized
-    fun recordDamage() = noteDamage()
+    override fun write(text: String) = atomicWrite(file, text)
 
-    private fun noteDamage() {
-        try {
-            val state = readState()
-            val last = state.optLong("damageAt", 0L)
-            // A new burst starts a new count; the count is the damage of the last 24 hours.
-            val now = System.currentTimeMillis()
-            state.put("damageCount", if (now - last > DAY_MILLIS) 1 else state.optInt("damageCount", 0) + 1)
-            state.put("damageAt", now)
-            state.put("damageNotice", true)
-            atomicWrite(stateFile, state.toString())
-        } catch (failure: IOException) {
-            LOGGER.warning("장부 손상을 적지 못했습니다.")
-        }
+    override fun putAside() {
+        Files.move(file.toPath(), File(directory, "ledger.broken.json").toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+/**
+ * The firing ledger: alarm slots, the firings in progress and the boot counter, in one file. Every change is
+ * one transaction ([transact]): under one lock the new state is made from the state in memory, the whole file
+ * is replaced atomically, and only when that write succeeded does memory change. Memory is always what the disk
+ * holds. The file is read once ([load]); until it could be read the state is unknown and nothing can change.
+ */
+class FiringLedger(private val file: LedgerFile, private val now: () -> Long = System::currentTimeMillis) {
+    enum class Load {
+        /** The state was known before this call. */
+        KNOWN,
+
+        /** Read now (or confirmed absent: an empty ledger). */
+        LOADED,
+
+        /** The file was read to the end and was not a valid ledger: it was put aside and an empty ledger started. */
+        LOADED_AFTER_DAMAGE,
+
+        /** The file could not be read, or a damaged file could not be put aside. */
+        UNKNOWN,
     }
 
-    // ---- files --------------------------------------------------------------------------------
+    private val lock = Any()
 
-    /**
-     * The ledger state. An absent file is an empty state; a file that cannot be read is "unknown" and
-     * throws [LedgerReadException]; a file read to the end that is not valid is damage: put aside, counted.
-     */
-    private fun readState(): JSONObject {
-        if (Files.notExists(stateFile.toPath())) return JSONObject()
+    @Volatile
+    private var state: LedgerState? = null
+
+    /** The state in memory (the same as on disk), or null while it is unknown. */
+    fun current(): LedgerState? = state
+
+    fun load(): Load = synchronized(lock) {
+        if (state != null) return Load.KNOWN
         val text = try {
-            stateFile.readText(Charsets.UTF_8)
+            file.read()
         } catch (failure: IOException) {
-            throw LedgerReadException("장부 상태를 읽을 수 없습니다.", failure)
+            LOGGER.warning("발동 장부를 읽지 못했습니다(상태를 알 수 없음): ${failure.message}")
+            return Load.UNKNOWN
         }
-        return try {
-            JSONObject(text)
+        if (text == null) {
+            state = LedgerState()
+            return Load.LOADED
+        }
+        val decoded = try {
+            LedgerJson.decode(text)
         } catch (failure: Exception) {
-            LOGGER.warning("장부 상태가 망가져 따로 치워 둡니다.")
-            putAside(stateFile, "state.broken.json")
-            noteDamage()
-            JSONObject()
+            null
         }
-    }
-
-    private fun putAside(file: File, name: String) {
+        if (decoded != null) {
+            state = decoded
+            return Load.LOADED
+        }
+        LOGGER.warning("발동 장부가 망가져 따로 치워 둡니다.")
         try {
-            Files.move(file.toPath(), File(directory, name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            file.putAside()
         } catch (failure: IOException) {
-            LOGGER.warning("망가진 장부 파일을 치우지 못했습니다: ${file.name}")
+            // Not moved: the damaged file is still where the ledger is. Starting empty now would overwrite it later.
+            LOGGER.warning("망가진 발동 장부를 치우지 못했습니다.")
+            return Load.UNKNOWN
         }
-    }
-
-    private fun readSlots(): Map<String, AlarmSlot> {
-        if (Files.notExists(scheduleFile.toPath())) return emptyMap()
-        val text = try {
-            scheduleFile.readText(Charsets.UTF_8)
+        val fresh = LedgerState(damagedAtMillis = now())
+        state = try {
+            file.write(LedgerJson.encode(fresh))
+            fresh
         } catch (failure: IOException) {
-            // Unknown, not damaged: nothing is moved or replaced, the caller must not act on a schedule it cannot see.
-            throw LedgerReadException("알람 일정을 읽을 수 없습니다.", failure)
+            // The file is gone, so an empty state is what the disk says; the damage is not kept beyond this process.
+            LedgerState()
         }
-        return try {
-            val array = JSONArray(text)
-            (0 until array.length()).map { array.getJSONObject(it) }.map { json ->
-                AlarmSlot(
-                    json.getString("key"), json.getString("macroId"), json.getInt("index"), json.getString("revision"),
-                    json.getString("macroVersion"), json.getString("typeId"), json.getInt("hour"), json.getInt("minute"),
-                    json.getLong("intervalMillis"), json.getLong("dueMillis"), json.getString("firingId"), json.getBoolean("exact"),
-                )
-            }.associateBy { it.key }
-        } catch (failure: Exception) {
-            // Read to the end and not a valid schedule: damage. It is put aside (one copy) and counted; the plan
-            // builds the slots again. Firings that waited in it cannot be named, so the user is told in general.
-            LOGGER.warning("알람 일정이 망가져 따로 치워 둡니다.")
-            putAside(scheduleFile, "schedule.broken.json")
-            noteDamage()
-            emptyMap()
-        }
+        Load.LOADED_AFTER_DAMAGE
     }
 
-    private fun writeSlots(slots: Map<String, AlarmSlot>) {
-        val array = JSONArray()
-        slots.values.sortedBy { it.key }.forEach { slot ->
-            array.put(JSONObject().apply {
-                put("key", slot.key)
-                put("macroId", slot.macroId)
-                put("index", slot.index)
-                put("revision", slot.revision)
-                put("macroVersion", slot.macroVersion)
-                put("typeId", slot.typeId)
-                put("hour", slot.hour)
-                put("minute", slot.minute)
-                put("intervalMillis", slot.intervalMillis)
-                put("dueMillis", slot.dueMillis)
-                put("firingId", slot.firingId)
-                put("exact", slot.exact)
-            })
+    /**
+     * One transition. [change] makes the new state and a result from the current one; it must not do anything
+     * else. When the new state differs it is written; [afterCommit] then runs, still under the lock, with the
+     * committed state (alarms are set there, so the last alarm set for a slot is always the one on disk).
+     * Throws [LedgerReadException] while the state is unknown and [IOException] when the write fails; then
+     * neither memory nor disk changed.
+     */
+    fun <T> transact(change: (LedgerState) -> Pair<LedgerState, T>, afterCommit: (LedgerState, T) -> Unit = { _, _ -> }): T =
+        synchronized(lock) {
+            val before = state ?: throw LedgerReadException("발동 장부를 아직 읽지 못했습니다.")
+            val (after, result) = change(before)
+            if (after != before) {
+                file.write(LedgerJson.encode(after))
+                state = after
+            }
+            afterCommit(after, result)
+            result
         }
-        atomicWrite(scheduleFile, array.toString())
-    }
-
-    private fun markFile(firingId: String): File {
-        require(ID.matches(firingId)) { "올바른 발동 id가 아닙니다." }
-        return File(marksDirectory, "$firingId.json")
-    }
 
     private companion object {
         val LOGGER: Logger = Logger.getLogger(FiringLedger::class.java.name)
-        val ID = Regex("[A-Za-z0-9-]+")
-        const val DAY_MILLIS = 24L * 3600_000L
+    }
+}
+
+/** The ledger file's format. Every field is checked on reading: a value out of range makes the whole file damaged. */
+internal object LedgerJson {
+    private const val VERSION = 1
+
+    fun encode(state: LedgerState): String = JSONObject().apply {
+        put("version", VERSION)
+        put("bootCount", state.bootCount ?: JSONObject.NULL)
+        put("damagedAt", state.damagedAtMillis ?: JSONObject.NULL)
+        put("generations", JSONObject().apply { state.generations.toSortedMap().forEach { (id, n) -> put(id, n) } })
+        put("slots", JSONArray().apply { state.slots.values.sortedBy { it.key }.forEach { put(slot(it)) } })
+        put("firings", JSONArray().apply { state.firings.values.sortedBy { it.arrivedAtMillis }.forEach { put(firing(it)) } })
+    }.toString()
+
+    private fun slot(slot: AlarmSlot) = JSONObject().apply {
+        put("key", slot.key)
+        put("macroId", slot.macroId)
+        put("index", slot.index)
+        put("revision", slot.revision)
+        put("macroVersion", slot.macroVersion)
+        put("typeId", slot.typeId)
+        put("hour", slot.hour)
+        put("minute", slot.minute)
+        put("intervalMillis", slot.intervalMillis)
+        put("dueMillis", slot.dueMillis)
+        put("firingId", slot.firingId)
+        put("exact", slot.exact)
+    }
+
+    private fun firing(firing: Firing) = JSONObject().apply {
+        put("id", firing.id)
+        put("macroId", firing.macroId)
+        put("generation", firing.generation)
+        put("macroVersion", firing.macroVersion)
+        put("typeId", firing.typeId)
+        put("revision", firing.revision ?: JSONObject.NULL)
+        put("stage", firing.stage.name)
+        put("arrivedAt", firing.arrivedAtMillis)
+        put("session", firing.session)
+        put("dueMillis", firing.dueMillis ?: JSONObject.NULL)
+        put("yamlHash", firing.yamlHash ?: JSONObject.NULL)
+        put("orphaned", firing.orphaned)
+        put("outcome", firing.outcome?.let { outcome ->
+            JSONObject().apply {
+                put("kind", outcome.kind.name)
+                put("status", outcome.status.name)
+                put("startedAt", outcome.startedAtMillis)
+                put("endedAt", outcome.endedAtMillis)
+                put("reason", outcome.reason ?: JSONObject.NULL)
+            }
+        } ?: JSONObject.NULL)
+    }
+
+    fun decode(text: String): LedgerState {
+        val json = JSONObject(text)
+        check(json.getInt("version") == VERSION)
+        val generations = json.getJSONObject("generations").let { map ->
+            map.keys().asSequence().associateWith { id -> map.getLong(id).also { check(it >= 0) } }
+        }
+        generations.keys.forEach { check(LedgerState.MACRO_ID.matches(it)) }
+        val slots = json.getJSONArray("slots").objects().map(::readSlot)
+        check(slots.map { it.key }.toSet().size == slots.size)
+        val firings = json.getJSONArray("firings").objects().map(::readFiring)
+        check(firings.map { it.id }.toSet().size == firings.size)
+        return LedgerState(
+            slots.associateBy { it.key },
+            firings.associateBy { it.id },
+            json.optNullableLong("bootCount")?.let { Math.toIntExact(it) },
+            generations,
+            json.optNullableLong("damagedAt"),
+        )
+    }
+
+    private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+
+    private fun JSONObject.optNullableLong(key: String): Long? = if (isNull(key)) null else getLong(key)
+
+    private fun JSONObject.optNullableString(key: String): String? = if (isNull(key)) null else getString(key)
+
+    private fun readSlot(json: JSONObject): AlarmSlot {
+        val slot = AlarmSlot(
+            json.getString("key"), json.getString("macroId"), json.getInt("index"), json.getString("revision"),
+            json.getString("macroVersion"), json.getString("typeId"), json.getInt("hour"), json.getInt("minute"),
+            json.getLong("intervalMillis"), json.getLong("dueMillis"), json.getString("firingId"), json.getBoolean("exact"),
+        )
+        check(LedgerState.MACRO_ID.matches(slot.macroId) && slot.index >= 0 && slot.key == "${slot.macroId}#${slot.index}")
+        check(LedgerState.ID.matches(slot.firingId))
+        when (slot.typeId) {
+            "time.at" -> check(slot.hour in 0..23 && slot.minute in 0..59)
+            "time.every" -> check(slot.intervalMillis >= MIN_EVERY_MILLIS && !slot.exact)
+            else -> error("not an alarm slot")
+        }
+        return slot
+    }
+
+    private fun readFiring(json: JSONObject): Firing {
+        val stage = Stage.valueOf(json.getString("stage"))
+        val outcome = if (json.isNull("outcome")) null else json.getJSONObject("outcome").let { o ->
+            Outcome(
+                RunKind.valueOf(o.getString("kind")), RunStatus.valueOf(o.getString("status")),
+                o.getLong("startedAt"), o.getLong("endedAt"), o.optNullableString("reason"),
+            )
+        }
+        val firing = Firing(
+            json.getString("id"), json.getString("macroId"), json.getLong("generation"), json.getString("macroVersion"),
+            json.getString("typeId"), json.optNullableString("revision"), stage, json.getLong("arrivedAt"),
+            json.getString("session"), json.optNullableLong("dueMillis"), json.optNullableString("yamlHash"), outcome,
+            json.getBoolean("orphaned"),
+        )
+        check(LedgerState.ID.matches(firing.id) && LedgerState.MACRO_ID.matches(firing.macroId) && firing.generation >= 0)
+        check((stage == Stage.DONE) == (outcome != null))
+        check(!firing.orphaned || stage == Stage.RUNNING)
+        return firing
     }
 }

@@ -74,6 +74,7 @@
     <string name="storage_delete_failed">매크로를 삭제하지 못했어요. 다시 시도해 주세요.</string>
     <string name="storage_item_missing">파일을 찾을 수 없어요. 목록으로 돌아가 확인해 주세요.</string>
     <string name="run_requested">실행을 요청했어요.</string>
+    <string name="run_not_accepted">실행 요청을 저장하지 못해 실행하지 않았어요. 상태 점검을 확인해 주세요.</string>
     <string name="run_record_saved">실행 기록을 저장했어요.</string>
     <string name="run_record_write_failed">실행 기록을 저장하지 못했어요. 저장 공간을 확인해 주세요.</string>
     <string name="notification_permission_explanation">매크로가 알림을 표시하려면 알림 권한이 필요해요.</string>
@@ -391,18 +392,19 @@
     <string name="run_dropped_queue_full">같은 매크로의 대기 중인 실행이 %1$d개라 이번 실행은 버렸어요.</string>
     <string name="run_dropped_too_often">인텐트가 너무 자주 와서 이후 요청은 무시했어요. 1분에 6번까지만 실행해요.</string>
     <string name="run_missed_while_off">예정된 시각에 실행되지 않았어요. 기기가 꺼져 있었거나 앱이 종료돼 있었을 수 있어요.</string>
-    <string name="run_not_started_journal">트리거가 발동했지만 실행 일지를 쓰지 못해 실행하지 않았어요. 저장 공간을 확인해 주세요.</string>
+    <string name="run_not_started_journal">트리거가 발동했지만 실행 장부에 쓰지 못해 실행하지 않았어요. 저장 공간을 확인해 주세요.</string>
     <string name="run_not_started_trigger_changed">알람이 울렸지만 그 사이 트리거가 바뀌었거나 지워져서 실행하지 않았어요.</string>
     <string name="run_not_started_arrived">트리거가 발동했지만 앱이 종료돼 실행을 시작하지 못했어요.</string>
     <string name="run_failed_unexpected">실행 중 예기치 못한 오류가 나서 멈췄어요.</string>
+    <string name="run_detail_lost">(앱이 종료돼 단계별 기록은 남지 않았어요)</string>
     <string name="notice_channel_name">중요한 알림</string>
     <string name="notice_run_record_lost">실행 기록을 저장하지 못했어요</string>
     <string name="notice_run_record_lost_body">저장 공간을 확인해 주세요. 방금 실행의 결과를 확인할 수 없을 수 있어요.</string>
     <string name="notice_schedule_save_failed">일정을 저장하지 못했어요</string>
     <string name="notice_schedule_save_failed_body">저장 공간을 확인해 주세요. 정해진 시각 매크로가 실행되지 않을 수 있어요.</string>
-    <string name="notice_ledger_unreadable">알람 장부를 읽지 못했어요</string>
-    <string name="notice_ledger_unreadable_body">읽을 수 있을 때까지 해당 실행을 미뤄요. 저장 공간과 권한을 확인해 주세요.</string>
-    <string name="notice_ledger_damaged">알람 장부의 일부가 망가졌어요</string>
+    <string name="notice_ledger_unreadable">실행 장부를 읽지 못했어요</string>
+    <string name="notice_ledger_unreadable_body">읽을 수 있을 때까지 트리거 실행을 모두 미뤄요. 상태 점검에서 할 수 있는 조치를 확인해 주세요.</string>
+    <string name="notice_ledger_damaged">실행 장부가 망가져 새로 시작했어요</string>
     <string name="notice_ledger_damaged_body">기다리던 일부 실행이 기록 없이 사라졌을 수 있어요. 상태 점검에서 확인해 주세요.</string>
     <string name="notice_service_start_failed">백그라운드 대기를 시작하지 못했어요. 앱을 열어 주세요</string>
     <string name="service_notification_running">매크로를 실행하고 있어요</string>
@@ -445,8 +447,8 @@
     <string name="health_triggers_attention">트리거 %1$d개를 등록하지 못했거나 조정했어요. 값이 템플릿이거나 허용되지 않는 값인지, 일정 간격이 15분보다 짧은지 확인해 주세요. 15분보다 짧은 간격은 15분으로 실행돼요.</string>
     <string name="health_files_attention">열 수 없는 매크로 파일이 %1$d개 있어요. 이 파일은 실행되지 않아요</string>
     <string name="health_schedule_attention">일정을 저장하지 못했어요. 저장 공간을 확인해 주세요. 정해진 시각 매크로가 실행되지 않을 수 있어요.</string>
-    <string name="health_ledger_attention">최근 24시간 동안 알람 장부의 망가진 파일 %1$d개를 치웠어요. 기다리던 일부 실행이 기록 없이 사라졌을 수 있어요.</string>
-    <string name="health_unreadable_attention">알람 장부나 일지의 일부를 읽지 못해 해당 실행을 미루고 있어요. 저장 공간을 확인한 뒤 앱을 다시 열어 주세요.</string>
+    <string name="health_ledger_attention">최근 24시간 안에 실행 장부가 망가져 새 장부로 시작했어요. 그때 기다리던 실행은 기록 없이 사라졌을 수 있고, 알람은 매크로 설정대로 다시 걸었어요. 망가진 파일은 따로 보관했어요. 다시 생기면 저장 공간을 확인하고 기기를 다시 시작해 주세요.</string>
+    <string name="health_unreadable_attention">실행 장부를 읽지 못해 트리거 실행을 모두 미루고 있어요. 저장 공간이 충분한지 확인한 뒤 앱을 다시 열어 주세요. 그래도 안 되면 기기를 다시 시작해 보세요. 그래도 계속되면 설정에서 이 앱의 데이터를 삭제해야 해요. 이때 매크로, 실행 기록, 설정이 모두 지워지니 필요한 매크로는 코드 화면에서 복사해 두세요.</string>
     <string name="health_action_macros">매크로 열기</string>
 
     <!-- 열 수 없는 매크로 파일 -->

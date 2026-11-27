@@ -5,9 +5,11 @@ import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.PowerManager
 import android.os.SystemClock
+import androidx.core.content.edit
 import app.dalkak.R
 import java.time.Instant
 
@@ -31,15 +33,26 @@ internal class AndroidWakeLock(app: Application) : RawWakeLock {
     }
 }
 
-/** Plain system notifications for the two things that must reach the user even when no screen is open. */
-internal class AndroidNotices(private val app: Application) : Notices {
+/**
+ * Plain system notifications for what must reach the user even when no screen is open. A lasting problem
+ * (unreadable ledger, schedule not saved) is told at most once a day, not at every process start.
+ */
+internal class AndroidNotices(private val app: Application, preferences: SharedPreferences) : Notices {
+    private val daily = DailyGate(
+        { preferences.getLong(it, 0L) }, { key, time -> preferences.edit { putLong(key, time) } }, System::currentTimeMillis,
+    )
+
     override fun runRecordLost() = post(RECORD_LOST_ID, R.string.notice_run_record_lost, R.string.notice_run_record_lost_body)
 
     override fun serviceStartFailed() = post(SERVICE_FAILED_ID, R.string.notice_service_start_failed, null)
 
-    override fun scheduleSaveFailed() = post(SCHEDULE_FAILED_ID, R.string.notice_schedule_save_failed, R.string.notice_schedule_save_failed_body)
+    override fun scheduleSaveFailed() {
+        if (daily.allow("schedule_save_failed")) post(SCHEDULE_FAILED_ID, R.string.notice_schedule_save_failed, R.string.notice_schedule_save_failed_body)
+    }
 
-    override fun ledgerUnreadable() = post(LEDGER_UNREADABLE_ID, R.string.notice_ledger_unreadable, R.string.notice_ledger_unreadable_body)
+    override fun ledgerUnreadable() {
+        if (daily.allow("ledger_unreadable")) post(LEDGER_UNREADABLE_ID, R.string.notice_ledger_unreadable, R.string.notice_ledger_unreadable_body)
+    }
 
     override fun ledgerDamaged() = post(LEDGER_DAMAGED_ID, R.string.notice_ledger_damaged, R.string.notice_ledger_damaged_body)
 

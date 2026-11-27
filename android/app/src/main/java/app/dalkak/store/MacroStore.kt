@@ -28,7 +28,16 @@ sealed interface LoadResult {
     data object Missing : LoadResult
 }
 
-class MacroStore(private val directory: File) {
+/** What running needs from the macro files. [MacroStore] is the one on disk. */
+interface MacroSource {
+    fun load(id: String): StoredMacro?
+    fun loadResult(id: String): LoadResult
+
+    /** Ids of the macro files there, or null when that cannot be told: never an empty set for "unknown". */
+    fun idsOnDisk(): Set<String>?
+}
+
+class MacroStore(private val directory: File) : MacroSource {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("매크로 저장 폴더를 만들 수 없습니다.")
     }
@@ -41,10 +50,13 @@ class MacroStore(private val directory: File) {
         ?.toList()
         ?: emptyList()
 
-    /** Every `<id>.yaml`: the ones that can run and the ones that cannot (with the reason). */
+    /**
+     * Every `<id>.yaml`: the ones that can run and the ones that cannot (with the reason). Throws [IOException]
+     * when the folder cannot be listed: an unknown inventory must not look like "no macros".
+     */
     fun listAll(): MacroListing {
         val files = directory.listFiles()?.filter { it.isFile && it.name.endsWith(".yaml") && ID.matches(it.name.removeSuffix(".yaml")) }
-            .orEmpty()
+            ?: throw IOException("매크로 폴더를 읽을 수 없습니다.")
         val loaded = files.map { inspect(it) }
         return MacroListing(
             loaded.filterIsInstance<LoadResult.Loaded>().map { it.macro }.sortedBy { it.document.metadata.name },
@@ -57,16 +69,16 @@ class MacroStore(private val directory: File) {
      * Callers that delete by absence (orphan run records) must treat null as "unknown",
      * not as "no macros": an I/O error must never look like an empty list.
      */
-    fun idsOnDisk(): Set<String>? = directory.listFiles()
+    override fun idsOnDisk(): Set<String>? = directory.listFiles()
         ?.asSequence()
         ?.filter { it.isFile && it.name.endsWith(".yaml") }
         ?.map { it.name.removeSuffix(".yaml") }
         ?.filter { it.length <= 64 && ID.matches(it) }
         ?.toSet()
 
-    fun load(id: String): StoredMacro? = loadFile(file(id))
+    override fun load(id: String): StoredMacro? = loadFile(file(id))
 
-    fun loadResult(id: String): LoadResult = inspect(file(id))
+    override fun loadResult(id: String): LoadResult = inspect(file(id))
 
     fun brokenFile(id: String): BrokenMacro? = (inspect(file(id)) as? LoadResult.Broken)?.broken
 

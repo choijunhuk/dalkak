@@ -11,8 +11,15 @@ class FlakyRunStore(private val inner: RunStore) : RunStore by inner {
     @Volatile var failSaveKinds: Set<RunKind> = emptySet()
     @Volatile var failHas = false
 
+    /** The next this many saves fail. */
+    val failNextSaves = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Runs before each save (a test can hold one here). */
+    @Volatile var beforeSave: (RunRecord) -> Unit = {}
+
     override fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult {
-        if (kind in failSaveKinds) throw IOException("injected write failure")
+        beforeSave(record)
+        if (kind in failSaveKinds || failNextSaves.getAndUpdate { maxOf(0, it - 1) } > 0) throw IOException("injected write failure")
         return inner.saveIfAbsent(record, yamlHash, kind)
     }
 

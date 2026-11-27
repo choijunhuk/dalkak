@@ -8,8 +8,8 @@ import app.dalkak.DalkakApplication
 
 /**
  * An alarm of `time.at` or `time.every` went off. Not exported: only this app's own alarms reach it.
- * The arrival is written to disk before the broadcast does anything else, and the broadcast is held
- * open until the run is on the journal (or a few seconds pass).
+ * The arrival is committed to the ledger before the broadcast does anything else, and the broadcast is
+ * held open until the run is queued in the ledger (or a few seconds pass).
  */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -37,7 +37,7 @@ class BootReceiver : BroadcastReceiver() {
         val action = intent.action
         if (action !in HANDLED) return
         val triggers = (context.applicationContext as DalkakApplication).runtime.triggers
-        if (action == Intent.ACTION_BOOT_COMPLETED) triggers.noteBootBroadcast(bootCount(context))
+        // Every one of these also compares the boot counter with the ledger, so a boot is handled whichever comes.
         val pending = goAsync()
         triggers.afterSystemStart(clockChanged = action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
             pending.finish()

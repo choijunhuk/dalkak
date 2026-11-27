@@ -92,8 +92,9 @@ class RunStoreTest {
             assertEquals(5, store.countStartedBetween("sample", Instant.ofEpochSecond(8), Instant.ofEpochSecond(13)))
             val badSummary = root.resolve("sample").listFiles()!!.single { it.name.endsWith("-run-11.summary.json") }
             badSummary.writeText("{")
+            // A summary that cannot be read does not hide the run: the full record stands in for it.
             val recent = store.history("sample", 0, 10)
-            assertEquals(9, recent.records.size)
+            assertEquals((12 downTo 3).map { "run-$it" }, recent.records.map { it.id })
             assertEquals(10, recent.nextOffset)
             assertEquals(older, store.history("sample", requireNotNull(recent.nextOffset), 10))
         } finally {
@@ -463,6 +464,48 @@ class RunStoreTest {
             val file = root.resolve("c.json")
             assertTrue(atomicCreate(file, text, noLink, three))
             assertEquals(text, file.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRecordWhoseFolderListsButCannotBeEnteredIsUnknownNotAbsent() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            val folder = root.resolve("sample")
+            // Names can be listed, but nothing inside can be looked at (no search permission).
+            folder.setExecutable(false)
+            try {
+                val names = folder.list()
+                org.junit.Assume.assumeTrue("cannot make the folder untraversable here",
+                    names != null && names.isNotEmpty() && runCatching { folder.resolve(names.first()).readText() }.isFailure)
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.has("sample", "run-1") }
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.saveIfAbsent(record("run-1", 9), null, RunKind.NORMAL) }
+            } finally {
+                folder.setExecutable(true)
+            }
+            assertEquals(1, folder.listFiles { f -> f.name.endsWith("-run-1.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRunWhoseSummaryIsMissingOrUnreadableStillCountsAndShows() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 10))
+            store.save(record("run-2", 20))
+            val folder = root.resolve("sample")
+            val summaries = folder.listFiles { f -> f.name.endsWith(".summary.json") }!!.sortedBy { it.name }
+            summaries[0].delete()
+            summaries[1].writeText("{ not a summary")
+            assertEquals(2, store.countStartedBetween("sample", Instant.ofEpochSecond(0), Instant.ofEpochSecond(100)))
+            assertEquals(listOf("run-2", "run-1"), store.history("sample", 0, 10).records.map { it.id })
         } finally {
             root.deleteRecursively()
         }

@@ -23,8 +23,8 @@ class AndroidAlarmPort(private val context: Context) : AlarmPort {
 
     override fun canScheduleExact(): Boolean = Build.VERSION.SDK_INT < 31 || manager.canScheduleExactAlarms()
 
-    override fun set(slot: AlarmSlot) {
-        val pending = pendingIntent(slot.key, slot)
+    override fun set(slot: AlarmSlot, retry: Boolean) {
+        val pending = pendingIntent(slot.key, slot, retry)
             ?: return
         try {
             if (slot.exact && canScheduleExact()) manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, slot.dueMillis, pending)
@@ -39,10 +39,11 @@ class AndroidAlarmPort(private val context: Context) : AlarmPort {
         manager.cancel(pendingIntent(key, null) ?: return)
     }
 
-    private fun pendingIntent(key: String, slot: AlarmSlot?): PendingIntent? {
+    /** The data URI is the alarm's identity: one regular alarm per slot key, and a retry alarm beside it that never replaces it. */
+    private fun pendingIntent(key: String, slot: AlarmSlot?, retry: Boolean = false): PendingIntent? {
         val intent = Intent(context, AlarmReceiver::class.java)
             .setAction(ACTION_ALARM)
-            .setData(Uri.Builder().scheme("dalkak-alarm").authority("alarm").appendPath(key).build())
+            .setData(Uri.Builder().scheme("dalkak-alarm").authority(if (retry) "retry" else "alarm").appendPath(key).build())
         slot?.let {
             intent.putExtra(EXTRA_FIRING, it.firingId).putExtra(EXTRA_MACRO, it.macroId).putExtra(EXTRA_INDEX, it.index)
                 .putExtra(EXTRA_REVISION, it.revision).putExtra(EXTRA_TYPE, it.typeId).putExtra(EXTRA_VERSION, it.macroVersion)

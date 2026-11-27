@@ -8,8 +8,11 @@ import java.time.Instant
  * fakes, so the assembly (start order, alarms, service, ledger) can be exercised on the JVM.
  */
 interface AlarmPort {
-    /** Sets (or replaces) the alarm for [slot]. The slot carries everything the alarm intent must hold. */
-    fun set(slot: AlarmSlot)
+    /**
+     * Sets (or replaces) the alarm for [slot]. The slot carries everything the alarm intent must hold. A [retry]
+     * alarm has an identity of its own: it never replaces the slot's alarm, and [cancel] does not touch it.
+     */
+    fun set(slot: AlarmSlot, retry: Boolean = false)
     fun cancel(key: String)
     fun canScheduleExact(): Boolean
 }
@@ -30,11 +33,29 @@ interface Notices {
     /** The alarm schedule could not be written (disk full): alarms may not run as planned. */
     fun scheduleSaveFailed()
 
-    /** A damaged ledger file was put aside; firings that waited in it have no record. */
+    /** A damaged ledger was put aside; firings that waited in it have no record. */
     fun ledgerDamaged()
 
-    /** A ledger, journal or state file could not be read: what it holds is unknown, so nothing is run or settled for it until it can be read. */
+    /** The ledger could not be read: what it holds is unknown, so nothing runs or is settled until it can be read. */
     fun ledgerUnreadable()
+}
+
+/**
+ * A notice about a lasting problem (the ledger cannot be read, the schedule cannot be saved) is shown at most
+ * once a day for each [key], also across process starts: [last] and [save] keep the time where the ledger is not.
+ */
+class DailyGate(private val last: (String) -> Long, private val save: (String, Long) -> Unit, private val now: () -> Long) {
+    fun allow(key: String): Boolean {
+        val time = now()
+        val previous = last(key)
+        if (previous in (time - DAY_MILLIS + 1)..time) return false
+        save(key, time)
+        return true
+    }
+
+    private companion object {
+        const val DAY_MILLIS = 24L * 3_600_000L
+    }
 }
 
 interface Clock {
