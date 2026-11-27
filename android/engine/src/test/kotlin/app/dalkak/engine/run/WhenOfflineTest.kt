@@ -131,6 +131,37 @@ class WhenOfflineTest {
     }
 
     @Test
+    fun aQueueStepHasOneDeliveryIdOnEveryAttemptAndAnotherOneForEachCallOfTheSamePath() = runTest {
+        val ids = mutableListOf<Any?>()
+        val executor = Executor(ActionHandler { _, parameters ->
+            ids += parameters[QueueParams.DELIVERY_ID]
+            // Every first attempt of a call fails once, so each call is attempted twice.
+            if (ids.size % 2 == 1) throw ActionFailure("network")
+            emptyMap()
+        }, clock = clock())
+        val queued = Step.Action("http.request", mapOf("url" to "https://a.invalid/"), StepOptions(retry = RetryPolicy(1, "0ms", WhenOffline.QUEUE)))
+        val doc = MacroDoc(
+            MacroMetadata("sample", "x", "1.0.0"), triggers = listOf(Trigger("manual")),
+            steps = listOf(Step.Repeat(times = 2, steps = listOf(queued))),
+        )
+        assertEquals(RunStatus.SUCCESS, executor.run(doc, RunContext(TriggerEvent("manual"), runId = "run-1")).status)
+        assertEquals(4, ids.size)
+        assertEquals(ids[0], ids[1], "the attempts of one call share the id")
+        assertEquals(ids[2], ids[3])
+        assertTrue(ids[0] != ids[2], "the second turn of the loop is another delivery")
+        assertTrue(ids.all { Regex("[0-9a-f]{32}").matches(it as String) })
+        // The same run again gives the same ids (they come from the run id, the path and the turn).
+        val first = ids.toList()
+        ids.clear()
+        executor.run(doc, RunContext(TriggerEvent("manual"), runId = "run-1"))
+        assertEquals(first, ids.toList())
+        val sameRun = ids.toList()
+        ids.clear()
+        executor.run(doc, RunContext(TriggerEvent("manual"), runId = "run-2"))
+        assertTrue(ids[0] != sameRun[0], "another run has other ids")
+    }
+
+    @Test
     fun lastAttemptIsTrueOnlyAfterTheRetriesAreUsedUp() = runTest {
         val flags = mutableListOf<Any?>()
         val executor = Executor(ActionHandler { _, parameters ->

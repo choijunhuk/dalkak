@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModelProvider
 import app.dalkak.outbox.AndroidAlertPoster
+import app.dalkak.outbox.openRequestOf
 import app.dalkak.ui.DalkakApp
 
 class MainActivity : ComponentActivity() {
@@ -28,7 +29,8 @@ class MainActivity : ComponentActivity() {
         val run = intent.getStringExtra(AndroidAlertPoster.EXTRA_RUN) ?: return
         intent.removeExtra(AndroidAlertPoster.EXTRA_MACRO)
         intent.removeExtra(AndroidAlertPoster.EXTRA_RUN)
-        state.openRunRequest.value = macro to run
+        // Another app can send this activity anything: an id of a wrong shape is dropped here, before it is a path.
+        state.openRunRequest.value = openRequestOf(macro, run) ?: return
     }
 
     private val state by lazy { ViewModelProvider(this)[DalkakState::class.java] }

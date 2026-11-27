@@ -40,10 +40,16 @@ class QueuedRequest(
     val headers: Map<String, String>,
     val body: String?,
     val timeoutMillis: Long,
+    /**
+     * The delivery id, when the caller decided it before the first online attempt (it is then the `Idempotency-Key` of
+     * that attempt too). Queuing an id that is waiting or ended already does nothing and returns it.
+     */
+    val id: String? = null,
 )
 
 class QueueRefused(val reason: Reason) : Exception(reason.name) {
-    enum class Reason { TOO_LARGE, FULL, STORAGE }
+    /** [GONE]: the macro is being deleted, or the run that makes the request is not alive any more. */
+    enum class Reason { TOO_LARGE, FULL, STORAGE, GONE }
 }
 
 /** The pause before attempt number [attempts] + 1, after [attempts] network failures (1-based): 30 s, 2 min, 10 min, 30 min, then 1 h. */
@@ -87,6 +93,11 @@ class Outbox(
     private val onChanged: () -> Unit = {},
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val newId: () -> String = { UUID.randomUUID().toString() },
+    /**
+     * True while the run [runId] of [macroId] may still put a request in the queue: its macro is not being deleted and the
+     * run was not cut off by a deletion. Asked under the same lock a deletion takes.
+     */
+    private val admits: (macroId: String, runId: String) -> Boolean = { _, _ -> true },
 ) {
     private val lock = Any()
     private val passLock = Mutex()
@@ -100,6 +111,9 @@ class Outbox(
     @Volatile
     private var count = 0
 
+    /** The number the next request gets; guarded by [lock]. */
+    private var nextSeq = 1L
+
     /** The send going on for a macro, so its deletion can stop it. Guarded by [lock]. */
     private val inFlight = HashMap<String, Job>()
 
@@ -110,7 +124,9 @@ class Outbox(
         if (loaded) return
         synchronized(lock) {
             if (loaded) return
-            store.list().forEach { index[it.id] = it.macroId }
+            val items = store.list()
+            items.forEach { index[it.id] = it.macroId }
+            nextSeq = (items.maxOfOrNull { it.seq } ?: 0L) + 1
             count = index.size
             loaded = true
         }
@@ -133,22 +149,31 @@ class Outbox(
         return synchronized(lock) { index.containsValue(macroId) }
     }
 
-    /** Puts a request in the queue and returns its delivery id. Throws [QueueRefused]. */
+    /**
+     * Puts a request in the queue and returns its delivery id. Throws [QueueRefused]. A request whose id is queued or
+     * ended already (the step is called again after a time limit that ended it while this write was still going) is not
+     * queued twice. All of it is under the lock a deletion takes: a macro being deleted, or a run it cut off, queues nothing.
+     */
     fun enqueue(request: QueuedRequest): String {
         if ((request.body?.toByteArray(Charsets.UTF_8)?.size ?: 0) > OUTBOX_MAX_BODY_BYTES) throw QueueRefused(QueueRefused.Reason.TOO_LARGE)
-        val id = newId()
+        val id = request.id ?: newId()
         val headers = if (request.headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) }) request.headers
         else request.headers + ("Idempotency-Key" to id)
         try {
             ensureLoaded()
             synchronized(lock) {
+                if (deleting()?.contains(request.macroId) != false || !admits(request.macroId, request.runId)) {
+                    throw QueueRefused(QueueRefused.Reason.GONE)
+                }
+                if (index.containsKey(id) || results.has(request.macroId, request.runId, id)) return id
                 if (index.size >= OUTBOX_MAX_ITEMS) throw QueueRefused(QueueRefused.Reason.FULL)
                 val now = clock()
                 val item = OutboxItem(
                     id, request.macroId, request.runId, request.stepPath, now, request.method, request.url, headers,
-                    request.body, request.timeoutMillis, 0, now,
+                    request.body, request.timeoutMillis, 0, now, seq = nextSeq,
                 )
                 if (!store.create(item)) throw QueueRefused(QueueRefused.Reason.STORAGE)
+                nextSeq++
                 index[id] = request.macroId
                 count = index.size
             }
@@ -160,8 +185,8 @@ class Outbox(
         return id
     }
 
-    /** Sends what is due, in the background. The wake lock is held until it is done. */
-    fun kick() {
+    /** Sends what is due, in the background. The wake lock is held until it is done; [done] is called then. */
+    fun kick(done: () -> Unit = {}) {
         wake.acquire()
         // The lock is let go when the job ends, also when it never got to run (a scope that was cancelled).
         scope.launch(io) {
@@ -172,7 +197,20 @@ class Outbox(
             } catch (failure: Exception) {
                 LOGGER.warning("전송 대기열 처리 중 오류: ${failure.javaClass.simpleName}")
             }
-        }.invokeOnCompletion { wake.release() }
+        }.invokeOnCompletion {
+            wake.release()
+            done()
+        }
+    }
+
+    /**
+     * The queue's alarm went off. The alarm that wakes the process again is set first (now + 10 minutes; the pass
+     * replaces it with the real schedule when it ends), so a process taken away in the middle of a send is not left
+     * without one: the alarm that rang is used up and the next would be set only after the send.
+     */
+    fun kickFromAlarm(done: () -> Unit) {
+        alarm(clock() + OFFLINE_POLL_MILLIS)
+        kick(done)
     }
 
     /**
@@ -193,7 +231,7 @@ class Outbox(
             val gone = deleting() ?: return
             val now = clock()
             val heads = store.list().filter { it.macroId !in gone }.groupBy { it.macroId }.values
-                .map { it.first() }.sortedWith(compareBy({ it.createdAtMillis }, { it.id }))
+                .map { it.first() }.sortedWith(compareBy({ it.seq }, { it.id }))
             val due = heads.firstOrNull { it.nextAttemptAtMillis <= now } ?: return
             if (results.has(due)) {
                 // The outcome is written but the file was not removed (the app ended in between): it is not sent again.
@@ -214,11 +252,25 @@ class Outbox(
         }
     }
 
-    /** False when the pass must stop (the send was stopped by a deletion). */
-    private suspend fun attempt(item: OutboxItem): Boolean {
+    /** False when the pass must stop (the send was stopped by a deletion). [head] is a listed item, without its body. */
+    private suspend fun attempt(head: OutboxItem): Boolean {
+        val item = store.load(head.id) ?: run {
+            // Gone since the list was read, or a file that cannot be sent at all.
+            if (synchronized(lock) { stillQueued(head) }) finish(head, DeliveryState.FAILED, null, FailReason.REJECTED)
+            return true
+        }
+        var gone = false
         val outcome: Result<Int> = supervisorScope {
-            val send = async(io) { transport.send(item) }
-            synchronized(lock) { inFlight[item.macroId] = send }
+            // Chosen, checked and made cancellable under the lock a deletion takes: an item deleted before this point is
+            // not sent, one deleted after it is stopped (see [deleteMacro]).
+            val send = synchronized(lock) {
+                if (!stillQueued(item) || deleting()?.contains(item.macroId) != false) null
+                else async(io) { transport.send(item) }.also { inFlight[item.macroId] = it }
+            }
+            if (send == null) {
+                gone = true
+                return@supervisorScope null
+            }
             try {
                 Result.success(send.await())
             } catch (cancelled: CancellationException) {
@@ -230,7 +282,7 @@ class Outbox(
             } finally {
                 synchronized(lock) { if (inFlight[item.macroId] === send) inFlight.remove(item.macroId) }
             }
-        } ?: return false
+        } ?: return gone
         val failure = outcome.exceptionOrNull()
         when {
             failure == null -> finish(item, DeliveryState.DELIVERED, outcome.getOrThrow(), null)

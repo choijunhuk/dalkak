@@ -15,8 +15,16 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val runtime = (context.applicationContext as DalkakApplication).runtime
         if (intent.action == app.dalkak.outbox.AndroidOutboxAlarm.ACTION) {
-            // The delivery queue's alarm: send what is due. The send holds its own wake lock.
-            runtime.outbox.kick()
+            // The delivery queue's alarm: send what is due. Nothing here touches the disk on the main thread (the queue
+            // reads its folder in the background). The alarm that wakes the process again is set before the send
+            // starts, and the broadcast is held open until the send ends, so the system does not take the process away
+            // in between (a foreground service cannot be started from here on Android 12 and later).
+            val pending = goAsync()
+            val finished = java.util.concurrent.atomic.AtomicBoolean()
+            val finish = { if (finished.compareAndSet(false, true)) pending.finish() }
+            // A broadcast held for more than about a minute is an "application not responding"; the recovery alarm covers the rest.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(finish, BROADCAST_HOLD_MILLIS)
+            runtime.outbox.kickFromAlarm { finish() }
             return
         }
         val firing = AndroidAlarmPort.firingOf(intent) ?: return
@@ -24,6 +32,10 @@ class AlarmReceiver : BroadcastReceiver() {
         val received = android.os.SystemClock.elapsedRealtime()
         val pending = goAsync()
         runtime.triggers.receiveAlarm(firing, received) { pending.finish() }
+    }
+
+    private companion object {
+        const val BROADCAST_HOLD_MILLIS = 45_000L
     }
 }
 

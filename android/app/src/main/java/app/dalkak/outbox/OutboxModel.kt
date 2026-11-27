@@ -7,6 +7,10 @@ import org.json.JSONObject
  * are filled in, and the header `Idempotency-Key` is already there. [headers] can hold secrets (an authorization
  * token) exactly as the macro file does: the file is in the app's private storage, and its content is never shown,
  * logged, recorded or copied. Screens and notices get [OutboxItem.host] and [OutboxItem.method] only.
+ *
+ * [body] is null in what [OutboxStore.list] returns (a list reads the small head of each file only, so 500 requests of
+ * 256 KiB do not fill the memory); [OutboxStore.load] gives the whole item, and only that is sent or written back.
+ * [hasBody] tells a request without a body from a body that was not read.
  */
 data class OutboxItem(
     val id: String,
@@ -22,6 +26,9 @@ data class OutboxItem(
     val attempts: Int = 0,
     val nextAttemptAtMillis: Long,
     val lastResult: String? = null,
+    /** Counts up with every request put in the queue: the order they were made in, whatever the clock does. */
+    val seq: Long = 0,
+    val hasBody: Boolean = body != null,
 ) {
     val host: String get() = hostOf(url)
 
@@ -78,7 +85,21 @@ sealed interface DeliveryView {
 }
 
 internal object OutboxJson {
-    fun encode(item: OutboxItem): String = JSONObject().apply {
+    /**
+     * The file of a queued request: one line of JSON (everything but the body; a JSON text has no raw line break)
+     * and then the body as it is. The head is read alone for a list; the file is still written whole and atomically.
+     */
+    fun encode(item: OutboxItem): String = encodeHead(item) + "\n" + (item.body ?: "")
+
+    /** Head and body. [text] is a whole file. */
+    fun decode(text: String): OutboxItem {
+        val cut = text.indexOf('\n')
+        require(cut >= 0) { "머리 줄이 없습니다." }
+        val head = decodeHead(text.substring(0, cut))
+        return if (head.hasBody) head.copy(body = text.substring(cut + 1)) else head
+    }
+
+    private fun encodeHead(item: OutboxItem): String = JSONObject().apply {
         put("id", item.id)
         put("macroId", item.macroId)
         put("runId", item.runId)
@@ -87,14 +108,16 @@ internal object OutboxJson {
         put("method", item.method)
         put("url", item.url)
         put("headers", JSONObject().also { headers -> item.headers.forEach { (name, value) -> headers.put(name, value) } })
-        put("body", item.body ?: JSONObject.NULL)
+        put("hasBody", item.hasBody)
         put("timeoutMillis", item.timeoutMillis)
         put("attempts", item.attempts)
         put("nextAttemptAt", item.nextAttemptAtMillis)
         put("lastResult", item.lastResult ?: JSONObject.NULL)
+        put("seq", item.seq)
     }.toString()
 
-    fun decode(text: String): OutboxItem = JSONObject(text).let { json ->
+    /** The first line of a file: an item without its body. */
+    fun decodeHead(line: String): OutboxItem = JSONObject(line).let { json ->
         val headers = json.getJSONObject("headers")
         OutboxItem(
             id = json.getString("id"),
@@ -105,11 +128,13 @@ internal object OutboxJson {
             method = json.getString("method"),
             url = json.getString("url"),
             headers = headers.keys().asSequence().associateWith { headers.getString(it) },
-            body = if (json.isNull("body")) null else json.getString("body"),
+            body = null,
             timeoutMillis = json.getLong("timeoutMillis"),
             attempts = json.getInt("attempts"),
             nextAttemptAtMillis = json.getLong("nextAttemptAt"),
             lastResult = if (json.isNull("lastResult")) null else json.getString("lastResult"),
+            seq = json.getLong("seq"),
+            hasBody = json.getBoolean("hasBody"),
         )
     }
 

@@ -158,6 +158,7 @@
     <string name="run_detail_no_steps">실행한 단계가 없어요</string>
     <string name="run_detail_not_run">실행 안 됨</string>
     <string name="run_detail_missing_macro">매크로 파일이 없어 다시 실행할 수 없어요</string>
+    <string name="run_detail_auto_trigger">자동으로 시작된 실행은 같은 트리거 값으로 다시 실행할 수 없어요</string>
     <string name="run_status_success">성공</string>
     <string name="run_status_failed">실패</string>
     <string name="run_status_skipped">건너뜀</string>

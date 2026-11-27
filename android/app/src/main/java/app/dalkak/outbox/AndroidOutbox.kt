@@ -14,6 +14,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import app.dalkak.MainActivity
 import app.dalkak.R
@@ -69,14 +70,18 @@ internal class AndroidOutboxAlarm(private val context: Context) {
 /** The failure notifications. Without the notification permission nothing is shown; the status check says so. */
 internal class AndroidAlertPoster(private val app: Application) : AlertPoster {
     override fun post(tag: String, title: String, text: String, macroId: String, runId: String) {
-        if (app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        if (notificationPermissionRequired(Build.VERSION.SDK_INT) &&
+            app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
         val manager = app.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, app.getString(R.string.alert_channel_name), NotificationManager.IMPORTANCE_DEFAULT),
         )
+        // The data differs per run, so two runs never share a pending intent (and FLAG_UPDATE_CURRENT never rewrites another run's).
         val open = PendingIntent.getActivity(
-            app, tag.hashCode(),
-            Intent(app, MainActivity::class.java).putExtra(EXTRA_MACRO, macroId).putExtra(EXTRA_RUN, runId)
+            app, 0,
+            Intent(app, MainActivity::class.java).setData(Uri.parse(alertTapUri(macroId, runId)))
+                .putExtra(EXTRA_MACRO, macroId).putExtra(EXTRA_RUN, runId)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -86,6 +91,8 @@ internal class AndroidAlertPoster(private val app: Application) : AlertPoster {
             .setContentText(text)
             .setContentIntent(open)
             .setAutoCancel(true)
+            // The same tag is updated with a new count: that must not ring again each time.
+            .setOnlyAlertOnce(true)
             .build()
         try {
             manager.notify(tag, ALERT_ID, notification)

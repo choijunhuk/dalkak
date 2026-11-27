@@ -5,6 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import java.io.InputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,8 +37,12 @@ class OutboxTest {
     private class Wire(var answer: (OutboxItem) -> Int = { 200 }) : Transport {
         val sent = java.util.Collections.synchronizedList(mutableListOf<OutboxItem>())
         var failWith: Exception? = null
+
+        /** A send waits here until the test opens it. */
+        var gate: CompletableDeferred<Unit>? = null
         override suspend fun send(item: OutboxItem): Int {
             sent += item
+            gate?.await()
             failWith?.let { throw it }
             return answer(item)
         }
@@ -56,6 +61,8 @@ class OutboxTest {
         val wire: Wire = Wire(),
         val deleting: () -> Set<String>? = { emptySet() },
         val results: DeliveryStore = DeliveryStore(File(temporary.root, "runs")),
+        val store: OutboxStore = OutboxStore(File(temporary.root, "outbox")),
+        val admits: () -> Boolean = { true },
         /** False: the scope is cancelled, so the background sends ([Outbox.kick]) never run and a test drives every pass itself. */
         live: Boolean = false,
     ) {
@@ -67,20 +74,20 @@ class OutboxTest {
         var counter = 0
         val scope = CoroutineScope(SupervisorJob().also { if (!live) it.cancel() } + Dispatchers.Default).also { scopes += it }
         val outbox = Outbox(
-            store = OutboxStore(File(temporary.root, "outbox")), results = results, transport = wire, connectivity = network,
+            store = store, results = results, transport = wire, connectivity = network,
             scope = scope, clock = { now }, alarm = { alarms += it },
             wake = object : WakePort {
                 override fun acquire() { wakeHeld.incrementAndGet() }
                 override fun release() { wakeHeld.decrementAndGet() }
             },
             deleting = { deleting() }, onFailed = { failed += it }, onChanged = { changes.incrementAndGet() },
-            io = Dispatchers.Default, newId = { "d-${++counter}" },
+            io = Dispatchers.Default, newId = { "d-${++counter}" }, admits = { _, _ -> admits() },
         )
 
         fun request(
             macro: String = "deposit", run: String = "run-1", path: String = "do[0]", body: String? = "{\"amount\":7}",
-            headers: Map<String, String> = mapOf("Authorization" to "Bearer top-secret-token"),
-        ) = QueuedRequest(macro, run, path, "POST", "https://example.com/deposit?x=1", headers, body, 15_000L)
+            headers: Map<String, String> = mapOf("Authorization" to "Bearer top-secret-token"), id: String? = null,
+        ) = QueuedRequest(macro, run, path, "POST", "https://example.com/deposit?x=1", headers, body, 15_000L, id)
 
         fun drain() = runBlocking { withTimeout(10_000) { outbox.drainNow() } }
     }
@@ -303,16 +310,17 @@ class OutboxTest {
 
     @Test
     fun aMacroWhoseDeletionHasBegunIsNotSentAndAnUnknownLedgerSendsNothing() {
-        val gone = mutableSetOf("deposit")
+        val gone = mutableSetOf<String>()
         var known = true
         val rig = Rig(network = Network(offline = false), deleting = { if (known) gone else null })
         rig.outbox.enqueue(rig.request(macro = "deposit"))
         rig.outbox.enqueue(rig.request(macro = "other", run = "r2"))
+        gone += "deposit"
         rig.drain()
         assertEquals(listOf("other"), rig.wire.sent.map { it.macroId })
+        rig.outbox.enqueue(rig.request(macro = "third", run = "r3"))
         known = false
         gone.clear()
-        rig.outbox.enqueue(rig.request(macro = "third", run = "r3"))
         rig.drain()
         assertEquals("nothing while the ledger is unknown", 1, rig.wire.sent.size)
         known = true
@@ -376,6 +384,183 @@ class OutboxTest {
         assertEquals("Bearer top-secret-token", item.headers["Authorization"])
         assertFalse("top-secret-token" in item.toString())
         assertFalse("amount" in item.toString())
+    }
+
+    // ---- review round 1 ------------------------------------------------------------------------
+
+    @Test
+    fun aRequestWithAnIdThatIsQueuedOrEndedAlreadyIsNotQueuedAgain() {
+        val rig = Rig(network = Network(offline = false))
+        assertEquals("step-id", rig.outbox.enqueue(rig.request(id = "step-id")))
+        assertEquals("the same call of the step again", "step-id", rig.outbox.enqueue(rig.request(id = "step-id")))
+        assertEquals(1, files("outbox").size)
+        assertEquals(1, rig.outbox.pending)
+        rig.drain()
+        assertEquals(1, rig.wire.sent.size)
+        // It was delivered and its file is gone: asking again still queues nothing.
+        assertEquals("step-id", rig.outbox.enqueue(rig.request(id = "step-id")))
+        assertTrue(files("outbox").isEmpty())
+        assertEquals(0, rig.outbox.pending)
+        rig.drain()
+        assertEquals("and sends nothing", 1, rig.wire.sent.size)
+    }
+
+    @Test
+    fun aWriteThatFinishesAfterTheStepsTimeLimitLeavesOneItemWhenTheStepIsCalledAgain() {
+        val slow = object : OutboxStore(File(temporary.root, "outbox")) {
+            override fun create(item: OutboxItem): Boolean {
+                Thread.sleep(300)
+                return super.create(item)
+            }
+        }
+        val rig = Rig(store = slow)
+        // The first call is still writing when the executor gives up on it and calls the step again with the same id.
+        val first = Thread { rig.outbox.enqueue(rig.request(id = "step-id")) }.also { it.start() }
+        Thread.sleep(50)
+        assertEquals("step-id", rig.outbox.enqueue(rig.request(id = "step-id")))
+        first.join()
+        assertEquals(1, files("outbox").size)
+        assertEquals(1, rig.outbox.pending)
+    }
+
+    @Test
+    fun anItemDeletedAfterItWasChosenAndBeforeItWasHandedToTheSendIsNotSent() {
+        val gone = mutableSetOf<String>()
+        lateinit var rig: Rig
+        val store = object : OutboxStore(File(temporary.root, "outbox")) {
+            var deleteWhenLoaded = false
+            override fun load(id: String): OutboxItem? = super.load(id).also {
+                // The gap: the item is chosen and read, and the macro's deletion comes in before the send is registered.
+                if (deleteWhenLoaded) {
+                    gone += "deposit"
+                    rig.outbox.deleteMacro("deposit")
+                }
+            }
+        }
+        rig = Rig(network = Network(offline = false), store = store, deleting = { gone })
+        rig.outbox.enqueue(rig.request())
+        store.deleteWhenLoaded = true
+        rig.drain()
+        assertTrue("a deleted request is not sent", rig.wire.sent.isEmpty())
+        assertTrue(files("outbox").isEmpty())
+        assertTrue("and no outcome is written", rig.results.forRun("deposit", "run-1").isEmpty())
+    }
+
+    @Test
+    fun aMacroBeingDeletedOrARunItsDeletionCutOffQueuesNothing() {
+        val gone = mutableSetOf<String>()
+        var alive = true
+        val rig = Rig(network = Network(offline = false), deleting = { gone }, admits = { alive })
+        gone += "deposit"
+        val refused = runCatching { rig.outbox.enqueue(rig.request()) }.exceptionOrNull()
+        assertEquals(QueueRefused.Reason.GONE, (refused as QueueRefused).reason)
+        // The deletion ended (the id is free again) but the run is one of the old generation.
+        gone.clear()
+        alive = false
+        val old = runCatching { rig.outbox.enqueue(rig.request()) }.exceptionOrNull()
+        assertEquals(QueueRefused.Reason.GONE, (old as QueueRefused).reason)
+        assertTrue(files("outbox").isEmpty())
+        rig.drain()
+        assertTrue("no record folder comes back", !File(temporary.root, "runs/deposit").exists())
+        alive = true
+        rig.outbox.enqueue(rig.request())
+        assertEquals(1, rig.outbox.pending)
+    }
+
+    @Test
+    fun anOutcomeIsNotWrittenIntoARecordFolderThatIsNotThere() {
+        val results = DeliveryStore(File(temporary.root, "runs")) { false }
+        val result = DeliveryResult("d-1", "deposit", "run-1", "do[0]", "POST", "example.com", DeliveryState.DELIVERED, 200, null, 1, 0, 0)
+        val failure = runCatching { results.write(result) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertFalse(File(temporary.root, "runs/deposit").exists())
+        // A folder that is there is written to, whatever the answer.
+        File(temporary.root, "runs/deposit").mkdirs()
+        results.write(result)
+        assertEquals(1, results.forRun("deposit", "run-1").size)
+        // A live macro without a record yet may get its folder.
+        DeliveryStore(File(temporary.root, "runs2")) { true }.write(result)
+        assertTrue(File(temporary.root, "runs2/deposit").isDirectory)
+    }
+
+    @Test
+    fun aListReadsTheHeadOfEachFileAndNeverTheBody() {
+        var bytes = 0L
+        val counting = OutboxStore(File(temporary.root, "outbox")) { file ->
+            object : java.io.FilterInputStream(file.inputStream()) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int) = super.read(buffer, offset, length).also { if (it > 0) bytes += it }
+                override fun read() = super.read().also { if (it >= 0) bytes++ }
+            }
+        }
+        val rig = Rig(store = counting)
+        val big = "x".repeat(OUTBOX_MAX_BODY_BYTES)
+        repeat(40) { rig.outbox.enqueue(rig.request(run = "run-$it", body = big)) }
+        val total = files("outbox").sumOf { it.length() }
+        assertTrue("the files hold the bodies: $total", total > 40L * OUTBOX_MAX_BODY_BYTES)
+        bytes = 0
+        val listed = counting.list()
+        assertEquals(40, listed.size)
+        assertTrue(listed.all { it.body == null && it.hasBody })
+        assertTrue("read $bytes of $total bytes", bytes < 40L * 16_384)
+        // The body is read for the one that is sent.
+        assertEquals(big, counting.load(listed.first().id)!!.body)
+        assertEquals(40, rig.outbox.pending)
+    }
+
+    @Test
+    fun aRequestWithoutABodyAndOneWithAnEmptyBodyAreKeptApart() {
+        val rig = Rig()
+        rig.outbox.enqueue(rig.request(run = "a", body = null))
+        rig.outbox.enqueue(rig.request(run = "b", body = ""))
+        rig.outbox.enqueue(rig.request(run = "c", body = "line one\nline two"))
+        val store = OutboxStore(File(temporary.root, "outbox"))
+        val byRun = store.list().associateBy { it.runId }
+        assertFalse(byRun.getValue("a").hasBody)
+        assertTrue(byRun.getValue("b").hasBody)
+        assertNull(store.load(byRun.getValue("a").id)!!.body)
+        assertEquals("", store.load(byRun.getValue("b").id)!!.body)
+        assertEquals("line one\nline two", store.load(byRun.getValue("c").id)!!.body)
+    }
+
+    @Test
+    fun requestsKeepTheirOrderWhenTheyAreMadeInOneMillisecondOrTheClockGoesBack() {
+        val rig = Rig(network = Network(offline = false))
+        // Ids that sort the other way round, the same millisecond, then a clock that went back.
+        rig.outbox.enqueue(rig.request(run = "r1", id = "z-first"))
+        rig.outbox.enqueue(rig.request(run = "r2", id = "m-second"))
+        rig.now -= 60_000
+        rig.outbox.enqueue(rig.request(run = "r3", id = "a-third"))
+        // A new process continues the count.
+        val next = Rig(network = Network(offline = false))
+        next.outbox.start()
+        next.outbox.enqueue(next.request(run = "r4", id = "0-fourth"))
+        next.drain()
+        assertEquals(listOf("z-first", "m-second", "a-third", "0-fourth"), next.wire.sent.map { it.id })
+    }
+
+    @Test
+    fun theFolderIsNotMadeOrSweptWhenTheStoreIsMadeOnlyWhenItIsUsed() {
+        val directory = File(temporary.root, "late/outbox")
+        val store = OutboxStore(directory)
+        assertFalse("making the store is no disk work", directory.exists())
+        assertTrue(store.list().isEmpty())
+        assertTrue(directory.isDirectory)
+    }
+
+    @Test
+    fun anAlarmRecoveryIsSetBeforeTheSendAndTheBroadcastIsHeldUntilItEnds() {
+        val gate = CompletableDeferred<Unit>()
+        val rig = Rig(live = true, network = Network(offline = false), wire = Wire().also { it.gate = gate })
+        rig.outbox.enqueue(rig.request())
+        runBlocking { withTimeout(5_000) { while (rig.wire.sent.isEmpty()) kotlinx.coroutines.delay(10) } }
+        val finished = java.util.concurrent.CountDownLatch(1)
+        rig.alarms.clear()
+        rig.outbox.kickFromAlarm { finished.countDown() }
+        assertEquals("a recovery alarm is set before anything is sent", listOf<Long?>(rig.now + 600_000L), rig.alarms.toList())
+        assertEquals("the broadcast is held while the send is out", 1L, finished.count)
+        gate.complete(Unit)
+        assertTrue(finished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("the real schedule replaced it (the queue is empty)", null, rig.alarms.last())
     }
 
     @Test

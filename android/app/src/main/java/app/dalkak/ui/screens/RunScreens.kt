@@ -165,6 +165,19 @@ fun RunDetailScreen(
                     StepCard(record.id, index, step, deliveries.filter { it.stepPath == step.path })
                 }
             }
+            val unattached = deliveriesWithoutStep(steps, deliveries)
+            if (unattached.isNotEmpty()) {
+                item(key = "deliveries") { DalkakCard {
+                    unattached.forEach { delivery ->
+                        Text(
+                            deliveryText(delivery),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (delivery is DeliveryView.Ended && delivery.result.state == DeliveryState.FAILED) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                } }
+            }
             if (record.droppedStepCount > 0 || !yamlMatches) {
                 item(key = "incomplete") { Text(
                     stringResource(R.string.run_detail_trace_incomplete),
@@ -174,7 +187,7 @@ fun RunDetailScreen(
             }
             if (!canRerun) {
                 item(key = "no-rerun") { Text(
-                    stringResource(R.string.run_detail_missing_macro),
+                    stringResource(noRerunText(macro != null)),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 ) }

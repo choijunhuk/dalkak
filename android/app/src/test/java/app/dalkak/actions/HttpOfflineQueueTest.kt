@@ -25,8 +25,12 @@ import app.dalkak.summarizeActionInput
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,12 +65,12 @@ class HttpOfflineQueueTest {
         }
     }
 
-    private inner class Rig(val net: Net = Net()) {
+    private inner class Rig(val net: Net = Net(), store: OutboxStore = OutboxStore(java.io.File(temporary.root, "outbox"))) {
         var now = 5_000L
         private var counter = 0
         // A cancelled scope: nothing is sent in the background, the test drives it.
         val outbox = Outbox(
-            OutboxStore(java.io.File(temporary.root, "outbox")), DeliveryStore(java.io.File(temporary.root, "runs")),
+            store, DeliveryStore(java.io.File(temporary.root, "runs")),
             HandlerTransport(HttpRequestHandler("url", "fail", "body")), Connectivity { false },
             CoroutineScope(SupervisorJob().also { it.cancel() }), { now }, { }, object : WakePort {
                 override fun acquire() = Unit
@@ -85,6 +89,7 @@ class HttpOfflineQueueTest {
             "timeout" to 2_000L,
             QueueParams.WHEN_OFFLINE to QueueParams.QUEUE, QueueParams.LAST_ATTEMPT to last,
             QueueParams.RUN_ID to "run-1", QueueParams.MACRO_ID to macro, QueueParams.STEP_PATH to "do[0]",
+            QueueParams.DELIVERY_ID to "delivery-1",
         ) + extra
     }
 
@@ -112,7 +117,8 @@ class HttpOfflineQueueTest {
         val result = rig.handler.execute("http.request", rig.queued(deadUrl()))
         assertEquals(mapOf("queued" to true, "delivery" to "delivery-1"), result)
         assertEquals(1, rig.outbox.pending)
-        val item = OutboxStore(java.io.File(temporary.root, "outbox")).list().single()
+        val stored = OutboxStore(java.io.File(temporary.root, "outbox"))
+        val item = stored.load(stored.list().single().id)!!
         assertEquals("deposit", item.macroId)
         assertEquals("run-1", item.runId)
         assertEquals("do[0]", item.stepPath)
@@ -166,7 +172,7 @@ class HttpOfflineQueueTest {
         val rig = Rig(Net(offline = true))
         rig.handler.execute("http.request", rig.queued(deadUrl()))
         rig.net.offline = false
-        val rig2 = rig.handler.execute("http.request", rig.queued(deadUrl(), extra = mapOf(QueueParams.RUN_ID to "run-2")))
+        val rig2 = rig.handler.execute("http.request", rig.queued(deadUrl(), extra = mapOf(QueueParams.RUN_ID to "run-2", QueueParams.DELIVERY_ID to "delivery-2")))
         assertEquals(true, rig2["queued"])
         // Another macro is not held back by it.
         val other = runCatching { rig.handler.execute("http.request", rig.queued(startServer(), macro = "other")) }.getOrNull()
@@ -223,7 +229,11 @@ class HttpOfflineQueueTest {
         assertEquals(RunStatus.SUCCESS, record.status)
         val step = record.steps.single()
         assertEquals(2, step.attempts)
-        assertEquals(mapOf<String, Any?>("queued" to true, "delivery" to "delivery-1"), step.output)
+        // The id was decided by the executor before the first attempt: 32 hex digits, and it names the queued file.
+        val delivery = step.output["delivery"] as String
+        assertTrue(delivery, Regex("[0-9a-f]{32}").matches(delivery))
+        assertEquals(mapOf<String, Any?>("queued" to true, "delivery" to delivery), step.output)
+        assertEquals(delivery, OutboxStore(java.io.File(temporary.root, "outbox")).list().single().id)
         assertEquals(1, rig.outbox.pending)
         val text = record.toString()
         assertFalse(text, "top-secret-token" in text)
@@ -231,6 +241,176 @@ class HttpOfflineQueueTest {
         assertFalse(text, "amount" in text)
         assertEquals("queue", (step.input["retry"] as Map<*, *>)["when_offline"])
         assertEquals(3, asked)
+    }
+
+    private fun runner(rig: Rig) =
+        Executor(app.dalkak.engine.spi.ActionHandler { id, params -> rig.handler.execute(id, params) }, summarizeActionInput = ::summarizeActionInput)
+
+    /**
+     * Reads the whole request, then drops the connection without an answer; answers 200 from the third call on. (The JDK
+     * client sends a POST again once by itself when the connection drops, so the first attempt of a step is two calls.)
+     */
+    private fun startFlaky(keys: MutableList<String?>, bodies: MutableList<String>): String {
+        val calls = AtomicInteger()
+        val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        s.executor = executor
+        s.createContext("/x") { exchange ->
+            keys += exchange.requestHeaders.getFirst("Idempotency-Key")
+            bodies += exchange.requestBody.bufferedReader().use { it.readText() }
+            if (calls.incrementAndGet() > 2) exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        s.start()
+        server = s
+        return "http://127.0.0.1:${s.address.port}/x"
+    }
+
+    @Test
+    fun aRequestWhoseBodyWentOutBeforeTheConnectionDroppedIsSentAgainWithTheSameKey() = runBlocking {
+        val keys = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val bodies = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val url = startFlaky(keys, bodies)
+        // Attempt 1 is online and drops after the body went out; attempt 2 starts offline and queues the step.
+        val rig = Rig(Net(offline = false, offlineAfterFailure = true))
+        val record = runner(rig).run(
+            macro(StepOptions(retry = RetryPolicy(1, "0ms", WhenOffline.QUEUE)), url), RunContext(TriggerEvent("manual"), runId = "run-9"),
+        )
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(true, record.steps.single().output["queued"])
+        rig.outbox.drainNow()
+        assertTrue("the online attempt and the queued send both reached the server: $keys", keys.size >= 2)
+        assertEquals(
+            "the queued send has the key of the online attempt", setOf(record.steps.single().output["delivery"]), keys.toSet(),
+        )
+        assertEquals("the body went out every time", 1, bodies.toSet().size)
+        assertEquals("the queued request was delivered", DeliveryState.DELIVERED,
+            DeliveryStore(java.io.File(temporary.root, "runs")).forRun("deposit", "run-9").single().state)
+    }
+
+    @Test
+    fun aKeyTheUserWroteIsUsedAsItIsOnTheOnlineAttemptAndTheQueuedSend() = runBlocking {
+        val keys = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val url = startFlaky(keys, java.util.Collections.synchronizedList(mutableListOf()))
+        val rig = Rig(Net(offline = false, offlineAfterFailure = true))
+        val own = MacroDoc(
+            MacroMetadata("deposit", "x", "1.0.0"), triggers = listOf(Trigger("manual")),
+            steps = listOf(Step.Action("http.request", mapOf(
+                "method" to "POST", "url" to url, "headers" to mapOf("idempotency-key" to "mine-1"), "body" to "x",
+            ), StepOptions(retry = RetryPolicy(1, "0ms", WhenOffline.QUEUE)))),
+        )
+        runner(rig).run(own, RunContext(TriggerEvent("manual"), runId = "run-9"))
+        rig.outbox.drainNow()
+        assertTrue(keys.toString(), keys.size >= 2)
+        assertEquals(setOf<String?>("mine-1"), keys.toSet())
+    }
+
+    @Test
+    fun aQueueStepRecordsOnlyTheStatusAndTheDeliveryEvenWhenTheServerEchoesTheAuthorization() = runBlocking {
+        val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        s.executor = executor
+        s.createContext("/x") { exchange ->
+            val echoed = exchange.requestHeaders.getFirst("Authorization").orEmpty()
+            exchange.responseHeaders.add("X-Echo", echoed)
+            val body = "you sent $echoed".toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        s.start()
+        server = s
+        val rig = Rig(Net(offline = false))
+        val record = runner(rig).run(
+            macro(StepOptions(retry = RetryPolicy(0, "0ms", WhenOffline.QUEUE)), "http://127.0.0.1:${s.address.port}/x"),
+            RunContext(TriggerEvent("manual"), runId = "run-9"),
+        )
+        val step = record.steps.single()
+        assertEquals(setOf("status", "delivery"), step.output.keys)
+        assertEquals(200, step.output["status"])
+        assertFalse(record.toString(), "top-secret-token" in record.toString())
+        assertFalse("Bearer" in record.toString())
+    }
+
+    private fun waitingItem(url: String, timeout: Long) = app.dalkak.outbox.OutboxItem(
+        "d-1", "deposit", "run-1", "do[0]", 0, "GET", url, emptyMap(), null, timeout, 0, 0,
+    )
+
+    @Test
+    fun aQueuedSendEndsWhenTheStatusArrivesNotWhenTheBodyEnds() = runBlocking {
+        val release = CountDownLatch(1)
+        val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        s.executor = executor
+        s.createContext("/x") { exchange ->
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.write("part".toByteArray())
+            exchange.responseBody.flush()
+            release.await(20, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        s.start()
+        server = s
+        try {
+            val status = withTimeout(3_000) { HandlerTransport(Rig().handler).send(waitingItem("http://127.0.0.1:${s.address.port}/x", 15_000)) }
+            assertEquals(200, status)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun aQueuedSendThatIsStillWaitingForTheStatusAtItsTimeLimitIsANetworkFailure() = runBlocking {
+        // A server that answers one byte at a time: no single read waits as long as the limit, the whole attempt does.
+        val listener = ServerSocket(0)
+        val serving = Thread {
+            try {
+                listener.accept().use { socket ->
+                    val input = socket.getInputStream()
+                    var tail = 0
+                    while (tail < 4) { // the request, up to its blank line
+                        val byte = input.read()
+                        if (byte < 0) return@use
+                        tail = if (byte == '\r'.code || byte == '\n'.code) tail + 1 else 0
+                    }
+                    val out = socket.getOutputStream()
+                    repeat(60) {
+                        out.write('x'.code)
+                        out.flush()
+                        Thread.sleep(100)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.also { it.isDaemon = true; it.start() }
+        try {
+            val started = System.nanoTime()
+            val failure = runCatching {
+                withTimeout(4_000) { HandlerTransport(Rig().handler).send(waitingItem("http://127.0.0.1:${listener.localPort}/x", 500)) }
+            }.exceptionOrNull()
+            assertTrue(failure.toString(), failure is NetworkFailure)
+            assertTrue("ended near the limit", (System.nanoTime() - started) / 1_000_000 < 3_000)
+        } finally {
+            listener.close()
+            serving.interrupt()
+        }
+    }
+
+    @Test
+    fun aQueueWriteThatEndsAfterTheStepsTimeLimitLeavesOneItemAndTheRetryFindsIt() = runBlocking {
+        val slow = object : OutboxStore(java.io.File(temporary.root, "outbox")) {
+            override fun create(item: app.dalkak.outbox.OutboxItem): Boolean {
+                Thread.sleep(400)
+                return super.create(item)
+            }
+        }
+        val rig = Rig(Net(offline = true), slow)
+        val record = runner(rig).run(
+            macro(StepOptions(timeout = "200ms", retry = RetryPolicy(1, "0ms", WhenOffline.QUEUE)), deadUrl()),
+            RunContext(TriggerEvent("manual"), runId = "run-9"),
+        )
+        val step = record.steps.single()
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals("the first attempt timed out, the second one found its own item", 2, step.attempts)
+        assertEquals(1, OutboxStore(java.io.File(temporary.root, "outbox")).list().size)
+        assertEquals(1, rig.outbox.pending)
+        assertEquals(OutboxStore(java.io.File(temporary.root, "outbox")).list().single().id, step.output["delivery"])
     }
 
     @Test

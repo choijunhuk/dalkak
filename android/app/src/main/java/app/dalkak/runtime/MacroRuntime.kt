@@ -41,6 +41,7 @@ import app.dalkak.outbox.DeliveryStore
 import app.dalkak.outbox.DeliveryView
 import app.dalkak.outbox.FailureAlerts
 import app.dalkak.outbox.Outbox
+import app.dalkak.outbox.admitsRun
 import app.dalkak.outbox.OutboxStore
 import app.dalkak.service.AndroidServicePort
 import app.dalkak.service.ServiceStatus
@@ -134,7 +135,10 @@ class MacroRuntime(private val app: Application) {
     val outbox: Outbox by lazy {
         Outbox(
             store = OutboxStore(File(app.filesDir, "outbox")),
-            results = DeliveryStore(File(app.filesDir, "runs")),
+            // A late result never makes the record folder of a macro that is being deleted or is gone.
+            results = DeliveryStore(File(app.filesDir, "runs")) { id ->
+                id !in ledger.current()?.deleting?.keys.orEmpty() && macros.idsOnDisk()?.contains(id) != false
+            },
             transport = HandlerTransport(AndroidActions.httpHandler(app)),
             connectivity = connectivity,
             scope = scope,
@@ -148,6 +152,9 @@ class MacroRuntime(private val app: Application) {
             },
             wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
             deleting = { ledger.current()?.deleting?.keys },
+            // The run must still be alive in the ledger: one cut off by its macro's deletion (orphaned), or of an older
+            // generation of the id, queues nothing, so the result of a send cannot bring a deleted macro's folder back.
+            admits = { macroId, runId -> admitsRun(ledger.current(), macroId, runId) },
             onFailed = { result ->
                 alerts.deliveryFailed(result)
                 refreshUndelivered()

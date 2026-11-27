@@ -83,6 +83,7 @@ class Executor(
         private var recoverySteps = 0
         private var recoveringFromLimit = false
         private var rootMacroId = ""
+        private val deliveryCalls = HashMap<String, Int>()
 
         suspend fun run(document: MacroDoc): RunRecord {
             rootMacroId = document.metadata.id
@@ -273,10 +274,12 @@ class Executor(
                     val queued = http && item.options.retry?.whenOffline == WhenOffline.QUEUE
                     var actionParams = if (timeout == null) params else params + ("timeout" to timeout)
                     if (queued) {
+                        // Decided on the first attempt of this call of the step, the same on every attempt after it.
+                        val delivery = trace.delivery ?: deliveryId(trace.path).also { trace.delivery = it }
                         actionParams = actionParams + mapOf(
                             QueueParams.WHEN_OFFLINE to QueueParams.QUEUE, QueueParams.LAST_ATTEMPT to lastAttempt,
                             QueueParams.RUN_ID to context.runId, QueueParams.MACRO_ID to rootMacroId,
-                            QueueParams.STEP_PATH to trace.path,
+                            QueueParams.STEP_PATH to trace.path, QueueParams.DELIVERY_ID to delivery,
                         )
                     }
                     trace.output = action(frame, item.typeId, actionParams)
@@ -297,6 +300,17 @@ class Executor(
                     Flow.NEXT
                 }
             }
+        }
+
+        /**
+         * The delivery id of one call of a queued step: from the run, the step's path and how many times that path was
+         * called before in this run (a repeat runs the same path again). Always 32 hex digits, so it is a safe file name.
+         */
+        private fun deliveryId(path: String): String {
+            val occurrence = deliveryCalls.merge(path, 1, Int::plus)!!
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("${context.runId}\n$path\n$occurrence".toByteArray(Charsets.UTF_8))
+            return digest.take(16).joinToString("") { "%02x".format(it) }
         }
 
         private suspend fun action(frame: Frame, typeId: String, params: Map<String, Any?>): Map<String, Any?> =
@@ -488,6 +502,9 @@ class Executor(
         var output = emptyMap<String, Any?>()
         var error: String? = null
         val attemptErrors = mutableListOf<String>()
+
+        /** The delivery id of a queued step, set on its first attempt. */
+        var delivery: String? = null
     }
 
     private class Frame(val doc: MacroDoc, var possible: Boolean) {
