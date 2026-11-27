@@ -511,3 +511,27 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 기록 저장을 재시도하는 동안 서비스와 `WakeLock`을 붙잡지 않는다. 기록 읽기 오류가 상태 점검에 보이지 않는다.
 - 무작위 테스트가 다루지 않는 것: 목록을 모르는 상태의 알람 수락.
 - 디렉터리 `fsync`가 없어 전원이 갑자기 끊긴 직후의 마지막 쓰기는 보장하지 않는다(설계서 7절에 명시).
+
+## 2026-11-28 M3b-1 기기 액션
+
+액션 10개(`app.open`, `url.open`, `settings.open_panel`, `clipboard.set`, `flashlight.set`, `volume.set`, `ringer.set`, `tts.speak`, `macro.enable`, `macro.disable`)와 조건 `wifi.is_connected`를 구현했다.
+
+**권한 결정 (사용자 승인 2026-11-28, 답 "다 허용")**: `SYSTEM_ALERT_WINDOW`, `ACCESS_NOTIFICATION_POLICY`, `ACCESS_NETWORK_STATE` 셋을 매니페스트에 선언했다. 그 밖의 권한은 늘리지 않았다(내보낸 구성요소도 그대로).
+- `SYSTEM_ALERT_WINDOW`: Android 10부터 백그라운드 앱은 화면을 열 수 없다. 앱 창이 보이거나 이 권한이 허용돼 있으면 예외다(developer.android.com/guide/components/activities/background-starts, 현재 주소는 secure-bal). 그래서 이 권한이 있으면 바로 열고, 없으면 알림으로 대신한다.
+- `ACCESS_NOTIFICATION_POLICY`: 무음 전환에는 방해 금지 접근이 필요하다(`NotificationManager.isNotificationPolicyAccessGranted`, 사용자는 `ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS`에서 허용). 선언만으로는 허용되지 않고 사용자가 설정에서 켠다.
+- `ACCESS_NETWORK_STATE`: `wifi.is_connected`가 활성 네트워크의 전송 방식을 읽는다. SSID는 위치 권한이 필요해 이번 범위 밖이다. `ssid`를 적으면 조용히 무시하지 않고 "아직 지원하지 않아요"로 실패한다.
+- `<queries>`: `app.open`이 패키지 이름으로 실행 인텐트를 조회한다. Android 11부터는 다른 앱이 보이지 않으므로 MAIN/LAUNCHER 인텐트 하나만 선언했다. `QUERY_ALL_PACKAGES`는 쓰지 않는다(스토어 정책 대상이라서). 이 선언은 `AppManifestTest`가 한 개로 고정한다.
+
+**화면을 여는 액션**: 앱 창이 보이는 중이거나 `SYSTEM_ALERT_WINDOW`가 허용돼 있거나 Android 9 이하면 바로 연다. 아니면 알림(채널 `open_screen`, 기존 채널과 구분)을 올리고 단계는 성공하며 출력 `opened`가 `notification`이다(바로 열었으면 `screen`). 알림도 못 올리면 실패하고 메시지에 해결책 두 가지를 적는다. "앱 창이 보임"은 `AppVisibility`가 시작된 액티비티 수로 센다(앱 시작 때 한 번 등록). 알림을 눌러 여는 `PendingIntent`는 `FLAG_IMMUTABLE | FLAG_ONE_SHOT`이다. 상태 점검에 "화면을 여는 매크로가 있는데 다른 앱 위에 표시가 꺼져 있음"과 "무음으로 바꾸는 매크로가 있는데 방해 금지 접근이 꺼져 있음" 두 항목을 더했다(각각 설정 화면으로 가는 버튼). 매크로가 그 액션을 쓸 때만 보인다(`DeviceNeeds`).
+
+**엔진 변경 하나**: `volume.set`. `level`이 하한만 있고 의미가 없었다(단계 수는 기기와 스트림마다 다르다). 0~100 퍼센트로 정하고(`maximum = 100`) 스트림 범위로 환산한다. `stream`의 기본값을 `music`으로 했다. 엔진 테스트 하나를 더했다. 기존 테스트의 기대값은 바꾸지 않았다.
+
+**다르게 결정한 것**
+- 설계서·요청은 "빠진 것이 `sms.send`와 `var.set`뿐"이라고 했지만 `vibrate`도 아직 실행되지 않는다. `VIBRATE` 권한이 필요한데 이번에 승인된 권한에 없어 구현하지 않았다. 테스트는 빠진 것이 `sms.send`와 `vibrate`임을 단언한다.
+- 레지스트리가 `volume.set`·`ringer.set`에 `MODIFY_AUDIO_SETTINGS`, `flashlight.set`에 `CAMERA`를 적었지만 `setStreamVolume`, `setRingerMode`, `setTorchMode`는 이 권한이 필요 없어서 선언하지 않았다(`setTorchMode`는 카메라 권한 없이 쓸 수 있다). 레지스트리 값은 그대로 두었다.
+- 실패 메시지는 `Failure` 열거형 하나당 `strings.xml` 문자열 하나다. 핸들러는 매개변수 값을 메시지에 넣을 수 없는 구조다(열거형만 받는다). `AndroidActions`에 `MacroSwitch`를 받게 해 핸들러가 `MacroRuntime`에 직접 의존하지 않는다.
+- `macro.enable/disable`은 화면에서 저장할 때와 같은 경로(`writeMacro`: 쓰기 잠금, 장부의 삭제 확인, 저장 뒤 계획 갱신)로 `enabled:`만 바꾼다. 없음, 삭제 진행 중, 읽을 수 없음, 쓰기 실패는 각각 다른 메시지로 실패한다. 자기 자신을 끄면 현재 실행은 끝까지 간다(계획만 바뀐다).
+- `tts.speak`는 실행마다 엔진을 만들고 끝나거나 실패하거나 취소되면 `stop`과 `shutdown`을 부른다. 언어는 기기 언어다. 지원하지 않으면 실패한다.
+- `clipboard.set`은 Android 13부터 `EXTRA_IS_SENSITIVE`를 항상 단다(비밀 변수 값이 들어올 수 있어서). Android 12 이하에는 표시 방법이 없다.
+
+**확인하지 못한 것**: 이 조각의 플랫폼 호출(`Android*Port`)은 JVM 테스트로 확인할 수 없어 컴파일과 리뷰로만 봤다. 실제 기기에서의 동작(알림으로 대신, 무음 전환, 손전등 사용 중, TTS 언어)은 에뮬레이터에서 확인해야 한다.

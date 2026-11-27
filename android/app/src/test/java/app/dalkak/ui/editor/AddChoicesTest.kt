@@ -90,10 +90,12 @@ class AddChoicesTest {
         assertTrue(runs(Kind.TRIGGER, "manual"))
         assertFalse(runs(Kind.TRIGGER, "wifi.connected"))
         assertTrue(runs(Kind.CONDITION, "battery.above"))
-        assertFalse(runs(Kind.CONDITION, "wifi.is_connected"))
+        assertTrue(runs(Kind.CONDITION, "wifi.is_connected"))
         assertTrue(runs(Kind.ACTION, "notify"))
         assertTrue(runs(Kind.ACTION, "wait"))
-        assertFalse(runs(Kind.ACTION, "tts.speak"))
+        assertTrue(runs(Kind.ACTION, "tts.speak"))
+        assertFalse(runs(Kind.ACTION, "vibrate"))
+        assertFalse(runs(Kind.ACTION, "sms.send"))
     }
 
     @Test

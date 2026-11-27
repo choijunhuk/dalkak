@@ -68,6 +68,9 @@ val allowedPermissions = setOf(
     "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.SCHEDULE_EXACT_ALARM",
     "android.permission.WAKE_LOCK",
+    "android.permission.SYSTEM_ALERT_WINDOW",
+    "android.permission.ACCESS_NOTIFICATION_POLICY",
+    "android.permission.ACCESS_NETWORK_STATE",
     // The signature-level "<applicationId>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" that androidx.core adds is added per variant below.
 )
 

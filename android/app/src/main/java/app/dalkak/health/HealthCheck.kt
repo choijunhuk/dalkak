@@ -10,13 +10,13 @@ enum class HealthLevel { OK, ATTENTION, STOPPED }
 enum class HealthItemId {
     SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
     INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
-    ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING,
+    ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING, OVERLAY_PERMISSION, POLICY_ACCESS,
 }
 
 /** What the button of an item does. Items that are fine have none. */
 enum class HealthAction {
     RESTART_SERVICE, OPEN_BATTERY_SETTINGS, OPEN_EXACT_ALARM_SETTINGS, REQUEST_NOTIFICATIONS,
-    OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR,
+    OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR, OPEN_OVERLAY_SETTINGS, OPEN_POLICY_SETTINGS,
 }
 
 data class HealthItem(
@@ -69,6 +69,14 @@ data class HealthInput(
     val pendingOutcomes: Int = 0,
     /** Macros the user deleted whose file or records could not be removed yet (they are tried again). */
     val pendingDeletions: Int = 0,
+    /** An enabled macro opens a screen (app.open, url.open, settings.open_panel). */
+    val opensScreens: Boolean = false,
+    /** "Display over other apps" is allowed: the screen then opens from the background. */
+    val overlayAllowed: Boolean = true,
+    /** An enabled macro may switch the ringer to silent. */
+    val usesSilentRinger: Boolean = false,
+    /** Do Not Disturb access is allowed. */
+    val policyAccessAllowed: Boolean = true,
 )
 
 object HealthCheck {
@@ -100,6 +108,18 @@ object HealthCheck {
                 add(
                     if (input.intentTriggersEnabled) HealthItem(HealthItemId.INTENT_SETTING, HealthLevel.OK)
                     else HealthItem(HealthItemId.INTENT_SETTING, HealthLevel.ATTENTION, action = HealthAction.OPEN_DEVELOPER_SETTINGS),
+                )
+            }
+            if (input.opensScreens) {
+                add(
+                    if (input.overlayAllowed) HealthItem(HealthItemId.OVERLAY_PERMISSION, HealthLevel.OK)
+                    else HealthItem(HealthItemId.OVERLAY_PERMISSION, HealthLevel.ATTENTION, action = HealthAction.OPEN_OVERLAY_SETTINGS),
+                )
+            }
+            if (input.usesSilentRinger) {
+                add(
+                    if (input.policyAccessAllowed) HealthItem(HealthItemId.POLICY_ACCESS, HealthLevel.OK)
+                    else HealthItem(HealthItemId.POLICY_ACCESS, HealthLevel.ATTENTION, action = HealthAction.OPEN_POLICY_SETTINGS),
                 )
             }
             if (input.problemTriggers > 0) {

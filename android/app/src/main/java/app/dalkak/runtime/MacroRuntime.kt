@@ -3,13 +3,18 @@ package app.dalkak.runtime
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
+import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.annotation.StringRes
 import androidx.core.content.edit
 import app.dalkak.DalkakSnapshot
 import app.dalkak.R
 import app.dalkak.actions.AndroidActions
 import app.dalkak.actions.AndroidConditions
+import app.dalkak.actions.MacroSwitch
+import app.dalkak.actions.MacroSwitchResult
+import app.dalkak.store.LoadResult
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.Executor
 import app.dalkak.engine.run.RunContext
@@ -19,6 +24,7 @@ import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.ParseResult
+import app.dalkak.health.DeviceNeeds
 import app.dalkak.health.HealthCheck
 import app.dalkak.health.HealthInput
 import app.dalkak.health.HealthReport
@@ -98,7 +104,7 @@ class MacroRuntime(private val app: Application) {
             ledger = ledger,
             executorFor = { lookup ->
                 Executor(
-                    AndroidActions(app), AndroidConditions(app),
+                    AndroidActions(app, MacroSwitch { id, enabled -> switchMacro(id, enabled) }), AndroidConditions(app),
                     macroLookup = lookup, summarizeActionInput = ::summarizeActionInput,
                 )
             },
@@ -200,6 +206,29 @@ class MacroRuntime(private val app: Application) {
 
     fun setEnabled(id: String, enabled: Boolean) {
         scope.launch { writeMacro(ids = listOf(id)) { macros.setEnabled(id, enabled) } }
+    }
+
+    private class SwitchRefused(val result: MacroSwitchResult) : RuntimeException()
+
+    /**
+     * What `macro.enable` and `macro.disable` call. It goes the same way as a save from the screen
+     * ([writeMacro]: the disk lock, the ledger check, the plan applied afterwards). A macro that is missing,
+     * being deleted or unreadable is refused with the reason. A run that disables its own macro goes on to its end.
+     */
+    private suspend fun switchMacro(id: String, enabled: Boolean): MacroSwitchResult {
+        if (triggers.deletionPending(id)) return MacroSwitchResult.DELETING
+        val saved = try {
+            writeMacro(ids = listOf(id)) {
+                when (macros.loadResult(id)) {
+                    is LoadResult.Loaded -> macros.setEnabled(id, enabled)
+                    is LoadResult.Broken -> throw SwitchRefused(MacroSwitchResult.UNREADABLE)
+                    LoadResult.Missing -> throw SwitchRefused(MacroSwitchResult.NOT_FOUND)
+                }
+            }
+        } catch (refused: SwitchRefused) {
+            return refused.result
+        }
+        return if (saved != null) MacroSwitchResult.DONE else MacroSwitchResult.WRITE_FAILED
     }
 
     /**
@@ -400,8 +429,14 @@ class MacroRuntime(private val app: Application) {
         val notifies = snapshot.macros.filter { it.document.metadata.enabled }.any { macro ->
             Manifest.permission.POST_NOTIFICATIONS in MacroValidator.permissions(macro.document)
         }
+        val needs = DeviceNeeds.of(snapshot.macros.filter { it.document.metadata.enabled }.map { it.document })
         return HealthCheck.evaluate(
             HealthInput(
+                opensScreens = needs.opensScreens,
+                // Android 10 (API 29) is where the background start limit, and so this permission's use, begins.
+                overlayAllowed = Build.VERSION.SDK_INT < 29 || Settings.canDrawOverlays(app),
+                usesSilentRinger = needs.mayBeSilent,
+                policyAccessAllowed = app.getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted,
                 needsService = current.needsService,
                 usesExactTime = current.usesExactTime,
                 usesIntentTrigger = current.usesIntent,

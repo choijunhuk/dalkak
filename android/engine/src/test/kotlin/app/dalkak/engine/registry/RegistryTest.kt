@@ -72,6 +72,15 @@ class RegistryTest {
     }
 
     @Test
+    fun volumeLevelIsAPercentageAndTheStreamDefaultsToMusic() {
+        val volume = assertNotNull(Registry.find("volume.set", Kind.ACTION))
+        val level = volume.parameters.first { it.name == "level" }
+        assertTrue(level.accepts(0) && level.accepts(100))
+        assertFalse(level.accepts(-1) || level.accepts(101))
+        assertEquals("music", volume.parameters.first { it.name == "stream" }.default)
+    }
+
+    @Test
     fun descriptionsUseConfiguredValuesOnce() {
         val notification = assertNotNull(Registry.find("notification.received", Kind.TRIGGER))
         assertEquals("신한 앱 알림을 받으면", notification.describe(mapOf("app" to "신한")))

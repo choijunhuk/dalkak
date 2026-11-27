@@ -26,9 +26,24 @@ class AppManifestTest {
                 "android.permission.RECEIVE_BOOT_COMPLETED",
                 "android.permission.SCHEDULE_EXACT_ALARM",
                 "android.permission.WAKE_LOCK",
+                "android.permission.SYSTEM_ALERT_WINDOW",
+                "android.permission.ACCESS_NOTIFICATION_POLICY",
+                "android.permission.ACCESS_NETWORK_STATE",
             ),
             (0 until permissions.length).map { name(permissions.item(it) as Element) }.toSet(),
         )
+    }
+
+    @Test
+    fun packageVisibilityIsOneLauncherQueryAndNeverAllPackages() {
+        val queries = manifest.getElementsByTagName("queries").item(0) as Element
+        val intents = queries.getElementsByTagName("intent")
+        assertEquals(1, intents.length)
+        val intent = intents.item(0) as Element
+        assertEquals(listOf("android.intent.action.MAIN"), (0 until intent.getElementsByTagName("action").length).map { name(intent.getElementsByTagName("action").item(it) as Element) })
+        assertEquals(listOf("android.intent.category.LAUNCHER"), (0 until intent.getElementsByTagName("category").length).map { name(intent.getElementsByTagName("category").item(it) as Element) })
+        assertEquals(0, queries.getElementsByTagName("package").length)
+        assertEquals(0, queries.getElementsByTagName("provider").length)
     }
 
     @Test
