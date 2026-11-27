@@ -78,6 +78,8 @@ val allowedPermissions = setOf(
 val allowedComponents = mapOf(
     "app.dalkak.MainActivity" to "launcher",
     "app.dalkak.service.BackgroundService" to "-",
+    // Bound by the system once the user allows notification access; not exported, and only the system holds the bind permission.
+    "app.dalkak.triggers.DalkakNotificationListener" to "-",
     "app.dalkak.triggers.AlarmReceiver" to "-",
     "app.dalkak.triggers.BootReceiver" to "-",
     "androidx.startup.InitializationProvider" to "-",

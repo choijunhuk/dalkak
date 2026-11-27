@@ -88,7 +88,9 @@ class AddChoicesTest {
     fun onlyThingsTheAppRunsAreMarkedRunnable() {
         fun runs(kind: Kind, id: String) = Registry.find(id, kind)!!.runsToday()
         assertTrue(runs(Kind.TRIGGER, "manual"))
-        assertFalse(runs(Kind.TRIGGER, "wifi.connected"))
+        assertTrue(runs(Kind.TRIGGER, "wifi.connected"))
+        assertTrue(runs(Kind.TRIGGER, "wifi.disconnected"))
+        assertTrue(runs(Kind.TRIGGER, "notification.received"))
         assertTrue(runs(Kind.CONDITION, "battery.above"))
         assertTrue(runs(Kind.CONDITION, "wifi.is_connected"))
         assertTrue(runs(Kind.ACTION, "notify"))

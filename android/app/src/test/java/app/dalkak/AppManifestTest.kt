@@ -57,7 +57,10 @@ class AppManifestTest {
         val components = listOf("activity", "service", "receiver", "provider", "activity-alias")
             .flatMap { tag -> (0 until manifest.getElementsByTagName(tag).length).map { manifest.getElementsByTagName(tag).item(it) as Element } }
         assertEquals(
-            setOf(".MainActivity", ".service.BackgroundService", ".triggers.AlarmReceiver", ".triggers.BootReceiver"),
+            setOf(
+                ".MainActivity", ".service.BackgroundService", ".triggers.DalkakNotificationListener",
+                ".triggers.AlarmReceiver", ".triggers.BootReceiver",
+            ),
             components.map(::name).toSet(),
         )
         // The intent filter alone must not export a component: every one says exported explicitly.
@@ -73,6 +76,24 @@ class AppManifestTest {
         val property = service.getElementsByTagName("property").item(0) as Element
         assertEquals("android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE", property.getAttribute("android:name"))
         assertEquals(false, property.getAttribute("android:value").isBlank())
+    }
+
+    @Test
+    fun theNotificationListenerIsProtectedByTheBindPermissionAndNotExported() {
+        val services = manifest.getElementsByTagName("service")
+        val listener = (0 until services.length).map { services.item(it) as Element }.first { name(it) == ".triggers.DalkakNotificationListener" }
+        assertEquals("android.permission.BIND_NOTIFICATION_LISTENER_SERVICE", listener.getAttribute("android:permission"))
+        assertEquals("false", listener.getAttribute("android:exported"))
+        val actions = listener.getElementsByTagName("action")
+        assertEquals(
+            listOf("android.service.notification.NotificationListenerService"),
+            (0 until actions.length).map { name(actions.item(it) as Element) },
+        )
+        // Neither Wi-Fi state nor location is asked for: the Wi-Fi triggers read no network name.
+        val permissions = manifest.getElementsByTagName("uses-permission")
+        val declared = (0 until permissions.length).map { name(permissions.item(it) as Element) }
+        assertEquals(false, "android.permission.ACCESS_WIFI_STATE" in declared)
+        assertEquals(false, declared.any { "LOCATION" in it })
     }
 
     @Test

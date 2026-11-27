@@ -12,6 +12,9 @@ import app.dalkak.triggers.AlarmSlot
 import app.dalkak.triggers.Firing
 import app.dalkak.triggers.FiringLedger
 import app.dalkak.triggers.LedgerState
+import app.dalkak.triggers.NotificationDedupe
+import app.dalkak.triggers.NotificationInfo
+import app.dalkak.triggers.NotificationRules
 import app.dalkak.triggers.Outcome
 import app.dalkak.triggers.RateLimiter
 import app.dalkak.triggers.Registration
@@ -22,6 +25,7 @@ import app.dalkak.triggers.TriggerSpec
 import app.dalkak.triggers.TriggerTime
 import app.dalkak.triggers.planTriggers
 import java.io.IOException
+import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +35,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -87,6 +92,8 @@ class TriggerRuntime(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     /** The wait before alarms Android refused are set again (a process that lives on repairs them by itself). */
     private val rearmPause: suspend () -> Unit = { kotlinx.coroutines.delay(RETRY_MILLIS) },
+    /** This app's package: its own notifications never start a macro. */
+    private val ownPackage: String = "",
 ) {
     /** This process (the pipeline's). A firing in the ledger with another session was left by a process that died. */
     private val session get() = pipeline.session
@@ -99,6 +106,8 @@ class TriggerRuntime(
     private val staleSettled = AtomicBoolean(false)
     private val planLock = Mutex()
     private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
+    private val notificationLimiter = RateLimiter(max = NOTIFICATION_LIMIT, windowMillis = 60_000L)
+    private val notificationSeen = NotificationDedupe()
     private val serviceLock = Any()
 
     /**
@@ -667,24 +676,61 @@ class TriggerRuntime(
         if (!senderTrusted || !intentEnabled()) return 0
         ready.await()
         val now = clock.now()
+        return fireLimited(
+            plan.registrations.filter { (it.spec as? TriggerSpec.IntentReceived)?.action == action }, intentLimiter, now,
+        ) { TriggerEvents.intent(action, extras, now) }
+    }
+
+    /**
+     * A notification the listener reports (on the main thread). What does not need the plan is decided here,
+     * at once and in order: the app's own, ongoing and group-summary notifications are ignored, and a repeat of a
+     * notification (same key, same content) is dropped; a removed one is forgotten ([notificationRemoved]). The rest
+     * goes to [onNotification] on [io], because accepting it writes the ledger. Android keeps the process alive
+     * while the listener is bound, and [onNotification] waits for the plan if the runtime is still starting.
+     */
+    fun receiveNotification(info: NotificationInfo): Job? {
+        if (!NotificationRules.relevant(info, ownPackage) || !notificationSeen.isNew(info)) return null
+        return scope.launch(io) { onNotification(info) }
+    }
+
+    fun notificationRemoved(key: String) = notificationSeen.forget(key)
+
+    /**
+     * Starts every macro with a matching `notification.received` trigger: one macro once however many of its
+     * triggers match, at most [NOTIFICATION_LIMIT] times a minute for each macro (the note about the limit is
+     * made once per window, like the intent's). All of one notification are one transaction. Returns how many
+     * macros it started. The accepted firings wait for the end of the start like every other ([submitWhenRecovered]).
+     */
+    suspend fun onNotification(info: NotificationInfo): Int {
+        ready.await()
+        val now = clock.now()
+        return fireLimited(
+            plan.registrations.filter { (it.spec as? TriggerSpec.NotificationReceived)?.let { spec -> NotificationRules.matches(spec, info) } == true },
+            notificationLimiter, now, dropped = { messages.notificationsTooOften(NOTIFICATION_LIMIT) },
+        ) { TriggerEvents.notification(info, now) }
+    }
+
+    /** [matching] (the registrations an event is for) become firings, one per macro, within what [limiter] allows. */
+    private fun fireLimited(
+        matching: List<Registration>, limiter: RateLimiter, now: Instant,
+        dropped: () -> String = messages::tooOften, event: () -> TriggerEvent,
+    ): Int {
         val nowMillis = now.toEpochMilli()
-        val current = plan
         val allowed = mutableListOf<Pair<Registration, TriggerEvent>>()
         val notes = mutableListOf<Firing>()
-        current.registrations.filter { (it.spec as? TriggerSpec.IntentReceived)?.action == action }
-            .groupBy { it.macroId }.values.map { it.first() }.forEach { registration ->
-                when (intentLimiter.check(registration.macroId, clock.elapsedMillis())) {
-                    RateLimiter.Decision.ALLOWED -> allowed += registration to TriggerEvents.intent(action, extras, now)
-                    // Not a firing of the macro: a note that the limit was reached, once per window, kept like a firing that ended dropped.
-                    RateLimiter.Decision.REFUSED_FIRST -> notes += arrival(UUID.randomUUID().toString(), registration.macroId, registration.generation, registration.macroVersion, "intent.received")
-                        .copy(stage = Stage.DONE, outcome = Outcome(RunKind.DROPPED, RunStatus.FAILED, nowMillis, nowMillis, messages.tooOften()))
-                    RateLimiter.Decision.REFUSED -> Unit
-                }
+        matching.groupBy { it.macroId }.values.map { it.first() }.forEach { registration ->
+            when (limiter.check(registration.macroId, clock.elapsedMillis())) {
+                RateLimiter.Decision.ALLOWED -> allowed += registration to event()
+                // Not a firing of the macro: a note that the limit was reached, once per window, kept like a firing that ended dropped.
+                RateLimiter.Decision.REFUSED_FIRST -> notes += arrival(UUID.randomUUID().toString(), registration.macroId, registration.generation, registration.macroVersion, registration.spec.typeId)
+                    .copy(stage = Stage.DONE, outcome = Outcome(RunKind.DROPPED, RunStatus.FAILED, nowMillis, nowMillis, dropped()))
+                RateLimiter.Decision.REFUSED -> Unit
             }
-        val requests = allowed.map { (registration, event) ->
+        }
+        val requests = allowed.map { (registration, made) ->
             val id = UUID.randomUUID().toString()
             arrival(id, registration.macroId, registration.generation, registration.macroVersion, registration.spec.typeId) to
-                RunRequest(registration.macroId, RunContext(event, runId = id), null, registration.macroVersion)
+                RunRequest(registration.macroId, RunContext(made, runId = id), null, registration.macroVersion)
         }
         val accepted = acceptAll(requests.map { it.first } + notes).map { it.id }.toSet()
         requests.filter { it.first.id in accepted }.forEach { submitWhenRecovered(it.second) }
@@ -779,6 +825,9 @@ class TriggerRuntime(
 
     companion object {
         const val ALARM_WAIT_MILLIS = 9_000L
+
+        /** Runs of one macro a minute from notifications (a busy chat room posts faster than that; `intent.received` allows 6). */
+        const val NOTIFICATION_LIMIT = 20
         private const val UNKNOWN_GENERATION = -1L
         private const val RETRY_MILLIS = 60_000L
         private const val DAY_MILLIS = 24L * 3_600_000L

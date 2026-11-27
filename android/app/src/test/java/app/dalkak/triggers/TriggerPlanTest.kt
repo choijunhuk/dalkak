@@ -213,13 +213,93 @@ class TriggerPlanTest {
     @Test
     fun theTableIsTheListOfRunnableTriggers() {
         assertEquals(
-            setOf("manual", "time.at", "time.every", "battery.level", "power.connected", "power.disconnected", "boot.completed", "intent.received"),
+            setOf(
+                "manual", "time.at", "time.every", "battery.level", "power.connected", "power.disconnected", "boot.completed", "intent.received",
+                "wifi.connected", "wifi.disconnected", "notification.received",
+            ),
             ANDROID_TRIGGER_IDS,
         )
         // Every id in the table is a trigger the registry knows.
         ANDROID_TRIGGER_IDS.forEach { assertTrue(it, Registry.find(it, Kind.TRIGGER) != null) }
-        assertFalse("wifi.connected" in ANDROID_TRIGGER_IDS)
-        assertFalse("notification.received" in ANDROID_TRIGGER_IDS)
+    }
+
+    // ---- wifi.connected / wifi.disconnected / notification.received ----
+
+    @Test
+    fun wifiTriggersAreRegisteredWithoutANameAndRefusedWithOne() {
+        val plan = planTriggers(
+            listOf(
+                macro("up", Trigger("wifi.connected")),
+                macro("down", Trigger("wifi.disconnected", mapOf("ssid" to ""))),
+                macro("named", Trigger("wifi.connected", mapOf("ssid" to "Home"))),
+                macro("namedDown", Trigger("wifi.disconnected", mapOf("ssid" to "{{vars.n}}"))),
+            ),
+        )
+        assertEquals(
+            listOf(Registration("up", "1.0.0", 0, TriggerSpec.WifiConnected), Registration("down", "1.0.0", 0, TriggerSpec.WifiDisconnected)),
+            plan.registrations,
+        )
+        // Not silently ignored: the macro would run for every Wi-Fi while the user asked for one.
+        assertEquals(
+            listOf(
+                PlanProblem("named", 0, "wifi.connected", ProblemKind.SSID_NOT_SUPPORTED),
+                PlanProblem("namedDown", 0, "wifi.disconnected", ProblemKind.SSID_NOT_SUPPORTED),
+            ),
+            plan.problems,
+        )
+        assertTrue(plan.usesWifi)
+        assertTrue(plan.needsService)
+    }
+
+    @Test
+    fun notificationTriggersNeedNoServiceAndTakeTheirFiltersAsText() {
+        val plan = planTriggers(
+            listOf(
+                macro("any", Trigger("notification.received")),
+                macro("both", Trigger("notification.received", mapOf("app" to " com.bank ", "text_contains" to "입금"))),
+                macro("template", Trigger("notification.received", mapOf("text_contains" to "{{vars.word}}"))),
+                macro("number", Trigger("notification.received", mapOf("app" to 5))),
+            ),
+        )
+        assertEquals(
+            listOf(TriggerSpec.NotificationReceived("", ""), TriggerSpec.NotificationReceived("com.bank", "입금")),
+            plan.registrations.map { it.spec },
+        )
+        assertEquals(listOf("template", "number"), plan.problems.map { it.macroId })
+        assertTrue(plan.problems.all { it.kind == ProblemKind.UNRESOLVED_VALUE })
+        assertTrue(plan.usesNotification)
+        // The system binds the listener: neither the foreground service nor its notice is needed for them.
+        assertFalse(plan.needsService)
+        assertEquals(0, plan.waitingMacroCount)
+    }
+
+    @Test
+    fun wifiAndNotificationValuesAreTheDocumentedFields() {
+        val now = Instant.parse("2026-11-28T01:02:03Z")
+        assertEquals(mapOf("fired_at" to now.toString()), TriggerEvents.wifi(TriggerSpec.WifiConnected, now).values)
+        assertEquals("wifi.disconnected", TriggerEvents.wifi(TriggerSpec.WifiDisconnected, now).typeId)
+        val event = TriggerEvents.notification(
+            NotificationInfo("k", "com.bank", "입금", "10,000원", Instant.parse("2026-11-28T01:02:00Z").toEpochMilli()), now,
+        )
+        assertEquals("notification.received", event.typeId)
+        assertEquals(
+            mapOf(
+                "package" to "com.bank", "title" to "입금", "text" to "10,000원",
+                "posted_at" to "2026-11-28T01:02:00Z", "fired_at" to now.toString(),
+            ),
+            event.values,
+        )
+    }
+
+    @Test
+    fun notificationContentInTriggerValuesIsClippedWithoutSplittingACharacter() {
+        val long = "가".repeat(MAX_EXTRA_TEXT - 1) + "😀" + "tail"
+        val event = TriggerEvents.notification(NotificationInfo("k", "p", long, long, 0L), Instant.EPOCH)
+        val text = event.values.getValue("text") as String
+        assertEquals(MAX_EXTRA_TEXT - 1, text.length)
+        assertEquals(text, event.values["title"])
+        // The record keeps 8192 characters; the value stays under that.
+        assertTrue(text.length < 8_192)
     }
 
     @Test

@@ -391,6 +391,7 @@
     <string name="run_not_started_id_mismatch">트리거가 발동했지만 파일 이름과 매크로 id가 달라 실행하지 못했어요.</string>
     <string name="run_not_started_invalid">트리거가 발동했지만 매크로 파일에 오류가 있어 실행하지 못했어요. %1$s</string>
     <string name="run_dropped_queue_full">같은 매크로의 대기 중인 실행이 %1$d개라 이번 실행은 버렸어요.</string>
+    <string name="run_dropped_notifications_too_often">알림이 너무 자주 와서 이후 알림은 무시했어요. 1분에 %1$d번까지만 실행해요.</string>
     <string name="run_dropped_too_often">인텐트가 너무 자주 와서 이후 요청은 무시했어요. 1분에 6번까지만 실행해요.</string>
     <string name="run_missed_while_off">예정된 시각에 실행되지 않았어요. 기기가 꺼져 있었거나 앱이 종료돼 있었을 수 있어요.</string>
     <string name="run_not_started_journal">트리거가 발동했지만 실행 장부에 쓰지 못해 실행하지 않았어요. 저장 공간을 확인해 주세요.</string>
@@ -462,6 +463,11 @@
     <string name="health_policy_ok">방해 금지 접근이 허용돼 있어요</string>
     <string name="health_policy_attention">벨소리를 무음으로 바꾸는 매크로가 있지만 방해 금지 접근이 꺼져 있어요. 이 매크로는 실패해요</string>
     <string name="health_policy_action">설정 열기</string>
+    <string name="health_notification_access_ok">알림 접근이 허용돼 있어요</string>
+    <string name="health_notification_access_attention">알림을 받으면 실행하는 매크로가 있지만 알림 접근이 꺼져 있어요. 허용하기 전에는 실행되지 않아요</string>
+    <string name="health_notification_access_action">알림 접근 설정 열기</string>
+    <string name="health_wifi_name_attention">Wi-Fi 이름을 적은 트리거 %1$d개는 아직 지원하지 않아 등록하지 않았어요. 이름을 비우면 어느 Wi-Fi든 연결과 해제에 실행돼요</string>
+    <string name="trigger_wifi_ssid_unsupported">Wi-Fi 이름 확인은 아직 지원하지 않아요. 이름을 적으면 이 트리거는 등록되지 않아요. 이름을 비우면 어느 Wi-Fi든 실행돼요.</string>
     <string name="open_channel_name">화면 열기 알림</string>
     <string name="open_notification_title">딸깍 매크로가 화면을 열려고 해요</string>
     <string name="open_notification_text">눌러서 여세요. 다른 앱 위에 표시를 허용하면 바로 열려요</string>

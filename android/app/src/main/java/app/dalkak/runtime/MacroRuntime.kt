@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.StringRes
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
 import app.dalkak.DalkakSnapshot
 import app.dalkak.R
@@ -46,6 +47,7 @@ import app.dalkak.triggers.AndroidAlarmPort
 import app.dalkak.triggers.BootReceiver
 import app.dalkak.triggers.DiskLedgerFile
 import app.dalkak.triggers.FiringLedger
+import app.dalkak.triggers.ProblemKind
 import java.io.File
 import java.io.IOException
 import java.time.Instant
@@ -129,6 +131,7 @@ class MacroRuntime(private val app: Application) {
             listingKnown = { listingRead },
             bootCount = { BootReceiver.bootCount(app) },
             intentEnabled = { mutableIntentEnabled.value },
+            ownPackage = app.packageName,
         )
     }
 
@@ -443,6 +446,7 @@ class MacroRuntime(private val app: Application) {
             Manifest.permission.POST_NOTIFICATIONS in MacroValidator.permissions(macro.document)
         }
         val needs = DeviceNeeds.of(snapshot.macros.filter { it.document.metadata.enabled }.map { it.document })
+        val others = current.problems.filter { it.kind != ProblemKind.SSID_NOT_SUPPORTED }
         return HealthCheck.evaluate(
             HealthInput(
                 opensScreens = needs.opensScreens,
@@ -462,8 +466,12 @@ class MacroRuntime(private val app: Application) {
                 intentTriggersEnabled = mutableIntentEnabled.value,
                 systemIssuesLast24h = issues.size,
                 latestIssueMacroId = issues.maxByOrNull { it.endedAt }?.macroId,
-                problemTriggers = current.problems.size,
-                firstProblemMacroId = current.problems.firstOrNull()?.macroId,
+                usesNotificationTrigger = current.usesNotification,
+                notificationAccessAllowed = app.packageName in NotificationManagerCompat.getEnabledListenerPackages(app),
+                unsupportedSsidTriggers = current.problems.count { it.kind == ProblemKind.SSID_NOT_SUPPORTED },
+                firstUnsupportedSsidMacroId = current.problems.firstOrNull { it.kind == ProblemKind.SSID_NOT_SUPPORTED }?.macroId,
+                problemTriggers = others.size,
+                firstProblemMacroId = others.firstOrNull()?.macroId,
                 unreadableFiles = snapshot.broken.size,
                 firstUnreadableId = snapshot.broken.firstOrNull()?.id,
                 scheduleSaveFailed = triggers.scheduleSaveFailed,
@@ -525,6 +533,7 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
 
     override fun queueFull(limit: Int) = app.getString(R.string.run_dropped_queue_full, limit)
     override fun tooOften() = app.getString(R.string.run_dropped_too_often)
+    override fun notificationsTooOften(limit: Int) = app.getString(R.string.run_dropped_notifications_too_often, limit)
     override fun missedWhileOff() = app.getString(R.string.run_missed_while_off)
     override fun notStartedJournal() = app.getString(R.string.run_not_started_journal)
     override fun notStartedTriggerChanged() = app.getString(R.string.run_not_started_trigger_changed)

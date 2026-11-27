@@ -59,6 +59,7 @@ import app.dalkak.engine.validate.ValidationIssue
 import app.dalkak.ui.components.Role
 import app.dalkak.ui.components.color
 import app.dalkak.ui.icons.DalkakIcons
+import app.dalkak.engine.registry.Kind
 import app.dalkak.ui.theme.LocalDalkakColors
 import kotlinx.coroutines.launch
 
@@ -224,6 +225,9 @@ fun DefinitionSheet(
         Text(definition.describe(params), style = MaterialTheme.typography.bodyLarge)
         definition.osNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (!definition.runsToday()) NotRunningNote()
+        if (definition.kind == Kind.TRIGGER && definition.id.startsWith("wifi.") && (params["ssid"] as? String).orEmpty().isNotEmpty()) {
+            Text(stringResource(R.string.trigger_wifi_ssid_unsupported), style = MaterialTheme.typography.bodySmall, color = LocalDalkakColors.current.warning)
+        }
         IssueLines(general)
         definition.parameters.forEach { spec ->
             ParamField(
