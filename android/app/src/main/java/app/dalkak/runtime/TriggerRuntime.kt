@@ -10,6 +10,7 @@ import app.dalkak.store.RunStore
 import app.dalkak.triggers.AlarmSlot
 import app.dalkak.triggers.Arrival
 import app.dalkak.triggers.FiringLedger
+import app.dalkak.triggers.LedgerReadException
 import app.dalkak.triggers.RateLimiter
 import app.dalkak.triggers.Registration
 import app.dalkak.triggers.TriggerEvents
@@ -81,6 +82,9 @@ class TriggerRuntime(
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val intentLimiter = RateLimiter(max = 6, windowMillis = 60_000L)
 
+    /** Test seam: runs inside the slot lock, right before an alarm is checked against the disk and set. */
+    internal var beforeAlarmSet: (AlarmSlot) -> Unit = {}
+
     private val serviceLock = Any()
 
     /** The alarm schedule could not be written the last time it was changed (disk full and the like). */
@@ -118,28 +122,98 @@ class TriggerRuntime(
 
     // ---- start --------------------------------------------------------------------------------
 
-    /** First step of a start: settle what the process that died left (journal entries, then arrival marks). */
+    /**
+     * First step of a start: settle what the process that died left (journal entries, then arrival marks).
+     * The rule everywhere below: what cannot be read is unknown, and unknown is never "nothing" or "done".
+     * For an id whose state is unknown nothing runs, no record is written, nothing is erased or moved, the
+     * user is told once, and the next start looks again.
+     */
     suspend fun recoverStale(liveMacroIds: Set<String>?) {
-        pipeline.recoverInterrupted(liveMacroIds)
-        // A journal entry that is still there is a run whose result could not be settled (the "interrupted" record was
-        // not saved). Its arrival mark must not be settled as "not started": the run may have started. The id is held
-        // and its slot moved on; the next start settles the entry first.
-        for (id in pipeline.journaledIds()) {
-            if (inFlight.add(id)) moveSlotPast(id)
+        try {
+            pipeline.recoverInterrupted(liveMacroIds)
+            val left = pipeline.journalScan()
+            noteReadable("journal")
+            // A journal entry that is still there is a run whose result could not be settled (the "interrupted" record
+            // was not saved), and a file that cannot be read may be one. Its arrival mark must not be settled as "not
+            // started": the run may have started. The id is held and its slot moved on; the next start settles it first.
+            (left.entries.map { it.runId } + left.unreadable).forEach { id -> if (inFlight.add(id)) moveSlotPast(id) }
+            if (left.unreadable.isNotEmpty()) noteUnreadable("journal")
+            settleCorruptJournal(left.corrupt, liveMacroIds)
+        } catch (failure: IOException) {
+            // The journal cannot be listed: whether any run is unsettled is unknown, so no arrival mark is settled either.
+            noteUnreadable("journal")
+            return
         }
         reconcileArrivals(liveMacroIds)
         tellAboutLedgerDamage()
     }
 
+    /**
+     * A journal file that was read to the end and is not a valid entry: proven damage. What it said (a run that
+     * was accepted, maybe running) is gone; if the firing has an arrival mark, the honest record is "interrupted,
+     * may have run". Without a mark nothing says which macro it was, so it is only counted.
+     */
+    private suspend fun settleCorruptJournal(ids: Set<String>, liveMacroIds: Set<String>?) {
+        if (ids.isEmpty()) return
+        val marks = try {
+            ledger.scanMarks().marks.associateBy { it.firingId }
+        } catch (failure: IOException) {
+            noteUnreadable("marks")
+            return
+        }
+        for (id in ids) {
+            if (!inFlight.add(id)) continue
+            val mark = marks[id]
+            val settled = if (mark == null || (liveMacroIds != null && mark.macroId !in liveMacroIds)) true else {
+                moveSlotPast(id) && pipeline.recordSystem(
+                    mark.macroId, mark.macroVersion, mark.typeId, RunKind.INTERRUPTED, messages.interrupted(true), id,
+                )
+            }
+            if (!settled) continue
+            try {
+                pipeline.journalFinish(id)
+                ledger.recordDamage()
+            } catch (failure: IOException) {
+                LOGGER.warning("망가진 일지를 치우지 못했습니다: $id")
+            }
+            if (mark == null) inFlight.remove(id)
+        }
+    }
+
+    // ---- what could not be read ---------------------------------------------------------------
+
+    private val unreadableSources = ConcurrentHashMap.newKeySet<String>()
+
+    /** True while some ledger, journal or state file cannot be read (shown by the status check). */
+    val ledgerUnreadable: Boolean get() = unreadableSources.isNotEmpty()
+
+    private fun noteUnreadable(source: String) {
+        if (unreadableSources.add(source)) notices.ledgerUnreadable()
+    }
+
+    private fun noteReadable(source: String) {
+        unreadableSources.remove(source)
+    }
+
+    private fun noteUnreadableIfRead(failure: IOException, source: String) {
+        if (failure is LedgerReadException) noteUnreadable(source)
+    }
+
     /** Damaged ledger files put aside in the last 24 hours (shown by the status check). */
     fun ledgerDamageLast24h(): Int = try {
         ledger.damageSince(System.currentTimeMillis() - 24L * 3_600_000L)
+    } catch (failure: IOException) {
+        0
     } catch (failure: RuntimeException) {
         0
     }
 
     private fun tellAboutLedgerDamage() {
-        if (ledger.takeDamageNotice()) notices.ledgerDamaged()
+        try {
+            if (ledger.takeDamageNotice()) notices.ledgerDamaged()
+        } catch (failure: IOException) {
+            noteUnreadableIfRead(failure, "state")
+        }
     }
 
     /**
@@ -160,8 +234,20 @@ class TriggerRuntime(
      * recovered before this, so what is left has no journal entry either and did not start.
      */
     private suspend fun reconcileArrivals(liveMacroIds: Set<String>?) {
-        ledger.discardUnreadableMarks()
-        for (mark in ledger.marks()) {
+        val scan = try {
+            ledger.discardCorruptMarks()
+            ledger.scanMarks()
+        } catch (failure: IOException) {
+            noteUnreadable("marks")
+            return
+        }
+        noteReadable("marks")
+        if (scan.unreadable.isNotEmpty()) {
+            // A mark that cannot be read is held: its firing neither runs nor is settled until it can be read.
+            scan.unreadable.forEach { inFlight.add(it) }
+            noteUnreadable("marks")
+        }
+        for (mark in scan.marks) {
             // Taking the id is one step with the check: a firing this process is handling is not ours to settle.
             if (!inFlight.add(mark.firingId)) continue
             settleMark(mark, liveMacroIds)
@@ -176,7 +262,11 @@ class TriggerRuntime(
         }
         // A firing that is settled here never runs, so its slot must not wait for it: an alarm set again for
         // it would arrive and run a firing that has a "not started" record.
-        moveSlotPast(mark.firingId)
+        if (!moveSlotPast(mark.firingId)) {
+            // The slot may still wait for this firing and could not be moved: a record now would be followed by a run.
+            LOGGER.warning("일정을 넘기지 못해 도착한 발동을 확정하지 않습니다. 다음 시작에 다시 시도합니다: ${mark.firingId}")
+            return
+        }
         val saved = pipeline.recordSystem(
             mark.macroId, mark.macroVersion, mark.typeId,
             if (mark.missed) RunKind.MISSED else RunKind.NOT_STARTED,
@@ -188,7 +278,8 @@ class TriggerRuntime(
         }
     }
 
-    private fun moveSlotPast(firingId: String) {
+    /** False when the slot could not be read or written; true when it was moved or no slot waits for the firing. */
+    private fun moveSlotPast(firingId: String): Boolean = synchronized(commitLock) {
         try {
             val nowMillis = clock.now().toEpochMilli()
             val exactNow = alarms.canScheduleExact()
@@ -197,8 +288,11 @@ class TriggerRuntime(
                 slot.after(nowMillis, zone(), exactNow).also { slots[slot.key] = it }
             }
             next?.let(::setAlarm)
+            true
         } catch (failure: IOException) {
             LOGGER.warning("일정을 다음 발동으로 넘기지 못했습니다: $firingId")
+            noteUnreadableIfRead(failure, "schedule")
+            false
         }
     }
 
@@ -232,6 +326,9 @@ class TriggerRuntime(
             // for an id the disk does not know replaces the one the disk still waits for.
             val toSet = mutableListOf<AlarmSlot>()
             val toCancel = mutableListOf<String>()
+            // One lock for every change of a slot together with the alarm that goes with it: two paths cannot
+            // leave the alarm of an older id behind the newer slot on disk.
+            synchronized(commitLock) {
             try {
                 ledger.updateSlots { slots ->
                     toSet.clear()
@@ -269,12 +366,14 @@ class TriggerRuntime(
                     }
                 }
                 scheduleSaveFailed = false
-                toCancel.forEach(alarms::cancel)
+                noteReadable("schedule")
+                toCancel.forEach(::cancelAlarm)
                 toSet.forEach(::setAlarm)
             } catch (failure: IOException) {
                 // The rest of the start (pending boot, service, records of lost alarms) goes on.
-                LOGGER.warning("알람 일정을 저장하지 못했습니다: ${failure.message}")
-                noteScheduleSaveFailed()
+                LOGGER.warning("알람 일정을 읽거나 저장하지 못했습니다: ${failure.message}")
+                if (failure is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
+            }
             }
             lost
         }
@@ -296,7 +395,14 @@ class TriggerRuntime(
         nowMillis: Long, zone: ZoneId, exactNow: Boolean, wanted: Set<String>, unreadable: Set<String>,
     ): List<Arrival> {
         val lost = mutableListOf<Arrival>()
-        for (slot in ledger.slots().values) {
+        val slots = try {
+            ledger.slots()
+        } catch (failure: IOException) {
+            // The schedule cannot be seen: nothing is claimed as missed from a schedule that is not known.
+            noteUnreadableIfRead(failure, "schedule")
+            return lost
+        }
+        for (slot in slots.values) {
             if (!TriggerTime.overdue(slot.dueMillis, nowMillis, slot.exact)) continue
             if (slot.key !in wanted && slot.macroId !in unreadable) continue
             // Before the mark is written: a reconcile that reads the mark must find the id already taken.
@@ -306,26 +412,61 @@ class TriggerRuntime(
                 var next: AlarmSlot? = null
                 val result = synchronized(commitLock) {
                     ledger.arrive(arrival, { it.after(nowMillis, zone, exactNow).also { n -> next = n } }, ifAbsent = true)
+                        .also { if (it.written) next?.let(::setAlarm) }
                 }
-                if (!result.written) {
-                    inFlight.remove(slot.firingId)
-                    continue
-                }
-                next?.let(::setAlarm)
+                // A mark that is there (or may be: unknown) belongs to the start's reconcile; the id stays held.
+                if (!result.written) continue
                 lost += arrival
             } catch (failure: IOException) {
                 inFlight.remove(slot.firingId)
+                noteUnreadableIfRead(failure, "schedule")
                 LOGGER.warning("놓친 알람을 장부에 적지 못했습니다. 다음 적용에서 다시 시도합니다: ${slot.key}")
             }
         }
         return lost
     }
 
-    private fun setAlarm(slot: AlarmSlot) {
+    /**
+     * Sets the alarm of a slot that is on disk. Under the same lock as every slot change, and only when the disk
+     * still names this firing for the key: an older id must never end up as the last one set for a key.
+     */
+    private fun setAlarm(slot: AlarmSlot) = synchronized(commitLock) {
+        beforeAlarmSet(slot)
+        val onDisk = try {
+            ledger.slot(slot.key)
+        } catch (failure: IOException) {
+            // Cannot tell what the disk names: no alarm is set from here.
+            noteUnreadableIfRead(failure, "schedule")
+            return@synchronized
+        }
+        if (onDisk?.firingId != slot.firingId) {
+            LOGGER.warning("일정이 이미 바뀌어 낡은 알람은 걸지 않습니다: ${slot.key}")
+            return@synchronized
+        }
+        rawSetAlarm(slot)
+    }
+
+    private fun rawSetAlarm(slot: AlarmSlot) {
         try {
             alarms.set(slot)
         } catch (failure: RuntimeException) {
             LOGGER.warning("알람을 걸지 못했습니다: ${slot.key}: ${failure.javaClass.simpleName}")
+        }
+    }
+
+    /** Cancels the alarm of [key] only when the slot is really gone from the disk. */
+    private fun cancelAlarm(key: String) = synchronized(commitLock) {
+        val gone = try {
+            ledger.slot(key) == null
+        } catch (failure: IOException) {
+            false
+        }
+        if (gone) {
+            try {
+                alarms.cancel(key)
+            } catch (failure: RuntimeException) {
+                LOGGER.warning("알람을 취소하지 못했습니다: $key")
+            }
         }
     }
 
@@ -353,7 +494,21 @@ class TriggerRuntime(
         // Before the mark is written, for the same reason as in claimOverdue.
         if (!inFlight.add(firing.firingId)) return null
         val nowMillis = clock.now().toEpochMilli()
-        val before = ledger.slot(firing.key)
+        val before = try {
+            ledger.slot(firing.key)
+        } catch (failure: IOException) {
+            // Whether this firing is the one the slot waits for is unknown: it does not run, nothing is written, and
+            // the same firing is tried again soon (the intent carries all an alarm needs).
+            inFlight.remove(firing.firingId)
+            noteUnreadableIfRead(failure, "schedule")
+            rawSetAlarm(
+                AlarmSlot(
+                    firing.key, firing.macroId, firing.index, firing.revision, firing.macroVersion, firing.typeId,
+                    0, 0, 0L, nowMillis + RETRY_MILLIS, firing.firingId, false,
+                ),
+            )
+            return null
+        }
         val current = before?.firingId == firing.firingId
         val arrival = Arrival(
             firing.firingId, firing.macroId, before?.macroVersion ?: firing.macroVersion, firing.typeId, firing.revision, nowMillis,
@@ -375,7 +530,7 @@ class TriggerRuntime(
                 // the firing, an alarm for the same firing is set a little later, and a late claim records it if nothing else does.
                 inFlight.remove(firing.firingId)
                 if (current) setAlarm(checkNotNull(before).copy(dueMillis = nowMillis + RETRY_MILLIS, exact = false))
-                noteScheduleSaveFailed()
+                if (failure is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
                 return null
             }
             // The mark is there; only the slot could not be written. The firing runs (a restart settles the mark
@@ -386,7 +541,7 @@ class TriggerRuntime(
                     ledger.updateSlots { it[firing.key] = moved }
                     moved
                 } catch (again: IOException) {
-                    noteScheduleSaveFailed()
+                    if (again is LedgerReadException) noteUnreadable("schedule") else noteScheduleSaveFailed()
                     null
                 }
             }
@@ -506,48 +661,74 @@ class TriggerRuntime(
     fun noteBootBroadcast(bootCount: Int?): Boolean = try {
         ledger.beginBoot(bootCount)
     } catch (failure: IOException) {
+        // Unknown whether this is a new boot: boot macros do not run for it (they would run again if it was not one).
         LOGGER.warning("부팅을 장부에 적지 못했습니다.")
+        noteUnreadableIfRead(failure, "state")
         false
+    }
+
+    /**
+     * What the disk says about a boot firing: true (an arrival mark, a journal entry or a record is there), false
+     * (all three are confirmed absent) or null (something could not be read). Memory ([inFlight]) is not evidence.
+     */
+    private fun bootEvidence(macroId: String, id: String, journal: RunJournal.Scan): Boolean? {
+        if (ledger.hasMark(id) || journal.entries.any { it.runId == id }) return true
+        if (id in journal.unreadable || id in journal.corrupt) return null
+        if (ledger.markMayExist(id)) return null
+        return try {
+            runs.has(macroId, id)
+        } catch (failure: IllegalArgumentException) {
+            false
+        } catch (failure: IOException) {
+            null
+        }
     }
 
     /** The `boot.completed` firings of a boot that is pending. Each has a fixed id, so a repeat after a crash adds none. */
     suspend fun fireBootIfPending() {
         bootLock.withLock {
-            val count = ledger.pendingBoot() ?: return
+            val count = try {
+                ledger.pendingBoot()
+            } catch (failure: IOException) {
+                // Whether a boot is pending is unknown: nothing runs and nothing is cleared.
+                noteUnreadableIfRead(failure, "state")
+                return
+            } ?: return
             ready.await()
             val now = clock.now()
-            val fired = mutableListOf<Triple<String, String, Submission>>()
-            var unknown = false
-            for (registration in plan.matching { it is TriggerSpec.Boot }) {
-                val id = "boot-$count-${registration.macroId}-${registration.index}"
-                val known = id in inFlight || ledger.hasMark(id) || try {
-                    runs.has(registration.macroId, id)
-                } catch (failure: IllegalArgumentException) {
-                    false
-                } catch (failure: IOException) {
-                    // Not knowing is not "there is none": the boot stays pending and the next start looks again.
-                    unknown = true
-                    true
-                }
-                if (!known) fired += Triple(registration.macroId, id, fire(registration, TriggerEvents.boot(now), id))
-            }
-            // The pending note goes only when every firing left a trace (arrival mark, journal entry or record):
-            // until then a start that dies can still make the firings again, and the fixed ids stop a second run.
-            fired.forEach { it.third.recorded.join() }
-            val journaled = pipeline.journaledIds()
-            val traced = fired.all { (macroId, id, _) ->
-                id in journaled || ledger.hasMark(id) || try {
-                    runs.has(macroId, id)
-                } catch (failure: RuntimeException) {
-                    false
-                } catch (failure: IOException) {
-                    false
-                }
-            }
-            if (unknown || !traced) {
-                LOGGER.warning("부팅 발동의 흔적을 확인하지 못해 대기 표시를 남깁니다.")
+            val registrations = plan.matching { it is TriggerSpec.Boot }
+            val before = try {
+                pipeline.journalScan()
+            } catch (failure: IOException) {
+                noteUnreadable("journal")
                 return
             }
+            val fired = mutableListOf<Triple<String, String, Submission>>()
+            var unknown = false
+            for (registration in registrations) {
+                val id = "boot-$count-${registration.macroId}-${registration.index}"
+                when (bootEvidence(registration.macroId, id, before)) {
+                    true -> Unit
+                    null -> unknown = true
+                    false -> fired += Triple(registration.macroId, id, fire(registration, TriggerEvents.boot(now), id))
+                }
+            }
+            // The pending note goes only when the DISK shows every firing (arrival mark, journal entry or record):
+            // until then a start that dies can still make the firings again, and the fixed ids stop a second run.
+            fired.forEach { it.third.recorded.join() }
+            val after = try {
+                pipeline.journalScan()
+            } catch (failure: IOException) {
+                noteUnreadable("journal")
+                return
+            }
+            val traced = fired.all { (macroId, id, _) -> bootEvidence(macroId, id, after) == true }
+            if (unknown || !traced) {
+                LOGGER.warning("부팅 발동의 흔적을 확인하지 못해 대기 표시를 남깁니다.")
+                if (unknown) noteUnreadable("boot")
+                return
+            }
+            noteReadable("boot")
             try {
                 ledger.finishBoot()
             } catch (failure: IOException) {

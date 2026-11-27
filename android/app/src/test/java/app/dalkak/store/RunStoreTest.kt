@@ -370,6 +370,104 @@ class RunStoreTest {
         }
     }
 
+    @Test
+    fun aRecordFileThatCannotBeReadIsNotNoRecord() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            val file = root.resolve("sample").listFiles { f -> f.name.endsWith("-run-1.json") }!!.single()
+            file.setReadable(false)
+            try {
+                org.junit.Assume.assumeTrue("cannot make the file unreadable here", runCatching { file.readText() }.isFailure)
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.has("sample", "run-1") }
+                // The same id, another start time: a second file would be a second record.
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                    store.saveIfAbsent(record("run-1", 9), null, RunKind.NORMAL)
+                }
+            } finally {
+                file.setReadable(true)
+            }
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith("-run-1.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aSummaryThatCannotBeWrittenDoesNotTakeTheFinishedRecordBack() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-0", 1))
+            val folder = root.resolve("sample")
+            // The summary's name is taken by a folder that is not empty: writing the summary fails.
+            val blocked = "%019d.%06d-S-run-1.summary.json".format(java.util.Locale.US, 2_000L, 0)
+            folder.resolve(blocked).mkdirs()
+            folder.resolve(blocked).resolve("x").writeText("x")
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(record("run-1", 2), null, RunKind.NORMAL))
+            assertTrue(store.has("sample", "run-1"))
+            assertEquals(record("run-1", 2), store.load("sample", "run-1")!!.record)
+            // The same for the plain save.
+            folder.resolve("%019d.%06d-S-run-2.summary.json".format(java.util.Locale.US, 3_000L, 0)).also { it.mkdirs(); it.resolve("x").writeText("x") }
+            store.save(record("run-2", 3))
+            assertTrue(store.has("sample", "run-2"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aMissingSummaryIsMadeAgainFromTheRecordWhenTheHistoryAsks() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            root.resolve("sample").listFiles { f -> f.name.endsWith(".summary.json") }!!.forEach { it.delete() }
+            assertEquals(listOf("run-1"), store.listSummaries("sample").map { it.id })
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith(".summary.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRunIdThatARecoverySourceCanStillCallBackIsNeverPruned() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            var asking = true
+            val store = JsonRunStore(root, protect = { { id -> asking && id == "run-1" } })
+            (1..205).forEach { store.save(record("run-$it", it)) }
+            assertTrue(store.has("sample", "run-1"))
+            assertFalse(store.has("sample", "run-2"))
+            // When the sources cannot be read, nothing is pruned at all.
+            val unknown = JsonRunStore(Files.createTempDirectory("run-store").toFile(), protect = { throw java.io.IOException("unknown") })
+            (1..205).forEach { unknown.save(record("run-$it", it)) }
+            assertTrue(unknown.has("sample", "run-1"))
+            asking = false
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aWriteThatTakesOnlyPartOfTheBufferStillWritesAllOfIt() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val noLink: (java.nio.file.Path, java.nio.file.Path) -> Unit = { _, _ -> throw UnsupportedOperationException() }
+            val text = "x".repeat(100) + "끝"
+            val three: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Int = { channel, buffer ->
+                val part = buffer.slice().also { if (it.remaining() > 3) it.limit(3) }
+                channel.write(part).also { buffer.position(buffer.position() + it) }
+            }
+            val file = root.resolve("c.json")
+            assertTrue(atomicCreate(file, text, noLink, three))
+            assertEquals(text, file.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun record(id: String, second: Int) = RunRecord(
         id = id, macroId = "sample", macroVersion = "1.0.0", triggerType = "manual",
         startedAt = Instant.ofEpochSecond(second.toLong()),

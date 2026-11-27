@@ -5,6 +5,7 @@ import app.dalkak.store.removeStaleTemporaries
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.time.Instant
 import java.util.logging.Logger
 
@@ -52,8 +53,8 @@ class RunJournal(
 
     @Synchronized
     fun finish(runId: String) {
-        val file = file(runId)
-        if (file.exists() && !file.delete()) throw IOException("실행 일지를 지울 수 없습니다.")
+        // deleteIfExists tells "was not there" from "could not delete"; File.exists() reads both as false.
+        Files.deleteIfExists(file(runId).toPath())
     }
 
     @Synchronized
@@ -61,23 +62,48 @@ class RunJournal(
         list().filter { it.macroId == macroId }.forEach { finish(it.runId) }
     }
 
+    /**
+     * What the journal says, in three kinds: [entries] (read and valid), [corrupt] (the file was read to
+     * the end and is not a valid entry: proven damage) and [unreadable] (the read failed: unknown). Ids
+     * are the file names. Throws [IOException] when the folder cannot be listed: then nothing is known.
+     */
+    class Scan(val entries: List<Entry>, val corrupt: Set<String>, val unreadable: Set<String>)
+
     @Synchronized
-    fun list(): List<Entry> = directory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
-        .mapNotNull { file ->
+    fun scan(): Scan {
+        val files = directory.listFiles { f -> f.name.endsWith(".json") && RUN_ID.matches(f.name.removeSuffix(".json")) }
+            ?: throw IOException("실행 일지 폴더를 읽을 수 없습니다.")
+        val entries = mutableListOf<Entry>()
+        val corrupt = mutableSetOf<String>()
+        val unreadable = mutableSetOf<String>()
+        for (file in files) {
+            val id = file.name.removeSuffix(".json")
+            val text = try {
+                file.readText(Charsets.UTF_8)
+            } catch (failure: IOException) {
+                LOGGER.warning("실행 일지를 읽지 못했습니다(상태를 알 수 없음): ${file.name}")
+                unreadable += id
+                continue
+            }
             try {
-                val json = JSONObject(file.readText(Charsets.UTF_8))
-                Entry(
+                val json = JSONObject(text)
+                val entry = Entry(
                     json.getString("runId"), json.getString("macroId"), json.getString("macroVersion"),
                     json.getString("triggerType"), Instant.parse(json.getString("acceptedAt")),
                     Stage.valueOf(json.getString("stage").uppercase()),
                     if (json.isNull("yamlHash")) null else json.getString("yamlHash"),
-                ).takeIf { file.name == "${it.runId}.json" }
+                )
+                if (entry.runId == id) entries += entry else corrupt += id
             } catch (failure: Exception) {
-                LOGGER.warning("읽을 수 없는 실행 일지를 건너뜁니다: ${file.name}")
-                null
+                LOGGER.warning("망가진 실행 일지입니다: ${file.name}")
+                corrupt += id
             }
         }
-        .sortedBy { it.acceptedAt }
+        return Scan(entries.sortedBy { it.acceptedAt }, corrupt, unreadable)
+    }
+
+    /** The valid entries. Throws [IOException] when the folder cannot be listed. Entries that could not be read are not here: use [scan]. */
+    fun list(): List<Entry> = scan().entries
 
     private fun file(runId: String): File {
         require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }

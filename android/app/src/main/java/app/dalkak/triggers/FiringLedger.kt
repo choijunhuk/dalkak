@@ -4,12 +4,16 @@ import app.dalkak.store.atomicWrite
 import app.dalkak.store.removeStaleTemporaries
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import java.util.logging.Logger
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** A ledger file could not be read (I/O error, permission): what it holds is unknown, which is not the same as empty or damaged. */
+class LedgerReadException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
  * One alarm the app has promised to wait for. It is on disk, one per registration, so a process that
@@ -119,7 +123,7 @@ class FiringLedger(
      */
     @Synchronized
     fun arrive(arrival: Arrival, advance: ((AlarmSlot) -> AlarmSlot)? = null, ifAbsent: Boolean = false): ArriveResult {
-        if (ifAbsent && markFile(arrival.firingId).isFile) return ArriveResult(false, null)
+        if (ifAbsent && markMayExist(arrival.firingId)) return ArriveResult(false, null)
         atomicWrite(markFile(arrival.firingId), JSONObject().apply {
             put("firingId", arrival.firingId)
             put("macroId", arrival.macroId)
@@ -139,48 +143,67 @@ class FiringLedger(
         return ArriveResult(true, next)
     }
 
+    /** True only when the mark file is there. A stat that fails says nothing: see [markMayExist]. */
     @Synchronized
     fun hasMark(firingId: String): Boolean = markFile(firingId).isFile
 
+    /** False only when the mark is confirmed absent: a mark that may be there ("unknown") counts as there. */
     @Synchronized
-    fun marks(): List<Arrival> = marksDirectory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
-        .mapNotNull { file ->
+    fun markMayExist(firingId: String): Boolean = !Files.notExists(markFile(firingId).toPath())
+
+    /**
+     * The marks in three kinds: [marks] (read, valid), [corrupt] (read to the end and not a valid mark:
+     * proven damage) and [unreadable] (the read failed: unknown). The ids of the last two are file names.
+     */
+    class MarkScan(val marks: List<Arrival>, val corrupt: List<File>, val unreadable: Set<String>)
+
+    /** Throws [LedgerReadException] when the folder cannot be listed: then no mark is known. */
+    @Synchronized
+    fun scanMarks(): MarkScan {
+        val files = marksDirectory.listFiles { f -> f.name.endsWith(".json") }
+            ?: throw LedgerReadException("도착 표시 폴더를 읽을 수 없습니다.")
+        val marks = mutableListOf<Arrival>()
+        val corrupt = mutableListOf<File>()
+        val unreadable = mutableSetOf<String>()
+        for (file in files) {
+            val text = try {
+                file.readText(Charsets.UTF_8)
+            } catch (failure: IOException) {
+                LOGGER.warning("도착 표시를 읽지 못했습니다(상태를 알 수 없음): ${file.name}")
+                unreadable += file.name.removeSuffix(".json")
+                continue
+            }
             try {
-                val json = JSONObject(file.readText(Charsets.UTF_8))
-                Arrival(
+                val json = JSONObject(text)
+                val mark = Arrival(
                     json.getString("firingId"), json.getString("macroId"), json.getString("macroVersion"),
                     json.getString("typeId"), if (json.isNull("revision")) null else json.getString("revision"),
                     json.getLong("arrivedAt"), json.optBoolean("missed", false),
-                ).takeIf { file.name == "${it.firingId}.json" }
+                )
+                if (file.name == "${mark.firingId}.json") marks += mark else corrupt += file
             } catch (failure: Exception) {
-                LOGGER.warning("읽을 수 없는 도착 표시를 건너뜁니다: ${file.name}")
-                null
+                corrupt += file
             }
         }
-        .sortedBy { it.arrivedAtMillis }
+        return MarkScan(marks.sortedBy { it.arrivedAtMillis }, corrupt, unreadable)
+    }
+
+    fun marks(): List<Arrival> = scanMarks().marks
 
     /**
-     * Removes mark files that cannot be read (or whose name is not their firing id): they can never be
-     * settled, so they would stay forever. Returns how many were removed; each is logged and counted
-     * as ledger damage. The macro they belonged to is not known.
+     * Removes mark files that were read to the end and are not valid marks (or whose name is not their
+     * firing id): they can never be settled. A file that could not be read is NOT removed: it may be fine.
+     * Returns how many were removed; each is logged and counted as ledger damage.
      */
     @Synchronized
-    fun discardUnreadableMarks(): Int {
+    fun discardCorruptMarks(): Int {
         var removed = 0
-        for (file in marksDirectory.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()) {
-            val readable = try {
-                val json = JSONObject(file.readText(Charsets.UTF_8))
-                json.getString("macroId"); json.getLong("arrivedAt")
-                file.name == "${json.getString("firingId")}.json"
-            } catch (failure: Exception) {
-                false
-            }
-            if (readable) continue
+        for (file in scanMarks().corrupt) {
             if (file.delete()) {
-                LOGGER.warning("읽을 수 없는 도착 표시를 치웠습니다: ${file.name}")
+                LOGGER.warning("망가진 도착 표시를 치웠습니다: ${file.name}")
                 noteDamage()
                 removed++
-            } else LOGGER.warning("읽을 수 없는 도착 표시를 치우지 못했습니다: ${file.name}")
+            } else LOGGER.warning("망가진 도착 표시를 치우지 못했습니다: ${file.name}")
         }
         return removed
     }
@@ -188,8 +211,8 @@ class FiringLedger(
     /** The arrival mark goes away once the firing has its final record. */
     @Synchronized
     fun resolve(firingId: String) {
-        val file = markFile(firingId)
-        if (file.exists() && !file.delete()) throw IOException("도착 표시를 지울 수 없습니다.")
+        // deleteIfExists tells "was not there" from "could not delete"; File.exists() reads both as false.
+        Files.deleteIfExists(markFile(firingId).toPath())
     }
 
     // ---- boot ---------------------------------------------------------------------------------
@@ -251,6 +274,10 @@ class FiringLedger(
         }
     }
 
+    /** Counts one damaged ledger file (and has the user told once). */
+    @Synchronized
+    fun recordDamage() = noteDamage()
+
     private fun noteDamage() {
         try {
             val state = readState()
@@ -268,17 +295,45 @@ class FiringLedger(
 
     // ---- files --------------------------------------------------------------------------------
 
-    private fun readState(): JSONObject = try {
-        if (stateFile.isFile) JSONObject(stateFile.readText(Charsets.UTF_8)) else JSONObject()
-    } catch (failure: Exception) {
-        LOGGER.warning("장부 상태를 읽을 수 없어 비웁니다.")
-        JSONObject()
+    /**
+     * The ledger state. An absent file is an empty state; a file that cannot be read is "unknown" and
+     * throws [LedgerReadException]; a file read to the end that is not valid is damage: put aside, counted.
+     */
+    private fun readState(): JSONObject {
+        if (Files.notExists(stateFile.toPath())) return JSONObject()
+        val text = try {
+            stateFile.readText(Charsets.UTF_8)
+        } catch (failure: IOException) {
+            throw LedgerReadException("장부 상태를 읽을 수 없습니다.", failure)
+        }
+        return try {
+            JSONObject(text)
+        } catch (failure: Exception) {
+            LOGGER.warning("장부 상태가 망가져 따로 치워 둡니다.")
+            putAside(stateFile, "state.broken.json")
+            noteDamage()
+            JSONObject()
+        }
+    }
+
+    private fun putAside(file: File, name: String) {
+        try {
+            Files.move(file.toPath(), File(directory, name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } catch (failure: IOException) {
+            LOGGER.warning("망가진 장부 파일을 치우지 못했습니다: ${file.name}")
+        }
     }
 
     private fun readSlots(): Map<String, AlarmSlot> {
-        if (!scheduleFile.isFile) return emptyMap()
+        if (Files.notExists(scheduleFile.toPath())) return emptyMap()
+        val text = try {
+            scheduleFile.readText(Charsets.UTF_8)
+        } catch (failure: IOException) {
+            // Unknown, not damaged: nothing is moved or replaced, the caller must not act on a schedule it cannot see.
+            throw LedgerReadException("알람 일정을 읽을 수 없습니다.", failure)
+        }
         return try {
-            val array = JSONArray(scheduleFile.readText(Charsets.UTF_8))
+            val array = JSONArray(text)
             (0 until array.length()).map { array.getJSONObject(it) }.map { json ->
                 AlarmSlot(
                     json.getString("key"), json.getString("macroId"), json.getInt("index"), json.getString("revision"),
@@ -287,17 +342,10 @@ class FiringLedger(
                 )
             }.associateBy { it.key }
         } catch (failure: Exception) {
-            // A broken schedule is not trusted. It is put aside (kept for a look, one copy) and counted as damage;
-            // the plan builds the slots again. Firings that were waiting in it cannot be named, so the user is told in general.
-            LOGGER.warning("알람 일정을 읽을 수 없어 따로 치워 둡니다.")
-            try {
-                java.nio.file.Files.move(
-                    scheduleFile.toPath(), File(directory, "schedule.broken.json").toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (moveFailure: IOException) {
-                LOGGER.warning("망가진 알람 일정을 치우지 못했습니다.")
-            }
+            // Read to the end and not a valid schedule: damage. It is put aside (one copy) and counted; the plan
+            // builds the slots again. Firings that waited in it cannot be named, so the user is told in general.
+            LOGGER.warning("알람 일정이 망가져 따로 치워 둡니다.")
+            putAside(scheduleFile, "schedule.broken.json")
             noteDamage()
             emptyMap()
         }

@@ -39,6 +39,8 @@ internal class AndroidNotices(private val app: Application) : Notices {
 
     override fun scheduleSaveFailed() = post(SCHEDULE_FAILED_ID, R.string.notice_schedule_save_failed, R.string.notice_schedule_save_failed_body)
 
+    override fun ledgerUnreadable() = post(LEDGER_UNREADABLE_ID, R.string.notice_ledger_unreadable, R.string.notice_ledger_unreadable_body)
+
     override fun ledgerDamaged() = post(LEDGER_DAMAGED_ID, R.string.notice_ledger_damaged, R.string.notice_ledger_damaged_body)
 
     private fun post(id: Int, title: Int, body: Int?) {
@@ -62,5 +64,6 @@ internal class AndroidNotices(private val app: Application) : Notices {
         const val SERVICE_FAILED_ID = 2002
         const val SCHEDULE_FAILED_ID = 2003
         const val LEDGER_DAMAGED_ID = 2004
+        const val LEDGER_UNREADABLE_ID = 2005
     }
 }

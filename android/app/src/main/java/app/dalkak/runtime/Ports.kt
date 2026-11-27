@@ -32,6 +32,9 @@ interface Notices {
 
     /** A damaged ledger file was put aside; firings that waited in it have no record. */
     fun ledgerDamaged()
+
+    /** A ledger, journal or state file could not be read: what it holds is unknown, so nothing is run or settled for it until it can be read. */
+    fun ledgerUnreadable()
 }
 
 interface Clock {

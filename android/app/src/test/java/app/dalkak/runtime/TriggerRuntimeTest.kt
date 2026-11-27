@@ -48,7 +48,7 @@ class TriggerRuntimeTest {
 
     @After
     fun restoreWritable() {
-        dirs.forEach { dir -> dir.walkTopDown().forEach { it.setWritable(true) } }
+        dirs.forEach { dir -> dir.walkTopDown().onEnter { it.setReadable(true); it.setExecutable(true); true }.forEach { it.setWritable(true); it.setReadable(true) } }
     }
 
     private val messages = object : RunMessages {
@@ -104,6 +104,7 @@ class TriggerRuntimeTest {
         val serviceFailed = AtomicInteger()
         val scheduleFailed = AtomicInteger()
         val ledgerDamaged = AtomicInteger()
+        val ledgerUnreadable = AtomicInteger()
         override fun runRecordLost() {
             lost.incrementAndGet()
         }
@@ -114,6 +115,10 @@ class TriggerRuntimeTest {
 
         override fun scheduleSaveFailed() {
             scheduleFailed.incrementAndGet()
+        }
+
+        override fun ledgerUnreadable() {
+            ledgerUnreadable.incrementAndGet()
         }
 
         override fun ledgerDamaged() {
@@ -156,11 +161,11 @@ class TriggerRuntimeTest {
         journalHook: (RunJournal.Entry) -> Unit = {},
     ) {
         val macros = MacroStore(File(dir, "macros"))
-        val runs: RunStore = runsWrap(JsonRunStore(File(dir, "runs")))
         val journal = RunJournal(File(dir, "journal"), journalHook)
         /** Runs right after an arrival mark is on disk, before the slot moves. */
         var markHook: () -> Unit = {}
         val ledger = FiringLedger(File(dir, "ledger")) { markHook() }
+        val runs: RunStore = runsWrap(JsonRunStore(File(dir, "runs"), protect = RecoverySources(ledger, journal)::snapshot))
         val alarms = FakeAlarms()
         val service = FakeService()
         val notices = FakeNotices()
@@ -908,9 +913,15 @@ class TriggerRuntimeTest {
         first.start()
         clock.wallMillis = Instant.parse("2026-11-27T10:00:00Z").toEpochMilli()
         val second = Process(dir, clock)
-        second.markHook = { runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) } }
+        var seenInHook = false
+        second.markHook = {
+            runBlocking { second.triggers.recoverStale(second.macros.idsOnDisk()) }
+            // The start left the "missed" mark to the claim: it is still there and nothing was written yet.
+            seenInHook = second.ledger.marks().any { it.missed } && second.records("alarm").isEmpty()
+        }
         second.start()
         second.markHook = {}
+        assertTrue("the start settled a mark that the claim was writing", seenInHook)
         assertEquals(listOf(RunKind.MISSED), second.records("alarm").map { it.kind })
         assertTrue(second.ledger.marks().isEmpty())
     }
@@ -1288,5 +1299,300 @@ class TriggerRuntimeTest {
         assertTrue(ran.await(3, java.util.concurrent.TimeUnit.SECONDS))
         first.close()
         second.close()
+    }
+
+    // ---- M3a fourth review: what cannot be read is unknown, never "nothing" ----
+
+    private fun assumeUnreadable(file: File) {
+        file.setReadable(false)
+        val unreadable = if (file.isDirectory) file.listFiles() == null else runCatching { file.readText() }.isFailure
+        org.junit.Assume.assumeTrue("cannot make ${file.name} unreadable here", unreadable)
+    }
+
+    /** A process died after the arrival of the alarm's firing: its mark is on disk and the slot has moved on. */
+    private fun diedAfterArrival(dir: File, clock: FakeClock, journalEntry: Boolean): AlarmSlot {
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        val dying = Process(dir, clock)
+        dying.triggers.commitAlarm(firing(slot))
+        if (journalEntry) {
+            dying.journal.write(RunJournal.Entry(slot.firingId, "alarm", "1.0.0", "time.at", clock.now(), RunJournal.Stage.RUNNING, null))
+        }
+        return slot
+    }
+
+    @Test
+    fun aJournalEntryThatCannotBeReadHoldsItsFiringUntilItCanBeRead() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val slot = diedAfterArrival(dir, clock, journalEntry = true)
+        val entry = File(dir, "journal/${slot.firingId}.json")
+        assumeUnreadable(entry)
+
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        // Nothing was run, written or erased for the firing, and the user was told once.
+        assertTrue(second.records("alarm").isEmpty())
+        assertEquals(0, ran.get())
+        assertTrue(second.ledger.hasMark(slot.firingId))
+        assertTrue(entry.exists())
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        assertTrue(second.triggers.ledgerUnreadable)
+        assertNull(second.triggers.commitAlarm(firing(slot)))
+        assertTrue(second.records("alarm").isEmpty())
+
+        entry.setReadable(true)
+        val third = Process(dir, clock)
+        third.start()
+        val only = third.records("alarm").single()
+        assertEquals(RunKind.INTERRUPTED, only.kind)
+        assertEquals("interrupted while running", only.failureReason)
+        assertTrue(third.ledger.marks().isEmpty())
+        assertTrue(third.journal.list().isEmpty())
+    }
+
+    @Test
+    fun aJournalFolderThatCannotBeListedDefersEveryArrivalMark() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val slot = diedAfterArrival(dir, clock, journalEntry = true)
+        assumeUnreadable(File(dir, "journal"))
+        val second = Process(dir, clock)
+        second.start()
+        assertTrue(second.records("alarm").isEmpty())
+        assertTrue(second.ledger.hasMark(slot.firingId))
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        File(dir, "journal").setReadable(true)
+        val third = Process(dir, clock)
+        third.start()
+        assertEquals(listOf(RunKind.INTERRUPTED), third.records("alarm").map { it.kind })
+    }
+
+    @Test
+    fun anArrivalMarkThatCannotBeReadIsNotRemovedAndItsFiringDoesNotRun() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val slot = diedAfterArrival(dir, clock, journalEntry = false)
+        val mark = File(dir, "ledger/arrived/${slot.firingId}.json")
+        assumeUnreadable(mark)
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        assertTrue(mark.exists())
+        assertTrue(second.records("alarm").isEmpty())
+        assertEquals(0, second.ledger.damageSince(0))
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        assertNull(second.triggers.commitAlarm(firing(slot)))
+        assertEquals(0, ran.get())
+        mark.setReadable(true)
+        val third = Process(dir, clock)
+        third.start()
+        val only = third.records("alarm").single()
+        assertEquals(RunKind.NOT_STARTED, only.kind)
+        assertEquals("arrived only", only.failureReason)
+    }
+
+    @Test
+    fun aMarkFolderThatCannotBeListedSettlesNothing() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        diedAfterArrival(dir, clock, journalEntry = false)
+        assumeUnreadable(File(dir, "ledger/arrived"))
+        val second = Process(dir, clock)
+        second.start()
+        assertTrue(second.records("alarm").isEmpty())
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        File(dir, "ledger/arrived").setReadable(true)
+        val third = Process(dir, clock)
+        third.start()
+        assertEquals(listOf(RunKind.NOT_STARTED), third.records("alarm").map { it.kind })
+    }
+
+    @Test
+    fun aScheduleThatCannotBeReadIsNeitherReplacedNorMovedAndItsAlarmsDoNotRun() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        val schedule = File(dir, "ledger/schedule.json")
+        val before = schedule.readText()
+        assumeUnreadable(schedule)
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        assertTrue(second.alarms.sets.isEmpty())
+        assertTrue(second.alarms.cancels.isEmpty())
+        assertFalse(File(dir, "ledger/schedule.broken.json").exists())
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        assertNull(second.triggers.commitAlarm(firing(slot)))
+        // The same firing is asked for again soon; nothing ran and nothing was written.
+        assertEquals(slot.firingId, second.alarms.sets.last().firingId)
+        assertTrue(second.records("alarm").isEmpty())
+        assertEquals(0, ran.get())
+        schedule.setReadable(true)
+        assertEquals(before, schedule.readText())
+        deliver(second, slot)
+        second.idle()
+        assertEquals(listOf(RunKind.NORMAL), second.records("alarm").map { it.kind })
+        assertEquals(1, ran.get())
+    }
+
+    @Test
+    fun aStateFileThatCannotBeReadKeepsThePendingBootAndRunsNothing() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        first.ledger.rememberBootIfUnknown(7)
+        assertTrue(first.triggers.noteBootBroadcast(8))
+        val state = File(dir, "ledger/state.json")
+        val before = state.readText()
+        assumeUnreadable(state)
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        second.idle()
+        assertEquals(0, ran.get())
+        assertTrue(second.records("pc").isEmpty())
+        assertEquals(1, second.notices.ledgerUnreadable.get())
+        // A boot broadcast whose state is unknown is not acted on either.
+        assertFalse(second.triggers.noteBootBroadcast(9))
+        state.setReadable(true)
+        assertEquals(before, state.readText())
+        val third = Process(dir, clock, handler = countingHandler(ran))
+        third.start()
+        third.idle()
+        assertEquals(1, ran.get())
+        assertEquals(listOf(RunKind.NORMAL), third.records("pc").map { it.kind })
+        assertNull(third.ledger.pendingBoot())
+    }
+
+    @Test
+    fun aBootRetriedInTheSameProcessAfterEveryWriteFailedRunsOnceNotZeroTimes() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val ran = AtomicInteger()
+        val process = Process(dir, clock, handler = countingHandler(ran))
+        process.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        process.ledger.rememberBootIfUnknown(7)
+        process.triggers.noteBootBroadcast(8)
+        listOf("ledger/arrived", "journal", "runs").forEach { File(dir, it).setWritable(false) }
+        process.start()
+        process.idle()
+        assertEquals(0, ran.get())
+        assertEquals(8, process.ledger.pendingBoot())
+        // The disk works again. The retry in this same process must not trust what memory says about the first try.
+        listOf("ledger/arrived", "journal", "runs").forEach { File(dir, it).setWritable(true) }
+        runBlocking { process.triggers.fireBootIfPending() }
+        process.idle()
+        assertEquals(1, ran.get())
+        assertEquals(listOf(RunKind.NORMAL), process.records("pc").map { it.kind })
+        assertNull(process.ledger.pendingBoot())
+    }
+
+    @Test
+    fun aFiringWhoseBootPendingSurvivedKeepsItsRecordThroughTwoHundredNewerOnes() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val firstRan = AtomicInteger()
+        val first = Process(dir, clock, handler = countingHandler(firstRan))
+        first.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        first.ledger.rememberBootIfUnknown(7)
+        first.triggers.noteBootBroadcast(8)
+        first.start()
+        first.idle()
+        assertEquals(1, firstRan.get())
+        // "Boot done" could not be written: the boot is pending again.
+        val state = File(dir, "ledger/state.json")
+        state.writeText(state.readText().replace("}", ",\"bootPending\":8}"))
+        val base = Instant.parse("2026-11-28T00:00:00Z")
+        (1..200).forEach { n ->
+            first.runs.saveIfAbsent(
+                app.dalkak.engine.run.RunRecord(
+                    "later-$n", "pc", "1.0.0", "manual", base.plusSeconds(n.toLong()), base.plusSeconds(n.toLong()),
+                    RunStatus.SUCCESS, emptyList(), false,
+                ),
+                null, RunKind.NORMAL,
+            )
+        }
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        second.idle()
+        // The boot record was kept because a pending boot could still call it back: the action is not run again.
+        assertEquals(0, ran.get())
+        assertTrue(second.runs.has("pc", "boot-8-pc-0"))
+        assertNull(second.ledger.pendingBoot())
+    }
+
+    @Test
+    fun anAlarmOfAnOlderIdIsNotSetOnceTheDiskNamesANewerOne() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val process = Process(dir, clock)
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.ledger.slots().values.single()
+        val setsBefore = process.alarms.sets.size
+        // Right before the alarm of the old id is set, another path moves the slot to a newer id.
+        process.triggers.beforeAlarmSet = { s ->
+            process.ledger.updateSlots { it[s.key] = it.getValue(s.key).copy(firingId = "newer-id") }
+        }
+        runBlocking { process.triggers.applyPlan(rearm = true) }
+        process.triggers.beforeAlarmSet = {}
+        assertTrue(process.alarms.sets.drop(setsBefore).none { it.firingId == slot.firingId })
+        assertEquals("newer-id", process.ledger.slots().values.single().firingId)
+    }
+
+    @Test
+    fun aMarkWhoseSlotCannotBeMovedIsNotSettledAsNotStarted() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val first = Process(dir, clock)
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.ledger.slots().values.single()
+        clock.wallMillis = dueToday + 1_000
+        // The mark reached the disk, the slot still waits for the same firing.
+        first.ledger.arrive(app.dalkak.triggers.Arrival(slot.firingId, "alarm", "1.0.0", "time.at", slot.revision, clock.wallMillis))
+        val schedule = File(dir, "ledger/schedule.json")
+        assumeUnreadable(schedule)
+        val second = Process(dir, clock)
+        second.start()
+        // A "not started" record now would be followed by a run when the slot's alarm is set again.
+        assertTrue(second.records("alarm").isEmpty())
+        assertTrue(second.ledger.hasMark(slot.firingId))
+        schedule.setReadable(true)
+        val third = Process(dir, clock)
+        third.start()
+        assertEquals(listOf(RunKind.NOT_STARTED), third.records("alarm").map { it.kind })
+        assertTrue(third.alarms.sets.none { it.firingId == slot.firingId })
+    }
+
+    @Test
+    fun aJournalFileThatIsReadToTheEndAndIsNotAnEntryIsDamageAndSettlesTheFiringAsMaybeRun() {
+        val dir = newDir()
+        val clock = FakeClock(morning)
+        val slot = diedAfterArrival(dir, clock, journalEntry = false)
+        File(dir, "journal/${slot.firingId}.json").writeText("{ not an entry")
+        File(dir, "journal/orphan-id.json").writeText("[]")
+        val ran = AtomicInteger()
+        val second = Process(dir, clock, handler = countingHandler(ran))
+        second.start()
+        val only = second.records("alarm").single()
+        assertEquals(slot.firingId, only.id)
+        assertEquals(RunKind.INTERRUPTED, only.kind)
+        assertEquals("interrupted while running", only.failureReason)
+        assertEquals(0, ran.get())
+        assertTrue(second.journal.scan().corrupt.isEmpty())
+        assertTrue(second.ledger.marks().isEmpty())
+        assertEquals(2, second.ledger.damageSince(0))
     }
 }

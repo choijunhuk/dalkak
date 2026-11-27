@@ -383,8 +383,11 @@ class RunPipeline(
         false
     }
 
-    /** Run ids that still have a journal entry (a run that was accepted and has no settled result). */
-    fun journaledIds(): Set<String> = journal.list().map { it.runId }.toSet()
+    /** What the journal holds, in three kinds (see [RunJournal.Scan]). Throws [IOException] when the folder cannot be read. */
+    fun journalScan(): RunJournal.Scan = journal.scan()
+
+    /** Removes a journal file (an entry or a damaged file) by run id. */
+    fun journalFinish(runId: String) = journal.finish(runId)
 
     private fun journalWrite(request: RunRequest, stage: RunJournal.Stage, macro: StoredMacro? = request.macro): Boolean {
         val version = macro?.document?.metadata?.version ?: request.knownVersion ?: "?"
@@ -435,12 +438,18 @@ class RunPipeline(
         }
         if (dropped.isNotEmpty()) onActivity(activity)
         // The journal entries of runs that already started stay: they go when the run's result is settled.
+        // "One record per firing" is the rule for living macros. Deleting a macro deletes its records (M2b), so a run
+        // that was going on when the macro was deleted ends without one; its journal entry goes with it.
     }
 
     /**
      * Run at process start before anything is submitted: every journal entry still on disk is a run
      * that never reached its final record. Each becomes an INTERRUPTED record (unless its final
      * record was written and only the cleanup was missed). Returns the macro ids that got a record.
+     * An entry of a macro that was deleted goes without a record: "one record per firing" is the rule for
+     * living macros, and deleting a macro deletes its records (M2b).
+     * Throws [IOException] when the journal folder cannot be read: nothing is recovered then, and the
+     * caller must not settle anything else.
      */
     fun recoverInterrupted(liveMacroIds: Set<String>?): Set<String> {
         val recovered = mutableSetOf<String>()

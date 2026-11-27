@@ -66,6 +66,7 @@ private fun healthMessage(item: HealthItem): String {
         HealthItemId.TRIGGER_PROBLEMS -> stringResource(R.string.health_triggers_attention, item.count)
         HealthItemId.UNREADABLE_FILES -> stringResource(R.string.health_files_attention, item.count)
         HealthItemId.SCHEDULE_SAVE_FAILED -> stringResource(R.string.health_schedule_attention)
+        HealthItemId.LEDGER_UNREADABLE -> stringResource(R.string.health_unreadable_attention)
         HealthItemId.LEDGER_DAMAGE -> stringResource(R.string.health_ledger_attention, item.count)
     }
 }

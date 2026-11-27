@@ -17,6 +17,8 @@ internal fun atomicCreate(
     target: File,
     text: String,
     link: (java.nio.file.Path, java.nio.file.Path) -> Unit = { name, existing -> Files.createLink(name, existing) },
+    /** Test seam: one write call. A channel may write less than asked. */
+    write: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Int = { channel, buffer -> channel.write(buffer) },
 ): Boolean {
     val parent = requireNotNull(target.parentFile)
     if (!parent.isDirectory && !parent.mkdirs()) throw IOException("저장 폴더를 만들 수 없습니다.")
@@ -32,20 +34,26 @@ internal fun atomicCreate(
         } catch (_: java.nio.file.FileAlreadyExistsException) {
             false
         } catch (_: UnsupportedOperationException) {
-            createExclusively(target, text)
+            createExclusively(target, text, write)
         } catch (_: IOException) {
-            createExclusively(target, text)
+            createExclusively(target, text, write)
         }
     } finally {
         temporary.delete()
     }
 }
 
-private fun createExclusively(target: File, text: String): Boolean = try {
+private fun createExclusively(
+    target: File,
+    text: String,
+    write: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Int,
+): Boolean = try {
     java.nio.channels.FileChannel.open(
         target.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE,
     ).use { channel ->
-        channel.write(java.nio.ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)))
+        val buffer = java.nio.ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
+        // A write may take only part of the buffer: success is only when all of it is in.
+        while (buffer.hasRemaining()) write(channel, buffer)
         channel.force(true)
     }
     true

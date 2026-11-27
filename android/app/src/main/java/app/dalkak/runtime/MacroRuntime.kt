@@ -69,7 +69,7 @@ class MacroRuntime(private val app: Application) {
     )
 
     private val macros by lazy { MacroStore(File(app.filesDir, "macros")) }
-    private val runs by lazy { JsonRunStore(File(app.filesDir, "runs")) }
+    private val runs by lazy { JsonRunStore(File(app.filesDir, "runs"), protect = RecoverySources(ledger, journal)::snapshot) }
     private val journal by lazy { RunJournal(File(app.filesDir, "run-journal")) }
     private val ledger by lazy { FiringLedger(File(app.filesDir, "firing-ledger")) }
     private val uiPreferences = app.getSharedPreferences("run_ui", Application.MODE_PRIVATE)
@@ -359,6 +359,7 @@ class MacroRuntime(private val app: Application) {
                 firstUnreadableId = snapshot.broken.firstOrNull()?.id,
                 scheduleSaveFailed = triggers.scheduleSaveFailed,
                 ledgerDamage = triggers.ledgerDamageLast24h(),
+                ledgerUnreadable = triggers.ledgerUnreadable,
             ),
         )
     }
