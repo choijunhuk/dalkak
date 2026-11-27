@@ -11,6 +11,8 @@ import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.Step
 import app.dalkak.engine.model.StepOptions
+import app.dalkak.engine.model.WhenOffline
+import app.dalkak.engine.spi.QueueParams
 import app.dalkak.engine.model.durationMillis
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.registry.Registry
@@ -80,8 +82,11 @@ class Executor(
         private var executedSteps = 0
         private var recoverySteps = 0
         private var recoveringFromLimit = false
+        private var rootMacroId = ""
+        private val deliveryCalls = HashMap<String, Int>()
 
         suspend fun run(document: MacroDoc): RunRecord {
+            rootMacroId = document.metadata.id
             var errorMessage: String? = null
             val status = try {
                 runMacro(document, context.variables, "", 0, false)
@@ -211,12 +216,13 @@ class Executor(
                     trace.attempts++
                     try {
                         val timeout = options.timeout
+                        val last = trace.attempts > retries
                         val flow = if (timeout == null || context.dryRun) {
-                            execute(frame, item, trace, depth)
+                            execute(frame, item, trace, depth, last)
                         } else {
                             val limit = durationMillis(timeout)!!
                             val attemptStarted = clock.monotonicMillis()
-                            val completed = withTimeoutOrNull(limit) { execute(frame, item, trace, depth) }
+                            val completed = withTimeoutOrNull(limit) { execute(frame, item, trace, depth, last) }
                             if (completed == null || clock.monotonicMillis() - attemptStarted >= limit) {
                                 trace.output = emptyMap()
                                 throw StepFailure("Step timed out after $timeout")
@@ -257,14 +263,25 @@ class Executor(
             }
         }
 
-        private suspend fun execute(frame: Frame, item: Step, trace: Trace, depth: Int): Flow {
+        private suspend fun execute(frame: Frame, item: Step, trace: Trace, depth: Int, lastAttempt: Boolean): Flow {
             frame.outputUnavailable = false
             return when (item) {
                 is Step.Action -> {
                     val params = resolved(frame, item.typeId, Kind.ACTION, item.parameters)
                     trace.input = snapshotFields(summarizeActionInput(item.typeId, params, item.options))
-                    val timeout = if (item.typeId == "http.request") item.options.timeout?.let(::durationMillis) else null
-                    val actionParams = if (timeout == null) params else params + ("timeout" to timeout)
+                    val http = item.typeId == "http.request"
+                    val timeout = if (http) item.options.timeout?.let(::durationMillis) else null
+                    val queued = http && item.options.retry?.whenOffline == WhenOffline.QUEUE
+                    var actionParams = if (timeout == null) params else params + ("timeout" to timeout)
+                    if (queued) {
+                        // Decided on the first attempt of this call of the step, the same on every attempt after it.
+                        val delivery = trace.delivery ?: deliveryId(trace.path).also { trace.delivery = it }
+                        actionParams = actionParams + mapOf(
+                            QueueParams.WHEN_OFFLINE to QueueParams.QUEUE, QueueParams.LAST_ATTEMPT to lastAttempt,
+                            QueueParams.RUN_ID to context.runId, QueueParams.MACRO_ID to rootMacroId,
+                            QueueParams.STEP_PATH to trace.path, QueueParams.DELIVERY_ID to delivery,
+                        )
+                    }
                     trace.output = action(frame, item.typeId, actionParams)
                     Flow.NEXT
                 }
@@ -283,6 +300,17 @@ class Executor(
                     Flow.NEXT
                 }
             }
+        }
+
+        /**
+         * The delivery id of one call of a queued step: from the run, the step's path and how many times that path was
+         * called before in this run (a repeat runs the same path again). Always 32 hex digits, so it is a safe file name.
+         */
+        private fun deliveryId(path: String): String {
+            val occurrence = deliveryCalls.merge(path, 1, Int::plus)!!
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("${context.runId}\n$path\n$occurrence".toByteArray(Charsets.UTF_8))
+            return digest.take(16).joinToString("") { "%02x".format(it) }
         }
 
         private suspend fun action(frame: Frame, typeId: String, params: Map<String, Any?>): Map<String, Any?> =
@@ -474,6 +502,9 @@ class Executor(
         var output = emptyMap<String, Any?>()
         var error: String? = null
         val attemptErrors = mutableListOf<String>()
+
+        /** The delivery id of a queued step, set on its first attempt. */
+        var delivery: String? = null
     }
 
     private class Frame(val doc: MacroDoc, var possible: Boolean) {

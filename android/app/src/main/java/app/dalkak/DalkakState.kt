@@ -15,6 +15,8 @@ import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.spi.MacroLookup
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.health.HealthReport
+import app.dalkak.outbox.DeliveryResult
+import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.BrokenMacro
 import app.dalkak.store.RunPage
 import app.dalkak.store.RunSummary
@@ -39,6 +41,8 @@ data class DalkakSnapshot(
     val todayCounts: Map<String, Int> = emptyMap(),
     val savedEditorIds: Map<String, String> = emptyMap(),
     val explainNotifications: Boolean = false,
+    /** Queued requests that could not be delivered and were not looked at yet. Never their content. */
+    val undelivered: List<DeliveryResult> = emptyList(),
 )
 
 /**
@@ -58,6 +62,15 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
     val notices = runtime.notices
     val health: StateFlow<HealthReport> = runtime.health
     val intentTriggersEnabled: StateFlow<Boolean> = runtime.intentTriggersEnabled
+    val failureAlertsEnabled: StateFlow<Boolean> = runtime.failureAlertsEnabled
+    val outboxChanges: StateFlow<Int> = runtime.outboxChanges
+
+    /** A notification asked to open this run (macro id, run id); the screen takes it and sets it back to null. */
+    val openRunRequest = MutableStateFlow<Pair<String, String>?>(null)
+
+    fun setFailureAlertsEnabled(enabled: Boolean) = runtime.setFailureAlertsEnabled(enabled)
+
+    suspend fun deliveries(macroId: String, runId: String): List<DeliveryView> = runtime.deliveries(macroId, runId)
 
     suspend fun save(editorId: String, yaml: String, previousId: String?): StoredMacro? =
         runtime.save(editorId, yaml, previousId)

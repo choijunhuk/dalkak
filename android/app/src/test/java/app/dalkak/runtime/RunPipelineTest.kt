@@ -56,6 +56,9 @@ class RunPipelineTest {
         val onLoad: () -> Unit = {},
         /** Runs when the macro file is to be deleted (it can hold the deletion there, or fail it). */
         val onDelete: () -> Unit = {},
+        /** Removes the macro's waiting requests of the delivery queue. */
+        val deleteQueued: (String) -> Unit = {},
+        val onRecordSaved: (RunRecord, RunKind) -> Unit = { _, _ -> },
     ) {
         val macros = MacroStore(File(dir, "macros"))
         private val source = object : app.dalkak.store.MacroSource by macros {
@@ -81,6 +84,7 @@ class RunPipelineTest {
             executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
+            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued,
             wake = object : WakePort {
                 override fun acquire() { acquired.incrementAndGet() }
                 override fun release() { released.incrementAndGet() }
@@ -588,6 +592,48 @@ class RunPipelineTest {
         assertTrue("deposit" in rig.ledger.current()!!.deleting)
         rig.runs.failDelete = false
         rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+    }
+
+    @Test
+    fun theDeletionRemovesTheMacrosQueuedRequestsAndTriesAgainWhileTheyCannotGo() {
+        val removed = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val failing = java.util.concurrent.atomic.AtomicBoolean(true)
+        val rig = Rig(deleteQueued = { id ->
+            if (failing.get()) throw java.io.IOException("the queue file cannot go")
+            removed += id
+        })
+        rig.macros.save(macroYaml)
+        assertTrue(runCatching { rig.pipeline.deleteMacro("deposit") }.exceptionOrNull() is RunPipeline.DeletionPending)
+        // The mark stays while the queue cannot be cleared: the id is not free.
+        Thread.sleep(100)
+        assertTrue("deposit" in rig.ledger.current()!!.deleting)
+        failing.set(false)
+        rig.waitUntil("deletion ended") { rig.ledger.current()!!.deleting.isEmpty() }
+        assertEquals(listOf("deposit"), removed.toList())
+    }
+
+    @Test
+    fun theQueueIsClearedBeforeTheRecordsGo() {
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val rig = Rig(deleteQueued = { order += "queue:" + File(temporary.root, "runs/deposit").exists() })
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(1)
+        rig.pipeline.deleteMacro("deposit")
+        // The records folder still existed when the queue was cleared: nothing can write next to a record that is gone.
+        assertEquals(listOf("queue:true"), order.toList())
+        assertFalse(File(temporary.root, "runs/deposit").exists())
+    }
+
+    @Test
+    fun theSavedRecordIsReportedOnceWithItsKind() {
+        val seen = java.util.Collections.synchronizedList(mutableListOf<Pair<RunStatus, RunKind>>())
+        val rig = Rig(onRecordSaved = { record, kind -> seen += record.status to kind })
+        rig.macros.save(macroYaml)
+        rig.pipeline.submit(rig.request())
+        rig.awaitRecords(1)
+        rig.waitUntil("reported") { seen.size == 1 }
+        assertEquals(listOf(RunStatus.SUCCESS to RunKind.NORMAL), seen.toList())
     }
 
     @Test

@@ -31,6 +31,18 @@ import app.dalkak.health.HealthCheck
 import app.dalkak.health.HealthInput
 import app.dalkak.health.HealthReport
 import app.dalkak.macroYamlHash
+import app.dalkak.actions.HandlerTransport
+import app.dalkak.outbox.AndroidAlertPoster
+import app.dalkak.outbox.AndroidAlertText
+import app.dalkak.outbox.AndroidConnectivity
+import app.dalkak.outbox.AndroidOutboxAlarm
+import app.dalkak.outbox.DeliveryResult
+import app.dalkak.outbox.DeliveryStore
+import app.dalkak.outbox.DeliveryView
+import app.dalkak.outbox.FailureAlerts
+import app.dalkak.outbox.Outbox
+import app.dalkak.outbox.admitsRun
+import app.dalkak.outbox.OutboxStore
 import app.dalkak.service.AndroidServicePort
 import app.dalkak.service.ServiceStatus
 import app.dalkak.service.ServiceSupervisor
@@ -94,6 +106,66 @@ class MacroRuntime(private val app: Application) {
     private val mutableHealth = MutableStateFlow(HealthReport.Empty)
     private val mutableIntentEnabled = MutableStateFlow(settings.getBoolean(INTENT_TRIGGERS, false))
     private val messages = Channel<Int>(Channel.BUFFERED)
+    private val mutableFailureAlerts = MutableStateFlow(settings.getBoolean(FAILURE_ALERTS, true))
+    private val mutableOutboxChanges = MutableStateFlow(0)
+    private val connectivity by lazy { AndroidConnectivity(app) }
+    private val outboxAlarm by lazy { AndroidOutboxAlarm(app) }
+    private val noticeGate = DailyGate(
+        { app.getSharedPreferences("notices", Application.MODE_PRIVATE).getLong(it, 0L) },
+        { key, time -> app.getSharedPreferences("notices", Application.MODE_PRIVATE).edit { putLong(key, time) } },
+        System::currentTimeMillis,
+    )
+
+    val failureAlertsEnabled: StateFlow<Boolean> = mutableFailureAlerts.asStateFlow()
+
+    /** Counts up whenever the delivery queue changes, so an open run screen reads it again. */
+    val outboxChanges: StateFlow<Int> = mutableOutboxChanges.asStateFlow()
+
+    private val alerts by lazy {
+        FailureAlerts(
+            enabled = { mutableFailureAlerts.value },
+            poster = AndroidAlertPoster(app),
+            text = AndroidAlertText(app),
+            nameOf = { id -> mutableSnapshot.value.macros.firstOrNull { it.document.metadata.id == id }?.document?.metadata?.name ?: id },
+            dailyAllowed = noticeGate::allow,
+        )
+    }
+
+    /** Requests that could not go out because the device was offline; sent when it can, at least once. */
+    val outbox: Outbox by lazy {
+        Outbox(
+            store = OutboxStore(File(app.filesDir, "outbox")),
+            // A late result never makes the record folder of a macro that is being deleted or is gone.
+            results = DeliveryStore(File(app.filesDir, "runs")) { id ->
+                id !in ledger.current()?.deleting?.keys.orEmpty() && macros.idsOnDisk()?.contains(id) != false
+            },
+            transport = HandlerTransport(AndroidActions.httpHandler(app)),
+            connectivity = connectivity,
+            scope = scope,
+            clock = System::currentTimeMillis,
+            alarm = { at ->
+                try {
+                    outboxAlarm.set(at)
+                } catch (failure: SecurityException) {
+                    java.util.logging.Logger.getLogger("MacroRuntime").warning("전송 알람을 걸지 못했습니다.")
+                }
+            },
+            wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
+            deleting = { ledger.current()?.deleting?.keys },
+            // The run must still be alive in the ledger: one cut off by its macro's deletion (orphaned), or of an older
+            // generation of the id, queues nothing, so the result of a send cannot bring a deleted macro's folder back.
+            admits = { macroId, runId -> admitsRun(ledger.current(), macroId, runId) },
+            onFailed = { result ->
+                alerts.deliveryFailed(result)
+                refreshUndelivered()
+            },
+            onChanged = {
+                mutableOutboxChanges.update { it + 1 }
+                triggers.updateService()
+                refreshHealth()
+            },
+        )
+    }
 
     val snapshot: StateFlow<DalkakSnapshot> = mutableSnapshot.asStateFlow()
     val health: StateFlow<HealthReport> = mutableHealth.asStateFlow()
@@ -108,13 +180,15 @@ class MacroRuntime(private val app: Application) {
             ledger = ledger,
             executorFor = { lookup ->
                 Executor(
-                    AndroidActions(app, MacroSwitch { id, enabled -> switchMacro(id, enabled) }), AndroidConditions(app),
+                    AndroidActions(app, MacroSwitch { id, enabled -> switchMacro(id, enabled) }, outbox, connectivity), AndroidConditions(app),
                     macroLookup = lookup, summarizeActionInput = ::summarizeActionInput,
                 )
             },
             messages = AndroidRunMessages(app),
             hashOf = ::macroYamlHash,
             onRecorded = ::afterRecorded,
+            onRecordSaved = { record, kind -> alerts.runRecorded(record, kind) },
+            deleteQueued = { outbox.deleteMacro(it) },
             onWriteFailed = { messages.trySend(R.string.run_record_write_failed) },
             wake = CountedWake(AndroidWakeLock(app), WAKE_LIMIT_MILLIS),
         )
@@ -132,6 +206,7 @@ class MacroRuntime(private val app: Application) {
             bootCount = { BootReceiver.bootCount(app) },
             intentEnabled = { mutableIntentEnabled.value },
             ownPackage = app.packageName,
+            extraServiceNeed = { outbox.pending > 0 },
         )
     }
 
@@ -164,6 +239,7 @@ class MacroRuntime(private val app: Application) {
                 // Cleanups that remove by absence run only when both the ledger and the macro folder are known.
                 if (onDisk != null && triggers.ledgerKnown()) {
                     runs.deleteOrphans(onDisk)
+                    outbox.deleteOrphans(onDisk)
                     removeOldLedgerFiles()
                 }
                 val ids = listing.macros.map { it.document.metadata.id }.toSet()
@@ -174,12 +250,15 @@ class MacroRuntime(private val app: Application) {
                     records = ids.flatMap { runs.listSummaries(it) }.sortedByDescending { it.startedAt },
                     unreviewedFailures = runs.listUnreviewedFailures(ids + listing.broken.map { it.id }, reviewedIds()),
                     todayCounts = countToday(ids),
+                    undelivered = unreviewedDeliveries(ids),
                 )
             }
             listingRead = initial != null
             mutableSnapshot.value = initial ?: DalkakSnapshot(loading = false)
             // An unreadable macro folder looks like "no macros": then only the plan is published (see listingKnown).
             triggers.releaseStart()
+            // After the plan: the ledger is known now, so the queue can tell which macros are being deleted.
+            outbox.start()
             refreshHealth()
         }
     }
@@ -258,6 +337,7 @@ class MacroRuntime(private val app: Application) {
                             records = state.records.filterNot { it.macroId == id },
                             unreviewedFailures = state.unreviewedFailures.filterNot { it.macroId == id },
                             todayCounts = state.todayCounts - id,
+                            undelivered = state.undelivered.filterNot { it.macroId == id },
                             savedEditorIds = state.savedEditorIds.filterValues { it != id },
                         )
                     }
@@ -310,7 +390,42 @@ class MacroRuntime(private val app: Application) {
 
     // ---- records ------------------------------------------------------------------------------
 
+    private fun reviewedDeliveries() = uiPreferences.getStringSet(REVIEWED_DELIVERIES, null).orEmpty()
+
+    private fun unreviewedDeliveries(macroIds: Collection<String>): List<DeliveryResult> = try {
+        val reviewed = reviewedDeliveries()
+        DeliveryStore(File(app.filesDir, "runs")).failed(macroIds).filter { it.id !in reviewed }
+    } catch (failure: RuntimeException) {
+        emptyList()
+    }
+
+    /** A queued request ended in failure: the home screen and the status check list it until its run is opened. */
+    private fun refreshUndelivered() {
+        scope.launch(Dispatchers.IO) {
+            val ids = mutableSnapshot.value.macros.map { it.document.metadata.id }
+            val failed = unreviewedDeliveries(ids)
+            mutableSnapshot.update { it.copy(undelivered = failed) }
+            refreshHealth()
+        }
+    }
+
+    /** What a run's screen shows of its queued requests: waiting ones and ended ones, never their content. */
+    suspend fun deliveries(macroId: String, runId: String): List<DeliveryView> =
+        withContext(Dispatchers.IO) { outbox.viewsFor(macroId, runId) }
+
+    fun setFailureAlertsEnabled(enabled: Boolean) {
+        settings.edit { putBoolean(FAILURE_ALERTS, enabled) }
+        mutableFailureAlerts.value = enabled
+        refreshHealth()
+    }
+
     fun markReviewed(record: RunRecord) {
+        val seen = mutableSnapshot.value.undelivered.filter { it.runId == record.id }
+        if (seen.isNotEmpty()) {
+            uiPreferences.edit { putStringSet(REVIEWED_DELIVERIES, reviewedDeliveries() + seen.map { it.id }) }
+            mutableSnapshot.update { state -> state.copy(undelivered = state.undelivered.filterNot { it.runId == record.id }) }
+            refreshHealth()
+        }
         if (record.status != RunStatus.FAILED) return
         val reviewed = reviewedIds() + record.id
         uiPreferences.edit { putStringSet(REVIEWED_FAILURES, reviewed) }
@@ -446,6 +561,9 @@ class MacroRuntime(private val app: Application) {
             Manifest.permission.POST_NOTIFICATIONS in MacroValidator.permissions(macro.document)
         }
         val needs = DeviceNeeds.of(snapshot.macros.filter { it.document.metadata.enabled }.map { it.document })
+        val (queued, _) = outbox.waitingSummary()
+        val oldestUndelivered = snapshot.undelivered.minByOrNull { it.finishedAtMillis }
+        val alertsNeeded = mutableFailureAlerts.value && snapshot.macros.any { it.document.metadata.enabled }
         val others = current.problems.filter { it.kind != ProblemKind.SSID_NOT_SUPPORTED }
         return HealthCheck.evaluate(
             HealthInput(
@@ -455,10 +573,10 @@ class MacroRuntime(private val app: Application) {
                 openNoticeAllowed = canPostOpenNotice(app),
                 usesSilentRinger = needs.mayBeSilent,
                 policyAccessAllowed = app.getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted,
-                needsService = current.needsService,
+                needsService = current.needsService || queued > 0,
                 usesExactTime = current.usesExactTime,
                 usesIntentTrigger = current.usesIntent,
-                usesNotifications = notifies,
+                usesNotifications = notifies || alertsNeeded,
                 serviceRunning = ServiceStatus.running.value,
                 batteryOptimizationIgnored = app.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName),
                 canScheduleExactAlarms = alarms.canScheduleExact(),
@@ -480,6 +598,10 @@ class MacroRuntime(private val app: Application) {
                 unarmedAlarms = triggers.unarmedAlarms,
                 pendingOutcomes = triggers.pendingOutcomes(),
                 pendingDeletions = triggers.pendingDeletions(),
+                undelivered = snapshot.undelivered.size,
+                oldestUndeliveredHours = oldestUndelivered?.let { (System.currentTimeMillis() - it.finishedAtMillis).coerceAtLeast(0L) / 3_600_000L } ?: 0L,
+                oldestUndeliveredMacroId = oldestUndelivered?.macroId,
+                queuedDeliveries = queued,
             ),
         )
     }
@@ -515,6 +637,8 @@ class MacroRuntime(private val app: Application) {
     companion object {
         private const val REVIEWED_FAILURES = "reviewed_failures"
         private const val INTENT_TRIGGERS = "intent_triggers_enabled"
+        private const val FAILURE_ALERTS = "failure_alerts_enabled"
+        private const val REVIEWED_DELIVERIES = "reviewed_deliveries"
         private const val WAKE_LIMIT_MILLIS = 10L * 60_000L
     }
 }

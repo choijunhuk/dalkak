@@ -33,6 +33,8 @@ import app.dalkak.DalkakSnapshot
 import app.dalkak.R
 import app.dalkak.health.HealthLevel
 import app.dalkak.health.HealthReport
+import app.dalkak.outbox.DeliveryResult
+import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.MacroTemplate
 import app.dalkak.ui.components.RunLine
@@ -62,6 +64,7 @@ internal fun HomeScreen(
     onCreate: (MacroTemplate) -> Unit,
     onOpen: (RunSummary) -> Unit,
     onHealth: () -> Unit,
+    onOpenDelivery: (DeliveryResult) -> Unit = {},
 ) {
     if (snapshot.macros.isEmpty() && snapshot.broken.isEmpty()) {
         HomeStart(onCreate)
@@ -74,6 +77,7 @@ internal fun HomeScreen(
             snapshot.macros.associate { it.document.metadata.id to it.document.metadata.name }
     }
     val failures = snapshot.unreviewedFailures.filter { it.macroId in names }
+    val undelivered = snapshot.undelivered.filter { it.macroId in names }
     val recent = snapshot.records.filter { it.macroId in names }.take(10)
     val todayCount = names.keys.sumOf { snapshot.todayCounts[it] ?: 0 }
     LazyColumn(
@@ -116,10 +120,13 @@ internal fun HomeScreen(
                 }
             }
         }
-        if (failures.isNotEmpty()) {
+        if (failures.isNotEmpty() || undelivered.isNotEmpty()) {
             item { HomeSection(R.string.home_attention) }
             items(failures, key = { "attention-${it.id}" }) {
                 HomeRunCard(it, names.getValue(it.macroId), onOpen)
+            }
+            items(undelivered, key = { "undelivered-${it.id}" }) {
+                HomeDeliveryCard(it, names.getValue(it.macroId), onOpenDelivery)
             }
         }
         item { HomeSection(R.string.home_recent) }
@@ -164,6 +171,23 @@ private fun HomeRunCard(record: RunSummary, name: String, onOpen: (RunSummary) -
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) { RunLine(record, Modifier.fillMaxWidth().padding(16.dp, 12.dp), title = name) }
+}
+
+/** A queued request that was never delivered: the macro, the method and the host (never the content of the request). */
+@Composable
+private fun HomeDeliveryCard(result: DeliveryResult, name: String, onOpen: (DeliveryResult) -> Unit) {
+    Card(
+        onClick = { onOpen(result) },
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(name, style = MaterialTheme.typography.titleMedium)
+            Text(deliveryText(DeliveryView.Ended(result)), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
 @Composable

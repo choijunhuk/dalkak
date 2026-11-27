@@ -103,6 +103,13 @@ class RunPipeline(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     /** Called after a record for the macro is on disk. [triggerType] is what started it. */
     private val onRecorded: suspend (macroId: String, triggerType: String) -> Unit = { _, _ -> },
+    /** Called once for each record that was saved (never for a dry run), with what kind of record it is. */
+    private val onRecordSaved: (RunRecord, RunKind) -> Unit = { _, _ -> },
+    /**
+     * Removes the macro's waiting requests of the delivery queue. Runs in the deletion before the records go, so a
+     * delivery that ends later cannot write next to a record that is gone. Throws [IOException] to be tried again.
+     */
+    private val deleteQueued: (macroId: String) -> Unit = {},
     /** Called when a ledger or record write failed (once per step that is then tried again). */
     private val onWriteFailed: () -> Unit = {},
     /** Called when an outcome cannot be recorded at all: it stays in the ledger (the status check counts it). */
@@ -364,7 +371,14 @@ class RunPipeline(
             return
         }
         retrying("정리") { ledger.transact({ (it.remove(firingId) ?: it) to Unit }) }
-        if (saved == Saved.SAVED) onRecorded(record.macroId, record.triggerType)
+        if (saved == Saved.SAVED) {
+            onRecorded(record.macroId, record.triggerType)
+            try {
+                onRecordSaved(record, kind)
+            } catch (failure: RuntimeException) {
+                LOGGER.warning("실행 알림을 처리하지 못했습니다: ${failure.javaClass.simpleName}")
+            }
+        }
     }
 
     private enum class Saved { SAVED, THERE_ALREADY, NO_RECORD, CANNOT }
@@ -488,6 +502,7 @@ class RunPipeline(
         } catch (failure: RuntimeException) {
             throw IOException("매크로 파일을 지울 수 없습니다.", failure)
         }
+        deleteQueued(macroId)
         runs.deleteMacro(macroId)
         ledger.transact({ state -> state.forgetMacro(macroId, session) to state.slots.values.filter { it.macroId == macroId }.map { it.key } }) { _, keys ->
             slotsGone(keys)

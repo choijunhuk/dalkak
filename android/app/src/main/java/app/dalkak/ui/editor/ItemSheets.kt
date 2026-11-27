@@ -50,6 +50,7 @@ import app.dalkak.R
 import app.dalkak.engine.model.MAX_RETRIES
 import app.dalkak.engine.model.MAX_RETRY_BACKOFF_MILLIS
 import app.dalkak.engine.model.RetryPolicy
+import app.dalkak.engine.model.WhenOffline
 import app.dalkak.engine.model.StepOptions
 import app.dalkak.engine.registry.Definition
 import app.dalkak.engine.registry.ParameterSpec
@@ -247,6 +248,7 @@ fun DefinitionSheet(
         options?.let { current ->
             AdvancedOptions(
                 initial = initialOptions ?: current,
+                canQueue = definition.id == "http.request",
                 issues = issues.filter { fieldOf(path, it.path) in optionNames },
                 onOptions = { options = it },
                 onInvalid = { key, message -> if (message == null) invalid.remove(key) else invalid[key] = message },
@@ -361,6 +363,8 @@ private val VALUE_LABELS = mapOf(
 @Composable
 private fun AdvancedOptions(
     initial: StepOptions,
+    /** `retry.when_offline: queue` is for `http.request` only. */
+    canQueue: Boolean,
     issues: List<ValidationIssue>,
     onOptions: (StepOptions) -> Unit,
     onInvalid: (String, Int?) -> Unit,
@@ -383,7 +387,7 @@ private fun AdvancedOptions(
         retryError = retryMaxProblem(max)
         if (retryError != null) { onInvalid("retry", retryError); return }
         onInvalid("retry", null)
-        update(options.copy(retry = RetryPolicy(max.toInt(), backoff)))
+        update(options.copy(retry = RetryPolicy(max.toInt(), backoff, options.retry?.whenOffline)))
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Row(
@@ -431,6 +435,12 @@ private fun AdvancedOptions(
                     },
                     error = backoffError?.let { limitText(it) },
                 )
+            }
+            val retry = options.retry
+            if (canQueue && retry != null) {
+                SwitchRow(stringResource(R.string.advanced_queue_offline), retry.whenOffline == WhenOffline.QUEUE) { queue ->
+                    update(options.copy(retry = retry.copy(whenOffline = if (queue) WhenOffline.QUEUE else null)))
+                }
             }
             TemplateTextField(
                 stringResource(R.string.advanced_save_as), options.saveAs.orEmpty(),

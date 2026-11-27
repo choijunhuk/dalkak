@@ -16,7 +16,28 @@ fun interface ActionHandler {
     suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?>
 }
 
-class ActionFailure(message: String) : RuntimeException(message)
+/**
+ * Extra parameters the executor adds to an `http.request` whose step says `retry.when_offline: queue`; no other
+ * request gets them. The engine never decides whether the device is offline: the handler does, and it may then hand
+ * the request to its queue and return `{queued: true, delivery: "<id>"}` as a successful step.
+ * [LAST_ATTEMPT] is true on the attempt after which the step's retries are used up, so a handler queues a failed
+ * connection only then and not before the retries have had their turn. A handler that is offline when an attempt
+ * starts may queue at once. [STEP_PATH] is the step's path in the run record.
+ * [DELIVERY_ID] names the one delivery of this call of the step. The executor decides it before the first attempt and
+ * passes the same value on every attempt (and every repeat after a timeout), so a handler can use it as the
+ * `Idempotency-Key` of the online attempts and of the queued send alike, and queue the step only once.
+ */
+object QueueParams {
+    const val WHEN_OFFLINE = "when_offline"
+    const val LAST_ATTEMPT = "last_attempt"
+    const val RUN_ID = "run_id"
+    const val MACRO_ID = "macro_id"
+    const val STEP_PATH = "step_path"
+    const val DELIVERY_ID = "delivery_id"
+    const val QUEUE = "queue"
+}
+
+open class ActionFailure(message: String) : RuntimeException(message)
 
 fun interface ConditionProbe {
     suspend fun matches(typeId: String, parameters: Map<String, Any?>): Boolean

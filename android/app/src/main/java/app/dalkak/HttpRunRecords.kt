@@ -16,7 +16,13 @@ internal fun summarizeActionInput(
     return buildMap {
         putAll(parameters.filterKeys { it in requestFields })
         options.timeout?.let { put("timeout", it) }
-        options.retry?.let { put("retry", mapOf("max" to it.max, "backoff" to it.backoff)) }
+        options.retry?.let {
+            put("retry", buildMap {
+                put("max", it.max)
+                put("backoff", it.backoff)
+                it.whenOffline?.let { offline -> put("when_offline", offline.id) }
+            })
+        }
         options.saveAs?.let { put("save_as", it) }
         if (options.continueOnError) put("continue_on_error", true)
         put("headerCount", (parameters["headers"] as? Map<*, *>)?.size ?: 0)

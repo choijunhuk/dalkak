@@ -93,6 +93,8 @@ fun blockIssueText(issue: ValidationIssue, definition: Definition?): BlockText? 
         IssueCode.VARIABLE_SECRET_NOT_STRING -> BlockText(R.string.block_issue_variable_secret)
         IssueCode.RETRY_MAX_RANGE -> BlockText(R.string.block_issue_retry_max, listOf(MAX_RETRIES))
         IssueCode.RETRY_BACKOFF_RANGE -> BlockText(R.string.block_issue_retry_backoff)
+        IssueCode.WHEN_OFFLINE_UNSUPPORTED -> BlockText(R.string.block_issue_when_offline)
+        IssueCode.QUEUED_SAVE_AS -> BlockText(R.string.block_issue_queued_save_as)
         IssueCode.SAVE_AS_CLASH -> BlockText(R.string.block_issue_save_as_clash, listOf(issue.detail.orEmpty()))
         IssueCode.SAVE_AS_INVALID -> BlockText(R.string.block_issue_save_as_invalid)
         IssueCode.CREDENTIAL_UNPROTECTED -> BlockText(R.string.block_issue_credential)

@@ -99,7 +99,7 @@ class BackgroundService : Service() {
 
     private fun apply(runtime: MacroRuntime) {
         val triggers = runtime.triggers
-        if (ServiceStopGate.shouldStop({ triggers.plan.needsService || runtime.activeRuns > 0 }, ServiceStatus::set)) {
+        if (ServiceStopGate.shouldStop({ triggers.plan.needsService || runtime.activeRuns > 0 || runtime.outbox.pending > 0 }, ServiceStatus::set)) {
             stopSelf()
             return
         }
@@ -232,6 +232,15 @@ internal class TriggerListeners(
         } catch (failure: RuntimeException) {
             // Android refused the callback (too many registered, or no permission): the next refresh tries again.
             java.util.logging.Logger.getLogger("TriggerListeners").warning("Wi-Fi 감시를 등록하지 못했습니다: ${failure.javaClass.simpleName}")
+        }
+        // While requests wait in the delivery queue, the default network is watched: when it can reach the internet they go.
+        try {
+            keep("outbox", if (runtime.outbox.pending > 0) true else null) {
+                val watch = app.dalkak.outbox.AndroidConnectivity(context).watch(handler) { runtime.outbox.kick() }
+                Registered(Unit, watch::close)
+            }
+        } catch (failure: RuntimeException) {
+            java.util.logging.Logger.getLogger("TriggerListeners").warning("네트워크 감시를 등록하지 못했습니다: ${failure.javaClass.simpleName}")
         }
         val actions = plan.registrations.mapNotNull { (it.spec as? TriggerSpec.IntentReceived)?.action }.toSet()
         keep("intent", if (intentTriggersEnabled && actions.isNotEmpty()) actions else null) {

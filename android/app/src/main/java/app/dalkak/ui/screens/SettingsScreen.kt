@@ -14,8 +14,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -37,9 +40,31 @@ private val groups = listOf(
 
 /** 묶음 5개 목록 (docs/DESIGN.md 6.8). 지금은 "개발자"만 하위 화면이 있다. */
 @Composable
-fun SettingsScreen(modifier: Modifier = Modifier, onOpenDeveloper: () -> Unit = {}) {
+fun SettingsScreen(
+    modifier: Modifier = Modifier,
+    onOpenDeveloper: () -> Unit = {},
+    failureAlerts: Boolean = true,
+    onFailureAlerts: (Boolean) -> Unit = {},
+) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         ScreenTitle(stringResource(R.string.tab_settings))
+        Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(horizontal = 4.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            val label = stringResource(R.string.settings_failure_alerts)
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.settings_failure_alerts_sub),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = failureAlerts,
+                onCheckedChange = onFailureAlerts,
+                modifier = Modifier.padding(start = 12.dp).semantics { contentDescription = label },
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         groups.forEachIndexed { i, g ->
             if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
