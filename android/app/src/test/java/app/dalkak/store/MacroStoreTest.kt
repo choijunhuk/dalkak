@@ -117,6 +117,70 @@ class MacroStoreTest {
         }
     }
 
+    @Test
+    fun aFolderThatListsNamesButRefusesLookupsKeepsItsMacrosAsUnknownNotAbsent() {
+        val root = Files.createTempDirectory("macros").toFile()
+        try {
+            val store = MacroStore(root)
+            store.save(yaml("kept", "남아 있음"))
+            // Names can be listed, but no file inside can be looked at (no search permission on the folder).
+            root.setExecutable(false)
+            try {
+                org.junit.Assume.assumeTrue("cannot make the folder untraversable here",
+                    root.list()?.isNotEmpty() == true && runCatching { root.resolve("kept.yaml").readText() }.isFailure)
+                // The id is there; reading it is "unknown" (unreadable), never "missing".
+                assertEquals(setOf("kept"), store.idsOnDisk())
+                assertTrue(store.loadResult("kept") is LoadResult.Broken)
+                assertEquals(BrokenReason.UNREADABLE, (store.loadResult("kept") as LoadResult.Broken).broken.reason)
+                assertEquals(listOf("kept"), store.listAll().broken.map { it.id })
+                // Not free for a new macro, and a delete that cannot look at it fails instead of saying "not there".
+                assertThrows(IllegalArgumentException::class.java) { store.save(yaml("kept", "덮어쓰기"), null) }
+                assertThrows(java.io.IOException::class.java) { store.delete("kept") }
+            } finally {
+                root.setExecutable(true)
+            }
+            assertNotNull(store.load("kept"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aFolderThatCannotBeListedIsAnErrorNotAnEmptyListing() {
+        val root = Files.createTempDirectory("macros").toFile()
+        try {
+            val store = MacroStore(root)
+            store.save(yaml("kept", "남아 있음"))
+            root.setReadable(false)
+            try {
+                org.junit.Assume.assumeTrue("cannot make the folder unlistable here", root.list() == null)
+                assertNull(store.idsOnDisk())
+                assertThrows(java.io.IOException::class.java) { store.listAll() }
+            } finally {
+                root.setReadable(true)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aListingWithoutDeletedIdsKeepsOnlyTheOthersWhateverTheirFilesStillSay() {
+        val root = Files.createTempDirectory("macros").toFile()
+        try {
+            val store = MacroStore(root)
+            store.save(yaml("alive", "살아 있음"))
+            store.save(yaml("going", "지우는 중"))
+            root.resolve("broken-going.yaml").writeText("not: [valid")
+            root.resolve("broken-kept.yaml").writeText("not: [valid")
+            val listing = store.listAll().without { it == "going" || it == "broken-going" }
+            assertEquals(listOf("alive"), listing.macros.map { it.document.metadata.id })
+            assertEquals(listOf("broken-kept"), listing.broken.map { it.id })
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun yaml(id: String, name: String) = """
         dalkak: 1
         id: $id

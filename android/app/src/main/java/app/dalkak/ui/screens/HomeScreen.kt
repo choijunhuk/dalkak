@@ -7,6 +7,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -28,6 +31,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.DalkakSnapshot
 import app.dalkak.R
+import app.dalkak.health.HealthLevel
+import app.dalkak.health.HealthReport
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.MacroTemplate
 import app.dalkak.ui.components.RunLine
@@ -53,16 +58,20 @@ private val suggestions = listOf(
 @Composable
 internal fun HomeScreen(
     snapshot: DalkakSnapshot,
+    health: HealthReport,
     onCreate: (MacroTemplate) -> Unit,
     onOpen: (RunSummary) -> Unit,
+    onHealth: () -> Unit,
 ) {
-    if (snapshot.macros.isEmpty()) {
+    if (snapshot.macros.isEmpty() && snapshot.broken.isEmpty()) {
         HomeStart(onCreate)
         return
     }
 
-    val names = remember(snapshot.macros) {
-        snapshot.macros.associate { it.document.metadata.id to it.document.metadata.name }
+    // Files that cannot run still show their records (a trigger that fired but could not start).
+    val names = remember(snapshot.macros, snapshot.broken) {
+        snapshot.broken.associate { it.id to it.id } +
+            snapshot.macros.associate { it.document.metadata.id to it.document.metadata.name }
     }
     val failures = snapshot.unreviewedFailures.filter { it.macroId in names }
     val recent = snapshot.records.filter { it.macroId in names }.take(10)
@@ -76,11 +85,34 @@ internal fun HomeScreen(
         item {
             HomeCard {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.home_summary), style = MaterialTheme.typography.titleMedium)
+                    val color = healthLevelColor(health.level)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val icon = when (health.level) {
+                            HealthLevel.OK -> DalkakIcons.Check
+                            HealthLevel.ATTENTION -> DalkakIcons.Minus
+                            HealthLevel.STOPPED -> DalkakIcons.Failure
+                        }
+                        Icon(icon, contentDescription = healthLevelText(health.level), tint = color, modifier = Modifier.size(20.dp))
+                        // The service is only mentioned when a macro needs it; otherwise nothing is claimed about it.
+                        Text(
+                            stringResource(
+                                when {
+                                    health.level == HealthLevel.STOPPED -> R.string.home_card_stopped
+                                    health.level == HealthLevel.ATTENTION -> R.string.home_card_attention
+                                    health.usesBackground -> R.string.home_card_ok_background
+                                    else -> R.string.home_card_ok_foreground
+                                },
+                            ),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
                     Text(
                         stringResource(R.string.home_counts, snapshot.macros.count { it.document.metadata.enabled }, todayCount),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    TextButton(onClick = onHealth, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.home_check_button))
+                    }
                 }
             }
         }

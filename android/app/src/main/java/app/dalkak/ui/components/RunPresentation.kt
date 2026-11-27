@@ -8,6 +8,7 @@ import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.StepRecord
 import app.dalkak.macroYamlHash
+import app.dalkak.store.RunKind
 import app.dalkak.store.StoredMacro
 import java.time.Duration
 import java.time.Instant
@@ -36,6 +37,16 @@ fun runStatusText(status: RunStatus): String = stringResource(when (status) {
     RunStatus.SKIPPED -> R.string.run_status_skipped
     RunStatus.CANCELLED -> R.string.run_status_cancelled
 })
+
+/** The word for a run: its status, or what happened to it when the app wrote the record itself. */
+@Composable
+fun runLabelText(kind: RunKind, status: RunStatus): String = when (kind) {
+    RunKind.NORMAL -> runStatusText(status)
+    RunKind.INTERRUPTED -> stringResource(R.string.run_kind_interrupted)
+    RunKind.NOT_STARTED -> stringResource(R.string.run_kind_not_started)
+    RunKind.DROPPED -> stringResource(R.string.run_kind_dropped)
+    RunKind.MISSED -> stringResource(R.string.run_kind_missed)
+}
 
 @Composable
 fun relativeRunTimeText(endedAt: Instant, now: Instant = Instant.now()): String {

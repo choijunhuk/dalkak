@@ -1,0 +1,140 @@
+package app.dalkak.health
+
+/**
+ * The status check as a pure function: what the macros use and what the device says go in, the list of
+ * items and the overall state come out. Nothing here touches Android, so every rule can be tested.
+ */
+
+enum class HealthLevel { OK, ATTENTION, STOPPED }
+
+enum class HealthItemId {
+    SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
+    INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
+    ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING,
+}
+
+/** What the button of an item does. Items that are fine have none. */
+enum class HealthAction {
+    RESTART_SERVICE, OPEN_BATTERY_SETTINGS, OPEN_EXACT_ALARM_SETTINGS, REQUEST_NOTIFICATIONS,
+    OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR,
+}
+
+data class HealthItem(
+    val id: HealthItemId,
+    val level: HealthLevel,
+    /** A count the text shows (interrupted runs, unreadable files, problem triggers). */
+    val count: Int = 0,
+    val action: HealthAction? = null,
+    /** The macro the button opens, when it opens one. */
+    val target: String? = null,
+)
+
+data class HealthReport(val items: List<HealthItem>, val level: HealthLevel, val usesBackground: Boolean) {
+    companion object {
+        val Empty = HealthReport(emptyList(), HealthLevel.OK, false)
+    }
+}
+
+data class HealthInput(
+    /** An enabled macro waits for something that needs the foreground service. */
+    val needsService: Boolean,
+    val usesExactTime: Boolean,
+    val usesIntentTrigger: Boolean,
+    /** An enabled macro sends notifications. */
+    val usesNotifications: Boolean,
+    val serviceRunning: Boolean,
+    val batteryOptimizationIgnored: Boolean,
+    val canScheduleExactAlarms: Boolean,
+    val notificationsAllowed: Boolean,
+    val intentTriggersEnabled: Boolean,
+    /** Runs the app had to finish itself in the last 24 hours: interrupted, not started, dropped, missed. */
+    val systemIssuesLast24h: Int,
+    /** The macro with the newest of those records. */
+    val latestIssueMacroId: String? = null,
+    val problemTriggers: Int,
+    /** A macro whose trigger could not be registered as written. */
+    val firstProblemMacroId: String? = null,
+    val unreadableFiles: Int,
+    /** A file that cannot run. */
+    val firstUnreadableId: String? = null,
+    /** The alarm schedule could not be written the last time it was changed. */
+    val scheduleSaveFailed: Boolean = false,
+    /** Damaged ledger files put aside in the last 24 hours. */
+    val ledgerDamage: Int = 0,
+    /** The ledger cannot be read: the firings it holds wait. */
+    val ledgerUnreadable: Boolean = false,
+    /** Alarms Android refused to set (they are set again at every chance). */
+    val unarmedAlarms: Int = 0,
+    /** Outcomes whose record is not written yet (storage fails; they are written when it works again). */
+    val pendingOutcomes: Int = 0,
+    /** Macros the user deleted whose file or records could not be removed yet (they are tried again). */
+    val pendingDeletions: Int = 0,
+)
+
+object HealthCheck {
+    fun evaluate(input: HealthInput): HealthReport {
+        val items = buildList {
+            if (input.needsService) {
+                add(
+                    if (input.serviceRunning) HealthItem(HealthItemId.SERVICE, HealthLevel.OK)
+                    else HealthItem(HealthItemId.SERVICE, HealthLevel.STOPPED, action = HealthAction.RESTART_SERVICE),
+                )
+                add(
+                    if (input.batteryOptimizationIgnored) HealthItem(HealthItemId.BATTERY_OPTIMIZATION, HealthLevel.OK)
+                    else HealthItem(HealthItemId.BATTERY_OPTIMIZATION, HealthLevel.ATTENTION, action = HealthAction.OPEN_BATTERY_SETTINGS),
+                )
+            }
+            if (input.usesExactTime) {
+                add(
+                    if (input.canScheduleExactAlarms) HealthItem(HealthItemId.EXACT_ALARM, HealthLevel.OK)
+                    else HealthItem(HealthItemId.EXACT_ALARM, HealthLevel.ATTENTION, action = HealthAction.OPEN_EXACT_ALARM_SETTINGS),
+                )
+            }
+            if (input.needsService || input.usesNotifications) {
+                add(
+                    if (input.notificationsAllowed) HealthItem(HealthItemId.NOTIFICATIONS, HealthLevel.OK)
+                    else HealthItem(HealthItemId.NOTIFICATIONS, HealthLevel.ATTENTION, action = HealthAction.REQUEST_NOTIFICATIONS),
+                )
+            }
+            if (input.usesIntentTrigger) {
+                add(
+                    if (input.intentTriggersEnabled) HealthItem(HealthItemId.INTENT_SETTING, HealthLevel.OK)
+                    else HealthItem(HealthItemId.INTENT_SETTING, HealthLevel.ATTENTION, action = HealthAction.OPEN_DEVELOPER_SETTINGS),
+                )
+            }
+            if (input.problemTriggers > 0) {
+                add(HealthItem(
+                        HealthItemId.TRIGGER_PROBLEMS, HealthLevel.ATTENTION, input.problemTriggers, HealthAction.OPEN_EDITOR,
+                        input.firstProblemMacroId,
+                    ))
+            }
+            if (input.unreadableFiles > 0) {
+                add(HealthItem(
+                        HealthItemId.UNREADABLE_FILES, HealthLevel.ATTENTION, input.unreadableFiles, HealthAction.OPEN_EDITOR,
+                        input.firstUnreadableId,
+                    ))
+            }
+            if (input.scheduleSaveFailed) add(HealthItem(HealthItemId.SCHEDULE_SAVE_FAILED, HealthLevel.ATTENTION))
+            if (input.ledgerUnreadable) add(HealthItem(HealthItemId.LEDGER_UNREADABLE, HealthLevel.ATTENTION))
+            if (input.ledgerDamage > 0) add(HealthItem(HealthItemId.LEDGER_DAMAGE, HealthLevel.ATTENTION, input.ledgerDamage))
+            if (input.unarmedAlarms > 0) add(HealthItem(HealthItemId.ALARMS_NOT_SET, HealthLevel.ATTENTION, input.unarmedAlarms))
+            if (input.pendingOutcomes > 0) add(HealthItem(HealthItemId.OUTCOMES_PENDING, HealthLevel.ATTENTION, input.pendingOutcomes))
+            if (input.pendingDeletions > 0) add(HealthItem(HealthItemId.DELETIONS_PENDING, HealthLevel.ATTENTION, input.pendingDeletions))
+            // Shown even when nothing is wrong: "no interrupted runs" is the fact the user wants to see.
+            add(
+                if (input.systemIssuesLast24h > 0) {
+                    HealthItem(
+                        HealthItemId.INTERRUPTED_RUNS, HealthLevel.ATTENTION, input.systemIssuesLast24h, HealthAction.OPEN_RUNS,
+                        input.latestIssueMacroId,
+                    )
+                } else HealthItem(HealthItemId.INTERRUPTED_RUNS, HealthLevel.OK),
+            )
+        }
+        val level = when {
+            items.any { it.level == HealthLevel.STOPPED } -> HealthLevel.STOPPED
+            items.any { it.level == HealthLevel.ATTENTION } -> HealthLevel.ATTENTION
+            else -> HealthLevel.OK
+        }
+        return HealthReport(items, level, input.needsService)
+    }
+}

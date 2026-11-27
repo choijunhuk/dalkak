@@ -16,7 +16,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -285,41 +284,37 @@ class HttpRequestHandlerTest {
         assertFalse("cancelled call reached server", received.await(500, TimeUnit.MILLISECONDS))
     }
 
+    /**
+     * The property: a timed-out attempt's transport is closed before the next attempt starts. One server thread
+     * takes the connections in order, so nothing depends on how threads are scheduled. When the second
+     * attempt's request has been read, the first connection is looked at once, without waiting (non-blocking):
+     * the client's close of it must already be there, since on loopback the first's FIN or RST is queued before
+     * the second's SYN and request. A client that started the retry and closed the first a moment later fails.
+     * The server sends a byte every 100 ms, so the socket's own read timeout (the step timeout too) never ends an
+     * attempt: only the step's timeout does, and the close must come before the retry.
+     */
     @Test
     fun timedOutRetryWaitsForPreviousTransportToClose() = runBlocking {
-        val active = AtomicInteger(0)
-        val maxActive = AtomicInteger(0)
-        val closed = CountDownLatch(2)
         server.start()
-        ServerSocket(0).use { listener ->
-            listener.soTimeout = 5_000
-            val serving = executor.submit {
-                repeat(2) {
-                    val socket = listener.accept()
-                    executor.submit {
-                        socket.use {
-                            it.soTimeout = 3_000
-                            val input = it.getInputStream().bufferedReader()
-                            while (input.readLine().isNotEmpty()) Unit
-                            val count = active.incrementAndGet()
-                            maxActive.accumulateAndGet(count) { previous, current -> maxOf(previous, current) }
-                            try {
-                                it.getOutputStream().write(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nx".toByteArray(),
-                                )
-                                it.getOutputStream().flush()
-                                if (input.read() == -1) closed.countDown()
-                            } finally {
-                                active.decrementAndGet()
-                            }
-                        }
+        java.nio.channels.ServerSocketChannel.open().use { listener ->
+            listener.bind(InetSocketAddress("127.0.0.1", 0))
+            val port = (listener.localAddress as InetSocketAddress).port
+            val serving = executor.submit<List<Boolean>> {
+                listener.accept().use { first ->
+                    readRequest(first)
+                    executor.submit { trickle(first) }
+                    listener.accept().use { second ->
+                        readRequest(second)
+                        val firstClosedBeforeSecond = closedNow(first)
+                        executor.submit { trickle(second) }
+                        listOf(firstClosedBeforeSecond, closedWithin(second, 5_000))
                     }
                 }
             }
             val document = MacroDoc(
                 MacroMetadata("http-retry", "HTTP retry", "1.0.0"),
                 triggers = listOf(Trigger("manual")),
-                steps = listOf(Step.Action("http.request", mapOf("url" to "http://127.0.0.1:${listener.localPort}/retry"),
+                steps = listOf(Step.Action("http.request", mapOf("url" to "http://127.0.0.1:$port/retry"),
                     StepOptions(timeout = "500ms", retry = app.dalkak.engine.model.RetryPolicy(1, "0ms")))),
             )
 
@@ -327,11 +322,61 @@ class HttpRequestHandlerTest {
 
             assertEquals(RunStatus.FAILED, record.status)
             assertEquals(2, record.steps.single().attempts)
-            assertTrue("both transports must close", closed.await(3, TimeUnit.SECONDS))
-            assertEquals("retry overlap", 1, maxActive.get())
-            serving.get(3, TimeUnit.SECONDS)
+            assertEquals("first closed before the retry's request, and the retry closed too", listOf(true, true), serving.get(10, TimeUnit.SECONDS))
         }
         Unit
+    }
+
+    /** Reads up to the end of the request head (blocking), or to the end of the stream if the client gave up first. */
+    private fun readRequest(channel: java.nio.channels.SocketChannel) {
+        val buffer = java.nio.ByteBuffer.allocate(1)
+        var last = 0
+        while (true) {
+            buffer.clear()
+            if (channel.read(buffer) < 0) return
+            last = (last shl 8) or (buffer.get(0).toInt() and 0xff)
+            if (last == 0x0d0a0d0a) return
+        }
+    }
+
+    /** A response that promises much more than it sends and sends it slowly, until the client closes (or 10 s). */
+    private fun trickle(channel: java.nio.channels.SocketChannel) {
+        try {
+            channel.write(java.nio.ByteBuffer.wrap("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n".toByteArray()))
+            repeat(100) {
+                channel.write(java.nio.ByteBuffer.wrap(byteArrayOf('x'.code.toByte())))
+                Thread.sleep(100)
+            }
+        } catch (_: java.io.IOException) {
+            // The client closed: the close is what the checks look for.
+        } catch (_: InterruptedException) {
+            // The test is over.
+        }
+    }
+
+    /** True when the client's end of the connection has already arrived: one non-blocking read, no waiting. */
+    private fun closedNow(channel: java.nio.channels.SocketChannel): Boolean = try {
+        channel.configureBlocking(false)
+        val buffer = java.nio.ByteBuffer.allocate(4096)
+        var read: Int
+        // Anything the client sent after the request head would come first; the end is -1 (or a reset).
+        do {
+            buffer.clear()
+            read = channel.read(buffer)
+        } while (read > 0)
+        read < 0
+    } catch (_: java.io.IOException) {
+        true
+    }
+
+    /** True when the client closed its side (end of stream or reset) within [waitMillis]. */
+    private fun closedWithin(channel: java.nio.channels.SocketChannel, waitMillis: Long): Boolean {
+        val until = System.nanoTime() + waitMillis * 1_000_000L
+        while (System.nanoTime() < until) {
+            if (closedNow(channel)) return true
+            Thread.sleep(10)
+        }
+        return false
     }
 
     @Test

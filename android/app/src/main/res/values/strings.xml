@@ -61,7 +61,6 @@
     <string name="macro_more_items">%1$s 외 %2$d개</string>
     <string name="macro_no_runs">아직 실행 기록이 없어요</string>
     <string name="macro_duplicate_name">%1$s 복사본</string>
-    <string name="home_summary">매크로와 실행</string>
     <string name="home_counts">매크로 %1$d개 켜짐 · 오늘 실행 %2$d회</string>
     <string name="home_attention">확인이 필요해요</string>
     <string name="home_recent">최근 실행</string>
@@ -75,6 +74,9 @@
     <string name="storage_delete_failed">매크로를 삭제하지 못했어요. 다시 시도해 주세요.</string>
     <string name="storage_item_missing">파일을 찾을 수 없어요. 목록으로 돌아가 확인해 주세요.</string>
     <string name="run_requested">실행을 요청했어요.</string>
+    <string name="storage_delete_pending">매크로를 지웠어요. 파일이나 실행 기록을 아직 다 지우지 못해 잠시 뒤 다시 시도해요.</string>
+    <string name="storage_id_being_deleted">같은 id의 매크로를 지우는 중이라 아직 저장할 수 없어요. 잠시 뒤 다시 시도해 주세요.</string>
+    <string name="run_not_accepted">실행 요청을 저장하지 못해 실행하지 않았어요. 상태 점검을 확인해 주세요.</string>
     <string name="run_record_saved">실행 기록을 저장했어요.</string>
     <string name="run_record_write_failed">실행 기록을 저장하지 못했어요. 저장 공간을 확인해 주세요.</string>
     <string name="notification_permission_explanation">매크로가 알림을 표시하려면 알림 권한이 필요해요.</string>
@@ -124,7 +126,6 @@
     <string name="editor_step_stop">매크로 종료</string>
     <string name="editor_variables_count">변수 %1$d개</string>
     <string name="run_line">%1$s · %2$s</string>
-    <string name="run_line_dry">%1$s · %2$s · dry-run</string>
     <string name="run_history_title">실행 기록</string>
     <string name="run_detail_rerun">다시 실행</string>
     <string name="run_detail_copy">기록 복사</string>
@@ -377,4 +378,99 @@
     <string name="block_issue_max">%1$s은(는) %2$d 이하여야 해요.</string>
     <string name="block_issue_positive_duration">%1$s은(는) 0보다 긴 시간이어야 해요.</string>
     <string name="block_issue_clock">%1$s은(는) 09:30처럼 시:분으로 써 주세요.</string>
+
+    <!-- 백그라운드 서비스 -->
+    <string name="service_channel_name">백그라운드 실행</string>
+    <string name="service_notification_waiting">매크로 %1$d개 대기 중</string>
+    <string name="service_notification_starting">매크로를 준비하고 있어요</string>
+
+    <!-- 앱이 직접 남기는 실행 기록 -->
+    <string name="run_interrupted_running">실행 도중 앱이 종료돼 끝까지 실행됐는지 알 수 없어요. 외부로 요청이 이미 나갔을 수 있으니 결과를 직접 확인해 주세요.</string>
+    <string name="run_interrupted_queued">실행을 시작하기 전에 앱이 종료돼 실행되지 않았어요.</string>
+    <string name="run_not_started_missing">트리거가 발동했지만 매크로 파일을 찾을 수 없어 실행하지 못했어요.</string>
+    <string name="run_not_started_unreadable">트리거가 발동했지만 매크로 파일을 읽을 수 없어 실행하지 못했어요.</string>
+    <string name="run_not_started_id_mismatch">트리거가 발동했지만 파일 이름과 매크로 id가 달라 실행하지 못했어요.</string>
+    <string name="run_not_started_invalid">트리거가 발동했지만 매크로 파일에 오류가 있어 실행하지 못했어요. %1$s</string>
+    <string name="run_dropped_queue_full">같은 매크로의 대기 중인 실행이 %1$d개라 이번 실행은 버렸어요.</string>
+    <string name="run_dropped_too_often">인텐트가 너무 자주 와서 이후 요청은 무시했어요. 1분에 6번까지만 실행해요.</string>
+    <string name="run_missed_while_off">예정된 시각에 실행되지 않았어요. 기기가 꺼져 있었거나 앱이 종료돼 있었을 수 있어요.</string>
+    <string name="run_not_started_journal">트리거가 발동했지만 실행 장부에 쓰지 못해 실행하지 않았어요. 저장 공간을 확인해 주세요.</string>
+    <string name="run_not_started_trigger_changed">알람이 울렸지만 그 사이 트리거가 바뀌었거나 지워져서 실행하지 않았어요.</string>
+    <string name="run_not_started_arrived">트리거가 발동했지만 앱이 종료돼 실행을 시작하지 못했어요.</string>
+    <string name="run_failed_unexpected">실행 중 예기치 못한 오류가 나서 멈췄어요.</string>
+    <string name="run_not_started_boot_unreadable">기기를 시작했을 때 매크로 파일을 읽을 수 없어 부팅 트리거를 실행하지 못했어요.</string>
+    <string name="run_detail_lost">(앱이 종료돼 단계별 기록은 남지 않았어요)</string>
+    <string name="notice_channel_name">중요한 알림</string>
+    <string name="notice_run_record_lost">실행 기록을 저장하지 못했어요</string>
+    <string name="notice_run_record_lost_body">저장 공간을 확인해 주세요. 방금 실행의 결과를 확인할 수 없을 수 있어요.</string>
+    <string name="notice_schedule_save_failed">일정을 저장하지 못했어요</string>
+    <string name="notice_schedule_save_failed_body">저장 공간을 확인해 주세요. 정해진 시각 매크로가 실행되지 않을 수 있어요.</string>
+    <string name="notice_ledger_unreadable">실행 장부를 읽지 못했어요</string>
+    <string name="notice_ledger_unreadable_body">읽을 수 있을 때까지 트리거 실행을 모두 미뤄요. 상태 점검에서 할 수 있는 조치를 확인해 주세요.</string>
+    <string name="notice_ledger_damaged">실행 장부가 망가져 새로 시작했어요</string>
+    <string name="notice_ledger_damaged_body">기다리던 일부 실행이 기록 없이 사라졌을 수 있어요. 상태 점검에서 확인해 주세요.</string>
+    <string name="notice_service_start_failed">백그라운드 대기를 시작하지 못했어요. 앱을 열어 주세요</string>
+    <string name="service_notification_running">매크로를 실행하고 있어요</string>
+    <string name="run_queue_full">이 매크로의 대기 중인 실행이 너무 많아 요청을 버렸어요.</string>
+    <string name="run_kind_interrupted">중단됨</string>
+    <string name="run_kind_not_started">시작하지 못함</string>
+    <string name="run_kind_dropped">버려짐</string>
+    <string name="run_kind_missed">놓침</string>
+    <string name="run_line_trigger">%1$s · %2$s · %3$s</string>
+    <string name="run_line_trigger_dry">%1$s · %2$s · %3$s · dry-run</string>
+
+    <!-- 홈 상태 카드와 상태 점검 -->
+    <string name="home_card_ok_background">백그라운드에서 정상 동작 중</string>
+    <string name="home_card_ok_foreground">문제 없어요</string>
+    <string name="home_card_attention">확인이 필요한 항목이 있어요</string>
+    <string name="home_card_stopped">백그라운드 서비스가 멈췄어요</string>
+    <string name="home_check_button">상태 점검</string>
+    <string name="health_title">상태 점검</string>
+    <string name="health_level_ok">정상</string>
+    <string name="health_level_attention">주의</string>
+    <string name="health_level_stopped">멈춤</string>
+    <string name="health_service_ok">백그라운드 서비스가 실행 중이에요</string>
+    <string name="health_service_stopped">백그라운드 서비스가 멈췄어요. 이 상태에서는 배터리, 충전, 인텐트 트리거가 동작하지 않아요.</string>
+    <string name="health_service_action">다시 시작</string>
+    <string name="health_battery_ok">배터리 최적화에서 제외돼 있어요</string>
+    <string name="health_battery_attention">배터리 최적화가 켜져 있어요. 기기에 따라 백그라운드 서비스가 꺼질 수 있어요.</string>
+    <string name="health_battery_action">설정 열기</string>
+    <string name="health_exact_ok">정확한 알람이 허용돼 있어요</string>
+    <string name="health_exact_attention">정확한 알람 권한이 없어요. 정해진 시각 매크로가 몇 분 늦게 실행될 수 있어요.</string>
+    <string name="health_exact_action">설정 열기</string>
+    <string name="health_notifications_ok">알림을 표시할 수 있어요</string>
+    <string name="health_notifications_attention">알림 표시가 꺼져 있어요. 서비스 상태와 매크로 알림이 보이지 않아요.</string>
+    <string name="health_notifications_action">알림 켜기</string>
+    <string name="health_intent_ok">adb 인텐트 트리거가 켜져 있어요</string>
+    <string name="health_intent_attention">인텐트 트리거를 쓰는 매크로가 있지만 개발자 설정에서 꺼져 있어 실행되지 않아요.</string>
+    <string name="health_intent_action">개발자 설정 열기</string>
+    <string name="health_interrupted_ok">최근 24시간 동안 중단된 실행이 없어요</string>
+    <string name="health_interrupted_attention">최근 24시간 동안 중단되거나 시작하지 못한 실행이 %1$d건 있어요</string>
+    <string name="health_interrupted_action">기록 열기</string>
+    <string name="health_triggers_attention">트리거 %1$d개를 등록하지 못했거나 조정했어요. 값이 템플릿이거나 허용되지 않는 값인지, 일정 간격이 15분보다 짧은지 확인해 주세요. 15분보다 짧은 간격은 15분으로 실행돼요.</string>
+    <string name="health_files_attention">열 수 없는 매크로 파일이 %1$d개 있어요. 이 파일은 실행되지 않아요</string>
+    <string name="health_schedule_attention">일정을 저장하지 못했어요. 저장 공간을 확인해 주세요. 정해진 시각 매크로가 실행되지 않을 수 있어요.</string>
+    <string name="health_ledger_attention">최근 24시간 안에 실행 장부가 망가져 새 장부로 시작했어요. 그때 기다리던 실행은 기록 없이 사라졌을 수 있고, 알람은 매크로 설정대로 다시 걸었어요. 망가진 파일은 따로 보관했어요. 다시 생기면 저장 공간을 확인하고 기기를 다시 시작해 주세요.</string>
+    <string name="health_unreadable_attention">실행 장부를 읽지 못해 트리거 실행을 모두 미루고 있어요. 저장 공간이 충분한지 확인한 뒤 앱을 다시 열어 주세요. 그래도 안 되면 기기를 다시 시작해 보세요. 그래도 계속되면 설정에서 이 앱의 데이터를 삭제해야 해요. 이때 매크로, 실행 기록, 설정이 모두 지워지니 필요한 매크로는 코드 화면에서 복사해 두세요.</string>
+    <string name="health_alarms_not_set">알람 %1$d개를 기기에 걸지 못했어요. 앱을 열 때마다 다시 걸어요. 계속되면 기기를 다시 시작해 주세요.</string>
+    <string name="health_deletions_pending">지운 매크로 %1$d개의 파일이나 실행 기록을 아직 지우지 못했어요. 저장 공간을 확인해 주세요. 지울 수 있게 되면 저절로 끝나요.</string>
+    <string name="health_outcomes_pending">끝난 실행 %1$d건의 기록을 아직 저장하지 못했어요. 결과는 장부에 있고, 저장할 수 있게 되면 기록이 생겨요. 저장 공간을 확인해 주세요.</string>
+    <string name="health_action_macros">매크로 열기</string>
+
+    <!-- 열 수 없는 매크로 파일 -->
+    <string name="macros_broken_section">열 수 없는 파일</string>
+    <string name="macros_broken_body">이 파일은 실행되지 않아요. 눌러서 코드로 고쳐 주세요.</string>
+    <string name="macros_broken_unreadable_body">이 파일은 실행되지 않아요. 파일을 읽을 수 없어 열 수 없어요.</string>
+    <string name="macros_broken_too_large">파일이 256 KB보다 커요</string>
+    <string name="macros_broken_unreadable">파일을 읽을 수 없어요</string>
+    <string name="macros_broken_not_parseable">YAML을 읽을 수 없어요</string>
+    <string name="macros_broken_id_mismatch">파일 이름과 매크로 id가 달라요</string>
+    <string name="macros_broken_invalid">검증 오류가 있어요</string>
+    <string name="macros_broken_detail">%1$s · %2$s</string>
+
+    <!-- 설정: 개발자 -->
+    <string name="dev_title">개발자</string>
+    <string name="dev_intent_title">adb 인텐트 트리거 허용</string>
+    <string name="dev_intent_body">켜면 intent.received 트리거를 쓰는 매크로가 정한 액션과 똑같은 방송을 받을 때 실행돼요. 이 방송은 이 기기의 다른 앱도 보낼 수 있어요. 방송에 담긴 값은 trigger.extras로만 전달되고 매크로 문법으로 읽지 않아요. 같은 매크로는 1분에 6번까지만 실행해요. 쓰지 않으면 꺼 두세요.</string>
+    <string name="dev_intent_example">예: adb shell am broadcast -a 내.액션</string>
 </resources>

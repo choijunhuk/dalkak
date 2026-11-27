@@ -163,3 +163,351 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 두 전수 검사에 별칭, 태그 핸들, 알 수 없는 이스케이프 모양을 추가했다.
 - 고급 설정을 접었다 펴면 타임아웃과 재시도 간격 입력이 처음 값으로 돌아가 보이던 것을 현재 초안 값으로 고쳤다(적용되는 값은 원래도 초안이었다).
 - 남긴 것: 앱 전수 검사의 표식이 문자열 하나라 숫자·불리언 기본값의 노출은 잡지 못한다. 비밀 입력칸의 실제 렌더링과 접근성 의미는 JVM 테스트로 확인하지 않는다(계측 테스트 과제). `default` 아래의 중첩 위치를 한도에 세지 않게 되어 일부 큰 기본값이 이전과 달리 받아들여진다. 타입 오류와 기본값 오류의 순서가 바뀌는 경우가 있다.
+
+## 2026-11-27 M3a
+
+백그라운드 실행. 이 단계의 기준은 "돌아야 할 때 돌았는가, 못 돌았으면 사용자가 아는가"다. 엔진은 고치지 않았다.
+
+### 구조
+
+- 실행을 화면에서 떼어 냈다. 매크로 읽기, 매크로별 줄 세우기, 엔진 호출, 기록 저장은 프로세스 수명의 `MacroRuntime`(`runtime/`)이 맡고, `DalkakApplication`이 만든다. 화면의 `DalkakState`는 이것의 스냅샷을 읽고 요청을 넘기기만 한다. 수동 실행과 트리거 실행은 같은 큐(`RunPipeline`)와 같은 기록 저장소를 쓴다. 알람, 부팅, 서비스가 액티비티 없이 프로세스를 시작할 수 있기 때문에 ViewModel 범위로는 둘 수 없다.
+- 큐, 일지, 엔진 호출, 기록은 Android 클래스가 없는 `RunPipeline`/`RunJournal`에 두어 JVM에서 시험한다. 트리거 판정은 `triggers/TriggerPlan.kt`, 상태 점검 판정은 `health/HealthCheck.kt`의 순수 함수다.
+- "실행되는 트리거" 목록은 `TriggerPlan.kt`의 바인딩 표(`ANDROID_TRIGGER_IDS`)에서 나온다. 편집기의 "아직 실행되지 않아요" 표시는 이 목록을 쓰므로 이번에 연결한 트리거(`time.at`, `time.every`, `battery.level`, `power.connected`, `power.disconnected`, `boot.completed`, `intent.received`)는 표시가 사라졌다. 액션과 조건이 처리 함수 표에서 목록을 얻는 방식과 같다.
+
+### 포그라운드 서비스
+
+- 켜진 매크로 중 서비스가 필요한 트리거(`boot.completed`를 뺀 나머지)를 쓰는 것이 하나라도 있으면 서비스를 띄우고 없으면 내린다(`BackgroundController`). `boot.completed`만 쓰는 매크로는 기다릴 것이 없어 서비스를 띄우지 않는다. 알림은 채널 중요도 낮음, "매크로 N개 대기 중"이다. N은 서비스가 기다리는 켜진 매크로 수다.
+- 타입은 `specialUse`다. 공식 문서(developer.android.com/develop/background-work/services/fgs/service-types)는 API 34(Android 14) 이상 대상 앱이 포그라운드 서비스마다 타입을 매니페스트에 선언하고 `FOREGROUND_SERVICE`에 더해 타입별 권한을 요청해야 한다고 적는다. `specialUse`는 "다른 타입에 맞지 않는 용도"이고 `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE">`에 용도를 자유 형식으로 적는다. 같은 문서는 이 값과 용도가 Play Console 제출 때 심사된다고 적는다. 즉 Play 출시 때 Play Console에서 `specialUse` 사용을 신고하고 사용 이유(사용자가 만든 매크로의 배터리·전원·시계·방송 트리거를 기다림)를 적어야 한다. 양식의 세부 항목(영상 요구 여부 등)은 이번에 확인하지 못했다. 이 문서의 `systemExempted` 항목은 정확한 알람 권한을 가진 앱도 허용 조건에 넣고 있으나, 그 타입은 시스템 면제 용도라 쓰지 않았다. 다른 타입(`dataSync`, `shortService` 등)은 용도가 달라 심사에서 거절될 가능성이 크다. 이 판단은 문서 읽기에서 나왔고 심사 결과는 확인하지 않았다.
+- 부팅 수신기에서 서비스를 시작할 수 있는지 확인했다(developer.android.com/about/versions/15/behavior-changes-15). Android 15는 `BOOT_COMPLETED` 수신기가 `dataSync`, `camera`, `mediaPlayback`, `phoneCall`, `mediaProjection`, `microphone` 타입을 시작하는 것을 막고, `specialUse`는 목록에 없다. 백그라운드에서 서비스를 시작할 수 있는 예외(developer.android.com/develop/background-work/services/fgs/restrictions-bg-start)에 `ACTION_BOOT_COMPLETED`, `ACTION_MY_PACKAGE_REPLACED`, `ACTION_TIME_CHANGED`, `ACTION_TIMEZONE_CHANGED`, "사용자 요청을 위한 정확한 알람"이 있다. 그 밖의 경로(정확한 알람 권한이 없는 부정확 알람)에서는 시작이 거부될 수 있다. 거부되면 예외를 삼키고 서비스는 멈춘 채로 두며, 상태 점검이 "서비스 멈춤"과 "다시 시작" 버튼을 보인다. 앱을 화면에 열면(`onResume`) 한 번 더 시작을 시도한다.
+- 서비스가 `START_STICKY`로 시스템에 의해 다시 살아나면 디스크의 매크로로 계획을 다시 만들고 수신기를 다시 등록한다. 프로세스가 시작될 때마다(`Application.onCreate`), 기기를 시작했을 때, 앱이 교체됐을 때, 정확한 알람 권한이 바뀌었을 때, 앱 화면이 열릴 때 계획을 다시 적용한다(`BootReceiver`, `onResume`). `boot.completed` 트리거가 없어도 적용된다. 매크로를 저장·삭제·켜기·끄기·복제하면 즉시 다시 적용한다. 적용은 멱등이다.
+- 서비스가 가진 수신기: 배터리(`ACTION_BATTERY_CHANGED`), 전원 연결·분리, 시계·시간대 변경, `intent.received`. 배터리와 전원 방송은 매니페스트에 선언해도 받을 수 없거나 제한돼 서비스 안에서 실행 중에만 받는다. 계획에 쓰는 매크로가 없는 종류는 등록하지 않는다.
+
+### 알람 (`time.at`, `time.every`)
+
+- 공식 문서(developer.android.com/develop/background-work/services/alarms)에서 확인한 것: Android 12 이상 대상 앱은 정확한 알람에 `SCHEDULE_EXACT_ALARM`(사용자가 허용) 또는 `USE_EXACT_ALARM`(자동 허용, 취소 불가, 제한된 용도, Play 정책 대상)을 선언해야 한다. Android 13 이상 대상의 새 설치는 `SCHEDULE_EXACT_ALARM`이 기본 허용되지 않는다. 쓰기 전에 `canScheduleExactAlarms()`로 확인하고, 사용자를 `ACTION_REQUEST_SCHEDULE_EXACT_ALARM` 화면으로 보낼 수 있다. 권한이 취소되면 앱이 멈추고 이후 정확한 알람이 모두 취소된다. 기기를 다시 시작하면 모든 알람이 지워지므로 `RECEIVE_BOOT_COMPLETED`로 다시 걸어야 한다.
+- 결정: `SCHEDULE_EXACT_ALARM`만 선언한다. `USE_EXACT_ALARM`은 알람·캘린더 앱용으로 Play가 제한하므로 쓰지 않는다. `time.at`은 권한이 있으면 `setExactAndAllowWhileIdle`, 없으면 `setAndAllowWhileIdle`(부정확, 몇 분 늦을 수 있음)로 걸고 상태 점검이 "정확한 알람 권한" 항목에 주의와 설정 화면 버튼을 보인다. `time.every`는 항상 부정확 알람이다(간격이 15분 이상이라 분 단위 정확도가 필요하지 않다). 권한 상태가 바뀌면(`ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`) 알람을 다시 건다.
+- `time.every` 최소 간격은 15분이다. 배터리 때문이다. 더 짧게 쓴 매크로는 15분으로 등록하고, 상태 점검이 "트리거를 조정했어요"로 알리며 그 매크로를 열 수 있다. 엔진 검증기는 고치지 않았고 등록 시점에 알린다. 첫 실행은 등록한 시각부터 한 간격 뒤다. 간격은 실행 시각부터 다시 센다(밀림이 쌓일 수 있고 정각 반복이 아니다).
+- 다음 알람 시각 계산(`TriggerTime.nextAt`): 지금보다 엄격히 뒤인 가장 가까운 벽시계 시각. 방금 울린 알람은 다음 날로 간다. 자정을 넘는 경우, 연말, 시간대 변경(시계·시간대 방송을 받으면 다시 계산), 서머타임 건너뜀(없는 시각은 그 뒤 첫 유효 시각)과 겹침(하루에 한 번, 첫 번째 시각)을 시험했다.
+- 알람이 걸린 시각을 `SharedPreferences`에 저장한다. 기기를 다시 시작하면(`Settings.Global.BOOT_COUNT`가 달라진 것으로 판단, 부팅 방송을 받지 못해도 다음 적용 때 잡힌다) 알람이 지워지므로 저장된 시각이 이미 1분 넘게 과거인 `time.at`/`time.every`는 "기기가 꺼져 있어 놓침" 기록(`MISSED`)을 매크로마다 한 번 남긴다. 놓친 실행을 되돌려 실행하지는 않는다.
+- 알람 방송이 오면 `goAsync()`로 실행 요청을 일지에 올릴 때까지 기다리고(최대 9초) 다음 알람을 건다.
+
+### 다른 트리거
+
+- `battery.level`: 두 번 읽은 값 사이에서 기준에 "도착하거나 뛰어넘은" 순간에만 발동한다(`BatteryCrossing.crossed`). 같은 쪽에 머무는 동안, 같은 값이 반복되는 동안, 서비스를 시작해 처음 읽은 값(기준선)에서는 발동하지 않는다. 기준에서 벗어나는 방향(20%에서 19%)도 발동하지 않는다. 20% 근처를 오르내리면 도착할 때마다 발동한다. 한계: 서비스가 꺼져 있던 동안 넘은 경계는 놓친다(기준선은 서비스를 시작할 때마다 다시 잡는다). 계획이 바뀔 때도 기준선이 다시 잡힌다.
+- `power.connected`, `power.disconnected`, `boot.completed`: 위 구조대로.
+- `time.at`의 `at`, `time.every`의 `interval`, `battery.level`의 `percent`, `intent.received`의 `action`이 `{{ }}` 템플릿이거나 허용 범위 밖이면 등록하지 못한다(트리거 값은 발동 전에 풀 수 없다). 조용히 빠뜨리지 않고 상태 점검의 "트리거 N개를 등록하지 못했거나 조정했어요"에 올리고 해당 매크로를 열 수 있게 한다.
+
+### `intent.received`의 방어
+
+`adb shell am broadcast -a <액션>`은 다른 앱도 보낼 수 있으므로 다음을 적용했다.
+
+1. 개발자 설정 스위치("adb 인텐트 트리거 허용", 기본 꺼짐)를 켜야 수신기가 등록된다. 꺼져 있으면 방송은 앱에 도달하지 않고, 그 매크로가 있으면 상태 점검이 주의로 알린다.
+2. 수신기는 매니페스트가 아니라 서비스 안에서 런타임에 등록한다(사용자가 정한 액션은 정적 인텐트 필터에 쓸 수 없다). 그래서 매니페스트의 내보낸 구성요소는 런처 액티비티뿐이다. 매크로가 정한 액션 문자열과 정확히 같은 방송만 필터에 들어가고, 받은 뒤에도 같은지 다시 비교한다.
+3. 액션은 `android.`, `com.android.`, `com.google.android.`로 시작하지 않는 `[A-Za-z][A-Za-z0-9_.]{0,127}`만 허용한다(시스템 방송에 매크로를 묶지 못하게). 맞지 않으면 등록하지 못한 트리거로 알린다.
+4. 방송에 실린 값은 `trigger.extras.<키>`로만 들어간다. 키는 `[A-Za-z_][A-Za-z0-9_]{0,63}`, 값은 문자열(4096자까지, 서로게이트 쌍을 자르지 않음)·숫자·불리언, 최대 20개이고 그 밖의 값(중첩, 목록, 다른 객체)은 버린다. 값을 읽는 중 예외가 나도 무시한다. 엔진은 트리거 값을 한 번 읽을 뿐 템플릿이나 식으로 다시 풀지 않는다(설계서 6절).
+5. 매크로마다 1분에 6번까지만 실행한다. 넘으면 그 창에서 한 번만 "버려짐" 기록을 남긴다(홍수가 실행 기록 200건 보관을 밀어내지 않게).
+
+남는 위험: 스위치가 켜져 있는 동안 이 기기의 어떤 앱이든 액션 문자열을 알면(`adb`로 확인하거나 추측) 그 매크로를 분당 6번까지 실행시킬 수 있다. 액션 문자열은 비밀이 아니다. 발신자를 확인하지 않는다(`getSentFromPackage`는 신뢰할 수 없고 API 34 이상에서만 있다). 그래서 `intent.received` 매크로에는 외부 전송 같은 위험한 동작을 넣지 않는 것이 안전하다. 액션 이름을 길고 예측하기 어렵게 짓는 것이 지금 가능한 유일한 완화다. 이후 단계에서 발신 앱 확인이나 매크로별 허용 목록을 검토한다.
+
+### 트리거가 채우는 `trigger.*` 값
+
+레지스트리는 트리거의 값 필드를 정의하지 않아 여기서 정한다. 모든 트리거가 `fired_at`(발동 시각, ISO-8601 UTC)을 채운다.
+
+| 트리거 | 값 |
+|---|---|
+| `manual` | 없음(이전과 같음) |
+| `time.at` | `at`("HH:mm"), `fired_at` |
+| `time.every` | `interval_ms`(적용된 간격), `fired_at` |
+| `battery.level` | `percent`(지금 잔량), `threshold`(설정값), `fired_at` |
+| `power.connected`, `power.disconnected` | `fired_at` |
+| `boot.completed` | `fired_at` |
+| `intent.received` | `action`, `extras`(맵), `fired_at` |
+
+### 실행 일지: 실행이 빠지지 않게
+
+- 실행 요청이 받아들여지면 곧바로 `files/run-journal/<runId>.json`에 "대기" 항목을 쓰고(원자적 교체), 실제 실행을 시작할 때 "실행 중"으로 바꾼다. 최종 기록을 저장한 뒤에 항목을 지운다. dry-run은 외부 효과가 없어 일지를 쓰지 않는다.
+- 프로세스가 시작할 때(`MacroRuntime.start`, 어떤 실행도 받기 전) 남아 있는 항목마다: 같은 실행 id의 최종 기록이 이미 있으면(기록 저장 후 정리 전에 죽음) 항목만 지우고, 없으면 `INTERRUPTED` 기록을 만든다. 문구는 "실행 중"이었는지("끝까지 실행됐는지 알 수 없어요. 외부로 요청이 이미 나갔을 수 있으니 결과를 직접 확인해 주세요")와 "대기 중"이었는지("실행되지 않았어요")를 구분한다. 매크로가 이미 삭제됐으면 항목만 지운다. 확정에 실패하면(디스크 오류) 항목을 남겨 다음 시작에 다시 시도한다.
+- 엔진의 `RunStatus`에는 "중단됨"이 없다. 엔진을 바꾸지 않고 앱 계층에서 표현했다: 기록은 `FAILED` 상태이고 저장소가 `RunKind`(`NORMAL`, `INTERRUPTED`, `NOT_STARTED`, `DROPPED`, `MISSED`)를 기록 파일과 요약 파일에 따로 둔다. 파일 이름의 상태 글자는 `F`라서 기존 "확인이 필요해요" 목록에 그대로 올라온다. `kind`가 없는 기존 기록은 `NORMAL`이다. 화면은 상태 글자 대신 "중단됨/시작하지 못함/버려짐/놓침"을 보인다.
+- 발동했지만 시작하지 못한 경우: 트리거 실행은 매크로를 큐 차례가 올 때 디스크에서 읽는다. 파일이 없거나(`NOT_STARTED`, "매크로 파일을 찾을 수 없어"), 읽을 수 없거나, 검증에 실패하면(오류의 첫 줄 포함) 그 트리거 종류로 `NOT_STARTED` 기록을 남기고 일지를 정리한다. 매크로 버전은 트리거를 등록한 때의 값이다.
+- 큐: 매크로마다 진행 중과 대기 중을 합쳐 10개까지(`MAX_PENDING_PER_MACRO`). 넘으면 실행하지 않고 `DROPPED` 기록("대기 중인 실행이 10개라 이번 실행은 버렸어요")을 즉시 남긴다. 같은 매크로는 수동·트리거 구분 없이 한 번에 하나씩 순서대로 돈다(설계서 7절의 기본 `queue`). `concurrency` 설정은 아직 없다.
+- 기록은 이미 트리거 종류를 담는다(`triggerType`). 실행 기록 상세는 "언제"에 트리거 이름을 보이고, 목록 줄은 "상태 · 시간 · 트리거"를 보인다.
+- 한계: 일지에 쓰기 전에 프로세스가 죽거나 일지를 쓰지 못하면(디스크 가득) 그 실행은 흔적이 없다. 알람이 울린 뒤 프로세스가 일지에 올리기 전에 죽으면 그 알람도 다시 걸리지 않고 다음 앱 시작에 다시 걸린다. 일지 쓰기 실패는 화면에 알린다.
+
+### 상태 점검과 홈
+
+- 판정은 순수 함수 `HealthCheck.evaluate`: 입력(매크로가 쓰는 트리거, 권한·서비스 상태, 최근 기록) → 항목과 전체 상태(정상/주의/멈춤). 매크로가 쓰는 항목만 나온다: 서비스(서비스가 필요한 트리거가 있을 때), 배터리 최적화(같은 조건), 정확한 알람(`time.at`이 있을 때), 알림 표시(서비스가 필요하거나 `notify` 액션이 있을 때), adb 트리거 설정(`intent.received`가 있을 때), 등록하지 못한 트리거, 열 수 없는 파일, 최근 24시간에 중단·시작 못함·버려짐·놓침(항상 표시, 없으면 정상). 정상 항목은 버튼이 없다. 서비스 멈춤은 "멈춤"(빨강), 나머지는 "주의"(주황)다.
+- 홈의 카드는 이 결과를 쓴다. 서비스가 필요한 매크로가 없으면 "문제 없어요"라고만 하고 서비스에 대해 아무것도 주장하지 않는다. 서비스가 필요하고 모든 것이 정상이면 "백그라운드에서 정상 동작 중"이다. 카드에서 "상태 점검" 화면으로 간다(DESIGN.md 6.1의 "● 켜짐" 알약은 아직 넣지 않았다).
+- 설계서/DESIGN.md 6.6 표의 "알림 접근 권한"(`notification.received`)과 "최근 24시간 누락 의심"은 이번 범위가 아니다. "중단된 실행" 항목이 후자의 일부를 맡는다(서비스가 죽어 놓친 알림 같은 누락은 아직 알 수 없다).
+- 배터리 최적화 예외(공식 문서: developer.android.com/training/monitoring-device-state/doze-standby): 앱이 사용자를 설정으로 보내는 방법은 `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`(대부분의 앱)이고, `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`(권한 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, 설정에 가지 않고 직접 추가)는 "허용되는 사용 사례"에 맞는 앱만 쓸 수 있다. 문서의 표는 "핵심 기능이 예약된 자동 동작인 작업 자동화 앱"을 허용으로 적는다. 그러나 이 앱의 핵심 기능이 Doze 때문에 깨지는지는 Play가 판단하고, 권한을 선언하면 Play가 정책 심사 항목으로 본다. 그래서 이번에는 권한을 추가하지 않고 설정 목록 화면(`ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`)으로 안내만 한다(`isIgnoringBatteryOptimizations`로 상태는 읽는다). 직접 요청은 Play 출시 심사를 거쳐 필요하면 `full` 변형이나 이후 단계에서 연다.
+- "알림 켜기" 버튼은 API 33 이상에서 아직 물은 적이 없으면 권한 요청, 아니면 앱 알림 설정 화면으로 보낸다. 알림이 꺼져 있어도 포그라운드 서비스는 돈다(알림만 보이지 않음).
+
+### 열 수 없는 매크로 파일, 개발자 설정
+
+- `MacroStore.listAll()`이 실행할 수 있는 매크로와 "열 수 없는 파일"(`BrokenMacro`: 이유 `TOO_LARGE`/`UNREADABLE`/`NOT_PARSEABLE`/`ID_MISMATCH`/`INVALID`, 엔진이 알려 주는 첫 문제의 줄과 문구, 읽을 수 있으면 원문)을 나눠 돌려준다. `list()`는 그대로다. 매크로 탭의 맨 아래에 "열 수 없는 파일" 구역이 이유와 "이 파일은 실행되지 않아요"를 보이고, 누르면 코드 탭으로 원문을 연다. 저장은 같은 id의 덮어쓰기를 허용한다(이전에는 로드 가능한 파일만 이전 id로 인정했다). 크기 초과·읽기 불가 파일은 원문을 얻을 수 없어 열 수 없다고만 표시한다. 상태 점검과 홈의 "확인이 필요해요"도 이런 파일을 센다. 이런 파일의 트리거는 실행되지 않는다(계획에서 빠진다).
+- 설정 > 개발자 화면을 처음 만들었다. 지금은 adb 인텐트 트리거 스위치 하나다. 나머지 묶음의 하위 화면은 이전처럼 없다.
+
+### 권한과 내보낸 구성요소
+
+추가한 권한(`play`/`full` 공통):
+
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`: 포그라운드 서비스와 그 타입.
+- `RECEIVE_BOOT_COMPLETED`: 기기 시작 후 알람과 서비스를 다시 걸기, `boot.completed`.
+- `SCHEDULE_EXACT_ALARM`: `time.at`의 정확한 알람. 없으면 부정확 알람으로 동작한다.
+
+내보낸 구성요소는 런처 `MainActivity` 하나다. 새 구성요소 `BackgroundService`, `AlarmReceiver`, `BootReceiver`는 모두 `exported=false`다(`BootReceiver`는 시스템 방송을, `AlarmReceiver`는 앱의 명시적 알람만 받는다). `intent.received`용 내보낸 수신기는 매니페스트에 없고 서비스가 런타임에 등록한다. 병합된 매니페스트에는 라이브러리가 더하는 `ProfileInstallReceiver`(내보냄, 시스템 권한으로 보호), `InitializationProvider`(내보내지 않음)와 `androidx.core`가 런타임 수신기 등록 때문에 더하는 앱 전용 서명 권한 `app.dalkak.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`이 있다. `AppManifestTest`는 권한 집합, 구성요소 집합, 내보낸 것이 런처뿐인지, 모든 구성요소가 `exported`를 명시하는지, 서비스 타입과 용도 설명, 수신기 필터를 검사한다.
+
+### 하지 않은 것, 단순화한 것
+
+- WorkManager, 오프라인 대기열(`retry.when_offline`)은 이번 범위가 아니다. `notification.received`, `wifi.*`, `webhook`, `sms.received`도 아니다.
+- 서비스가 꺼져 있던 동안의 배터리·전원 이벤트는 알 수 없다. 알람 트리거만 "놓침"을 기록한다.
+- 홈 알약 "● 켜짐", 설정의 "실행" 묶음(실패 알림, 동시 실행)은 없다. 실패 알림은 이번에도 없다.
+- 실제 기기·에뮬레이터에서 확인하지 않았다. 서비스, 알람, 방송, 일지 복구는 JVM 단위 테스트와 빌드·lint까지만 확인했다.
+
+### M3a 리뷰 반영
+
+두 리뷰어와 자동 보안 검토의 병합 차단 건은 모두 "실행이 조용히 누락된다"(설계서 2절 실패 조건)였다. 개별 버그를 막는 대신 구조를 "발동 장부"로 바꿨다. 원칙: 트리거의 발동 하나하나가 발동 id를 갖고, 그 id에 대해 기록이 정확히 하나 남는다(실행됨, 중단됨, 시작하지 못함, 버려짐, 놓침 중 하나). 발동 id는 실행 id(`RunContext.runId`)와 같아서 기록, 일지, 도착 표시가 같은 이름을 쓴다. 엔진은 고치지 않았다.
+
+**발동 장부(`triggers/FiringLedger.kt`, `runtime/TriggerRuntime.kt`)**
+
+- 알람 일정은 등록마다 디스크에 둔다(`firing-ledger/schedule.json`): 매크로 id, 트리거 위치, 개정 값(`Registration.revision`, 매크로 id·위치·트리거 정의의 SHA-256 앞 8바이트), 다음 예정 시각, 발동 id, 정확한 알람 여부. `PendingIntent`에 매크로 id, 위치, 개정 값, 발동 id가 실린다. 다음 시각 계산에 필요한 값(시·분, 간격)도 일정에 있어 계획 없이 다음 알람을 건다.
+- 알람이 오면 수신기가 `onReceive` 안에서 동기적으로 도착 표시(`arrived/<발동 id>.json`)를 쓰고 같은 단계에서 일정을 다음 발동으로 옮기고 다음 알람을 건다(`commitAlarm`). 그다음에 계획 준비를 기다려 실행을 낸다(`dispatchAlarm`). 방송은 일지 `QUEUED`가 확정되거나 9초가 지나면 끝난다. 시간이 지나도 실행 코루틴은 멈추지 않고, 프로세스가 죽으면 도착 표시가 남아 다음 시작이 처리한다. 이미 이 프로세스가 가진 발동 id가 다시 오면(중복 전달) 무시한다.
+- 도착한 알람의 개정 값이 지금 계획과 다르거나 일정이 이미 다른 발동으로 넘어갔으면(`current=false`) 실행하지 않고 "시작하지 못함"을 기록한다. 옛 등록으로 다음 알람을 걸지 않는다.
+- 대조는 프로세스 시작 때 한 번, 멱등이다. 일지 복구(`RunPipeline.recoverInterrupted`) → 도착 표시 대조(기록이 이미 있으면 표시만 지우고, 일지도 기록도 없으면 "시작하지 못함") → 계획 적용 순이다. 기록 쓰기는 발동 id로 이미 있는지 먼저 본다(`recordSystem`). 이번 프로세스가 방금 만든 도착 표시(`inFlight`)는 대조가 건드리지 않는다.
+- "놓침": 예정 시각 + 허용 지연이 지났는데 도착 표시가 없으면 한 단계(`ledger.arrive(ifAbsent)`)로 "놓침" 표시를 쓰고 일정을 다음으로 넘긴 뒤 기록한다. 늦게 온 옛 알람은 일정이 넘어가 있어 "시작하지 못함"을 시도하지만 같은 발동 id의 기록이 이미 있으면 쓰지 않는다. 재부팅 여부와 무관하다(강제 종료, 앱 교체, 정확한 알람 권한 회수 포함). 전에 쓰던 `BOOT_COUNT` 기반 놓침 판정과 `SharedPreferences`의 `alarm_due`는 없앴다.
+- 허용 지연: 정확한 알람 10분, 부정확 알람 70분. 근거: 공식 문서(developer.android.com/develop/background-work/services/alarms)는 `setAndAllowWhileIdle` 등 부정확 알람이 Android 12 이상에서 예정 시각 뒤 한 시간 안에 울린다고 적고(Doze·배터리 절약 모드가 붙잡는 경우는 예외), Doze 중 `*AllowWhileIdle` 알람은 앱마다 약 9분에 한 번으로 제한된다. 그래서 정확한 알람은 9분 + 여유 = 10분, 부정확 알람은 60분 + 10분 = 70분으로 정했다. Doze가 더 오래 붙잡으면 그 발동은 "놓침"으로 기록되고 일정은 넘어간다(앱이 이미 살아 있는 동안은 대조가 돌지 않으므로 늦게라도 울리면 정상 실행된다).
+- 계획 갱신은 차이만 적용한다(`applyPlan`). 개정 값이 같은 등록은 알람을 건드리지 않는다. 다시 거는 경우는 프로세스·기기 시작, 앱 교체, 정확한 알람 권한 변경(`rearm`), 그리고 정확/부정확 종류가 바뀐 때뿐이다. 예정 시각이 지났지만 허용 지연 안인 알람은 `rearm`에서 같은 시각·같은 발동 id로 다시 걸어 바로 울리게 한다. 시계·시간대 변경 때는 아직 오지 않은 `time.at` 일정만 새 벽시계로 다시 계산한다. 서비스 수신기도 등록이 같으면 닫지 않고, 배터리 기준값(`lastLevel`)은 배터리 수신기를 새로 만들 때만 다시 잡는다.
+- 시작 순서(`MacroRuntime.start`): 일지·도착 표시 복구 → 스냅샷 → 계획 공개(`publish`)와 동시에 "준비됨" → 알람·서비스 적용 → 대기 중이던 부팅 처리. 전에는 "준비됨"이 먼저여서 알람 수신기가 빈 계획을 보고 돌아갔고, 되살아난 서비스가 빈 계획을 보고 스스로 내려갔다. 서비스도 `awaitReady` 뒤에 계획을 읽는다. 매크로 폴더를 읽지 못한 시작(`listingRead=false`)에서는 알람과 서비스를 건드리지 않는다(빈 목록으로 보여 일정이 지워지는 것을 막는다).
+- 알람 말고 다른 트리거(배터리, 전원, 부팅, 인텐트)도 같은 장부를 쓴다(`fire`): 발동 id와 도착 표시를 먼저 쓰고 제출한다. 큐가 가득 차면 "버려짐" 기록을 같은 발동 id로 남긴다.
+
+**일지와 큐(`RunPipeline`)**
+
+- `RUNNING` 일지 쓰기가 실패하면 액션을 실행하지 않고 "시작하지 못함"을 기록한다. 일지는 최종 기록이 저장된 뒤에만 지운다(열 수 없는 매크로의 "시작하지 못함" 저장이 실패해도 일지를 남긴다). 기록도 일지도 쓸 수 없으면 시스템 알림 "실행 기록을 저장하지 못했어요"를 올린다(`Notices.runRecordLost`, 알림 권한이 없으면 올릴 수 없다).
+- 매크로마다 큐 하나와 소비자 하나(`MacroQueue`)를 둬 제출 순서대로 실행한다. 상한 10(진행 중 + 대기)은 같다. 삭제하면(`forget`) 큐를 버리고 대기 중인 작업은 실행하지 않으며(일지도 지움) 진행 중인 작업은 기록 없이 끝난다. 같은 id로 다시 만들면 새 큐는 옛 소비자가 끝날 때까지 기다리고, 옛 작업은 새 큐의 개수를 건드리지 않는다.
+- 실행 파이프라인의 코루틴에 `CoroutineExceptionHandler`를 두고(`MacroRuntime.scope`), 소비자는 작업마다 `Throwable`(취소 제외)을 잡아 그 실행의 실패 기록으로 남긴다(`run_failed_unexpected`).
+- 실행 중에는 부분 `WakeLock`을 쥔다(`CountedWake`, 제출 때 잡고 끝나거나 버려질 때 놓음, 한 번 잡을 때 30분 제한). 화면이 꺼진 기기에서 `wait` 중에 CPU가 잠들지 않게 하려는 것이다. 권한 `WAKE_LOCK`(일반 권한, 자동 허용)을 추가했다. 30분보다 긴 실행은 잠금이 풀린다(알려진 한계).
+
+**서비스**
+
+- 실행이 하나라도 진행 중이거나 대기 중이면 계획과 무관하게 서비스를 요청한다(`TriggerRuntime.updateService`: `plan.needsService || active > 0`). `boot.completed`만 쓰는 매크로도 실행하는 동안 서비스가 프로세스를 붙잡는다. 부팅 수신기는 `fireBootIfPending`의 제출이 일지에 오를 때까지(최대 9초) 방송을 끝내지 않는다.
+- 상태는 사실만 말한다(`ServiceStatus.running`, 관찰 가능한 `StateFlow`). 포그라운드 승격과 수신기 등록이 끝난 뒤 참이 되고 내려가거나 거부되면 거짓이다. 시작 요청이 거부되거나(`startForegroundService`가 던짐) `startForeground`가 거부되면 예외를 삼키지 않고 상태는 멈춤으로 두고 일반 알림 "백그라운드 대기를 시작하지 못했어요. 앱을 열어 주세요"를 한 번 올린다(`ServiceSupervisor.rejected`). 상태 흐름이 바뀌면 상태 점검을 다시 계산하므로 전에 쓰던 1.5초 지연이 없다. 서비스의 코루틴은 서비스 소유 범위에서 돌고 `onDestroy`에서 취소된다.
+- 시각·시간대 변경은 서비스가 내려가 있어도 받는다. 공식 문서(developer.android.com/develop/background-work/background-tasks/broadcasts/broadcast-exceptions)의 암시적 방송 예외 목록에 `android.intent.action.TIME_SET`(= `ACTION_TIME_CHANGED`)과 `ACTION_TIMEZONE_CHANGED`가 있어 매니페스트 수신기(`BootReceiver`)에 넣었다. 서비스 안의 시계 수신기는 없앴다(이중 처리 방지). 같은 문서에서 `ACTION_BOOT_COMPLETED`도 예외이고, `ACTION_MY_PACKAGE_REPLACED`는 이 앱에만 보내는 방송이다. 시계 변경이 오면 일정을 다시 계산하고 알람을 다시 건다.
+- `BOOT_COMPLETED`가 실제 부팅인지: Android 15·16에서 강제 종료된 앱을 다시 열 때도 방송이 오는 것이 Google 이슈 트래커(issuetracker.google.com/issues/425569862)에 보고돼 있다. 공식 판별 방법은 확인하지 못했다. `Settings.Global.BOOT_COUNT`(API 24)가 지난번과 다를 때만 실제 부팅으로 본다(`FiringLedger.beginBoot`). 부팅이면 "대기 중인 부팅"을 디스크에 먼저 적고(계획이 있기 전에), 계획이 공개된 뒤 `boot.completed`를 발동한다. 발동 id가 `boot-<카운터>-<매크로 id>-<위치>`로 고정이라 중간에 죽어 다시 해도 두 번 실행하지 않는다. 앱을 처음 시작할 때 카운터를 기억해 두므로(`rememberBootIfUnknown`) 앱을 한 번도 안 연 채 맞은 첫 부팅은 놓칠 수 있다. 그 밖의 방송(교체, 시계, 권한 변경)은 일정 복구만 한다.
+
+**`intent.received` (자동 보안 검토 지적)**
+
+- 수신기를 `registerReceiver(..., broadcastPermission = "android.permission.DUMP", ...)`로 등록한다. 발신자가 이 권한을 갖지 않으면 시스템이 방송을 전달하지 않는다. 확인한 근거: AOSP `packages/Shell/AndroidManifest.xml`에 `<uses-permission android:name="android.permission.DUMP" />`가 있고(셸 uid가 가짐), `core/res/AndroidManifest.xml`은 `DUMP`의 `protectionLevel`을 `signature|privileged|development`로 선언한다(일반 앱은 못 얻음). AndroidX `ProfileInstallReceiver`도 같은 이유로 `android:permission="android.permission.DUMP"`를 쓴다(병합된 매니페스트에서 확인). 이 방식은 권한 인자를 받는 `registerReceiver`가 API 1부터 있어 minSdk 26 전체에서 동작하므로 끈 API 수준은 없다.
+- 발신자 uid 확인: `BroadcastReceiver.getSentFromUid()`는 API 34에서 추가됐고(developer.android.com/reference/android/content/BroadcastReceiver), AOSP 구현은 발신자가 신원 공유를 켜지 않았으면 `Process.INVALID_UID`(-1)를 돌려준다. `adb shell am broadcast`는 공유하지 않으므로 -1이다. 그래서 API 34 이상에서 uid가 -1이 아닌데 셸(2000)이나 루트(0)가 아니면 거부하고, -1이면 권한 검사만 믿는다.
+- 남는 위험: `development` 보호 수준은 `adb shell pm grant`로 어떤 앱에도 줄 수 있다. 즉 기기 소유자가 adb로 일부러 권한을 주지 않는 한 다른 앱은 방송을 보낼 수 없지만, 그렇게 한 앱은 보낼 수 있다. 루트 권한 앱도 보낼 수 있다. 액션 문자열은 여전히 비밀이 아니므로 위험한 동작은 이 트리거 매크로에 넣지 않는 것이 안전하다. 이 동작은 실기기에서 확인하지 않았다.
+- 설정 스위치는 발동 시점에도 다시 읽는다(수신기 해제가 비동기라 끈 직후 한 번 통과할 수 있었다). 분당 6회 한도는 매크로 단위이고(`RateLimiter` 키가 매크로 id), 한 방송은 한 매크로를 한 번만 발동하며(트리거가 셋이어도 한 번), 시간은 `SystemClock.elapsedRealtime()`으로 잰다. 한도를 넘으면 창마다 한 번만 "버려짐"을 남기는 것은 그대로다(넘친 방송은 발동으로 세지 않는다).
+
+**그 밖에**
+
+- 서머타임으로 없는 시각(뉴욕 02:30)은 정책대로 "처음으로 유효한 시각"(03:00)에 실행된다(`TriggerTime.nextAt`이 전환 시각을 쓴다. 이전 구현과 테스트는 03:30이었다). 테스트를 03:00으로 고쳤다. 틀린 값을 단언하던 테스트를 바로잡은 것이다.
+- `AppManifestTest`는 소스 매니페스트만 본다. 병합 결과(라이브러리가 더하는 권한·구성요소, `uses-permission-sdk-23`)는 Gradle 검증 태스크 `verifyMergedManifest<Variant>`(`app/build.gradle.kts`)가 `play`·`full` 디버그 변형의 병합 매니페스트를 읽어 허용 목록과 비교한다. 이 태스크는 `test<Variant>UnitTest`의 선행 태스크라 `tools/gate.sh`가 부르는 `:app:testPlayDebugUnitTest`에 걸린다. 허용 목록의 라이브러리 구성요소: `androidx.startup.InitializationProvider`(내보내지 않음), `androidx.profileinstaller.ProfileInstallReceiver`(내보냄, `android.permission.DUMP`로 보호), 그리고 androidx.core가 더하는 `<applicationId>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`(앱 전용 서명 권한). 내보낸 구성요소가 허용 목록의 보호 수단을 갖지 않으면 빌드가 실패한다.
+- 매크로 목록의 "열 수 없는 파일" 카드의 문법 오류 문구가 `editorIssueMessage`를 거친다(`brokenDetailMessage`: 줄 번호 접두를 떼고 번역하고 붙인다).
+
+**테스트**
+
+- 조립 부분을 JVM에서 시험하려고 `MacroRuntime`의 판단을 Android 클래스가 없는 `TriggerRuntime`으로 옮기고 알람(`AlarmPort`), 시계(`Clock`), 서비스(`ServicePort`, `ServiceSupervisor`), 알림(`Notices`), 잠금(`WakePort`), 방송 완료(콜백)를 인터페이스로 받게 했다. `TriggerRuntimeTest`가 가짜로 갈아 끼워 "프로세스 재시작"(같은 디렉터리에 새 `Process`)을 시험한다. Robolectric은 쓰지 않았다.
+- 고친 기존 테스트: `dryRunsAreNotJournaled`는 실행을 막아 둔 동안 일지를 확인한다(드라이런은 액션 핸들러를 부르지 않아 엔진 시작 직전에서 막는다). `forgettingAMacroClearsItsJournalAndItsQueue`는 진행 중 1개와 대기 중 2개를 실제로 넣고 일지가 비는 것, 대기 중인 것이 실행되지 않는 것을 확인한다. 이전 `aSavedTimeBehindAfterARestartIsAMissedRun`은 재부팅 기준 판정 함수를 시험했는데 그 함수가 없어졌으므로 허용 지연 판정 시험(`anAlarmIsLostOnlyAfterItsGraceAndTheGraceDependsOnExactness`)으로 바꿨다.
+- 한계: 새 시나리오 테스트가 "고치기 전 구조에서 실패한다"는 것은 코드로 확인하지 않았다(고치기 전 구조에는 시험이 쓰는 인터페이스가 없어 컴파일되지 않는다). 시나리오 각각이 무엇을 막는지는 테스트 이름과 주석에 적었다.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 2차 리뷰 반영
+
+병합 차단은 없었다. 지적은 "한 발동에 기록이 둘이 되는 경로" 2건과 참고 사항이었다. 발동 장부 설계(발동 id마다 결과 기록이 정확히 하나)는 그대로 두고 세 겹으로 막았다.
+
+**발동의 정의.** 발동 id를 받은 것만 발동이다. 분당 한도를 넘어 거부된 `intent.received` 방송(`RateLimiter`가 `REFUSED`로 막은 것)은 발동 id를 받기 전에 걸러지므로 "발동마다 기록 하나" 원칙의 바깥이다(창마다 한 번 남기는 "버려짐" 기록은 한도 안내용이지 발동의 기록이 아니다). 삭제된 매크로의 도착 표시도 바깥이다: 기록을 남길 매크로가 없어 표시만 치운다. 이유: 홍수가 기록 보관(매크로당 200건)을 밀어내지 않게 하고, 없는 매크로에 기록을 만들지 않으려는 것이다.
+
+**한 발동에 기록이 둘이 되는 경로 (1, 2)**
+
+- (가) 저장소가 마지막 방어선. `RunStore.saveIfAbsent`(`JsonRunStore`는 객체 동기화 안에서 "이 실행 id의 기록이 없을 때만 저장")가 `SAVED`/`ALREADY_EXISTED`를 돌려준다. 파일 이름에 시작 시각과 상태가 들어가 같은 id도 다른 파일 이름이 될 수 있으므로 존재 판단은 이름 전체가 아니라 id로 한다. 파일 수준에서는 `atomicCreate`(완성된 임시 파일의 하드링크 = 덮어쓰지 않는 한 단계, 링크를 지원하지 않는 파일 시스템에서는 존재 확인 후 이동)가 이미 있는 파일을 덮어쓰지 않는다. `recordSystem`, 실행 결과 기록(`persist`), 중단 복구(`recoverInterrupted`)가 모두 이 연산을 거친다. 이미 기록이 있는 발동의 실행 결과를 쓰려는 경우는 결과를 버리고 경고 로그만 남기며 일지 항목과 도착 표시는 정리한다(기록 둘보다 기록 하나가 원칙이고, 먼저 쓰인 기록이 사용자가 본 사실이다. 이 경로는 (나)가 있어 정상적으로는 가지 않는다).
+- (나) 실행 전 확인. `RunPipeline.runOne`이 `RUNNING` 일지를 쓰기 전에 그 발동 id의 기록이 있는지 본다. 있으면 액션을 실행하지 않고 일지와 도착 표시만 정리한다. (가)만 있으면 "시작하지 못함"이라 기록된 발동이 실제로 실행되는 모순이 남기 때문이다.
+- (다) 원인 제거. `claimOverdue`와 `commitAlarm`이 `inFlight`에 넣는 것을 `ledger.arrive` 앞으로 옮겼고(`add`가 확인과 한 단계), 시작 대조(`reconcileArrivals`)도 표시를 확정하기 전에 `inFlight.add`로 id를 가져온다. 이전에는 표시를 쓴 뒤 `inFlight`에 넣기 전의 틈에 대조가 표시를 읽어 "도착만"으로 확정했다. `settleMark`는 확정하는 표시의 발동 id가 지금 슬롯의 발동 id이면 슬롯도 다음으로 넘기고 알람을 건다(확정된 발동으로 알람을 다시 걸지 않음). 이미 이 프로세스가 맡은 발동 id의 알람이 오면 무시한다.
+- 시험: `aProcessKilledBetweenTheArrivalMarkAndTheSlotLeavesOneNotStartedRecordAndNoRun`(표시만 있고 슬롯은 옛 상태인 디스크에서 새 프로세스를 시작하고 같은 발동 id의 알람을 전달해 기록 하나이고 액션이 실행되지 않음; 슬롯 넘기기를 빼면 실패함을 확인했다), `aStartThatReadsTheMarkBetweenTheMarkAndTheInFlightNoteOfAnAlarmLeavesTheAlarmAlone`과 `aStartThatReadsTheMarkOfAnOverdueClaimLeavesItToTheClaim`(`FiringLedger`의 시험용 틈새 `afterMarkWritten`으로 표시가 쓰인 직후 대조를 끼워 넣음), `twoThreadsRecordingTheSameFiringMakeOneFile`/`twoThreadsSavingTheSameRunIdMakeOneFileEachTime`(두 스레드, 100회), `saveIfAbsentNeverMakesASecondRecordForTheSameRunId`, `atomicCreateDoesNotReplaceAnExistingFile`, `aFiringThatAlreadyHasARecordIsNotRunAndItsJournalEntryGoes`, `aResultForAFiringThatGotARecordMeanwhileIsDroppedAndNeverMakesASecondFile`.
+
+**그 밖에 (3~9)**
+
+- 3 서비스 종료 경합. `ServiceStopGate.shouldStop`: 필요 없다고 보면 서비스 상태를 먼저 "꺼짐"으로 내린 뒤 한 번 더 확인한다. 그 사이에 제출된 실행은 (a) 상태를 내리기 전에 제출되어 두 번째 확인에 보이거나, (b) 상태가 꺼진 것을 보고 갱신이 아니라 시작을 요청한다(`ServiceSupervisor.update`). 제출은 활성 수를 올린 뒤 상태를 읽으므로 둘 중 하나다. 시험: `aServiceThatSeesNoNeedTurnsItsStatusOffThenLooksAgainAndStaysWhenARunCameIn`.
+- 4 디스크 가득. `applyPlan`이 `updateSlots`의 `IOException`을 잡아 로그, `scheduleSaveFailed` 표시, 알림 권한이 있으면 알림 한 번(`Notices.scheduleSaveFailed`, 실패가 이어지는 동안 반복하지 않음)을 하고 보류된 부팅 발동·놓친 알람 기록·서비스 갱신을 계속한다. 상태 점검에 `SCHEDULE_SAVE_FAILED`("일정을 저장하지 못했어요"). 다음에 저장이 되면 해제. 시험: `aFullDiskDuringTheScheduleWriteDoesNotStopTheRestOfTheStartAndIsToldOnce`, `aScheduleThatCouldNotBeSavedAndDamagedLedgerFilesAreAttention`.
+- 5 망가진 장부 파일. 읽지 못하는 도착 표시는 대조 때 지우고(`discardUnreadableMarks`) 로그와 장부 상태(`state.json`의 손상 횟수·시각)에 남긴다. 일정 파일이 망가졌으면 `schedule.broken.json`으로 치워 두고(복사본 하나) 같은 방식으로 센다. 어느 매크로의 발동이었는지 알 수 없으므로 기록은 만들지 못하고, 시스템 알림(`Notices.ledgerDamaged`, 새 손상마다 한 번)과 상태 점검 `LEDGER_DAMAGE`(최근 24시간 개수)로 알린다. 일정은 계획으로 다시 만든다. 이미 걸려 있던 알람이 옛 발동 id로 오면 "시작하지 못함"으로 기록된다. 시험: `anUnreadableMarkIsRemovedAndCountedAndTheUserIsToldOnce`, `aBrokenScheduleFileIsPutAsideCountedAndTheSlotsAreMadeAgain`. 안 한 것: `state.json`이 망가진 경우는 전과 같이 비운 것으로 읽는다(부팅 대기 표시를 잃을 수 있음).
+- 6 끈 매크로의 "놓침". 예정 시각이 끄기 전이었는지 후였는지는 알 수 없다(끈 시각을 어디에도 적지 않는다). 그래서 계획에 없는(끄거나 지운) 매크로의 슬롯은 `claimOverdue`가 놓침으로 확정하지 않고 기록 없이 치운다. 이유: 끈 매크로에 "놓침"이 남는 것이 켠 채 놓친 것을 기록하지 않는 것보다 사용자에게 더 틀린 말이다. 놓친 것으로 보일 때만 놓침이다. 시험: `aMacroTurnedOffBeforeItsAlarmWasOverdueLeavesNoMissedRecord`. 알려진 한계: 켜 둔 채 놓친 뒤 앱이 아직 모르는 사이에 끄면 그 놓침은 기록되지 않는다.
+- 7 `WakeLock`. 엔진은 `wait`의 길이도 한 실행의 시간도 제한하지 않는다(단계 수만 10만으로 제한). 그래서 시간으로 맞는 상한이 없다. `CountedWake`가 10분씩 잡고 5분마다 갱신하며(데몬 타이머), 끊김 없는 한 번의 보유가 6시간을 넘으면 갱신을 멈추고 경고를 남긴다(잠금은 스스로 풀린다). 멈춘 실행이 CPU를 영원히 붙잡지 않게 하는 상한이다. `forget()`과 `submit()` 사이의 짝 어긋남은 `submit`이 `wake.acquire()`를 큐 잠금 안에서 하게 해 없앴다(이전에는 받아들여진 뒤 잠금 밖에서 잡아서 그 사이의 `forget`이 먼저 놓으면 잠금이 영원히 남았다). 시험: `countedWakeRenewsWhileHeldAndStopsRenewingAfterTheCeiling`, `countedWakeDoesNotRenewAfterTheLastHolderLetGo`, `submittingAndForgettingAtTheSameTimeKeepsTheWakeLockPaired`.
+- 8 병합 매니페스트 검사. `verifyMergedManifest<Variant>`를 `playRelease`/`fullRelease`까지 등록했다. 릴리스의 병합 매니페스트는 서명 없이 만들어지므로 조립이 필요 없다. 게이트가 부르는 `test{Play,Full}DebugUnitTest`가 네 변형의 검사 모두에 의존한다. 빌드 시간은 검사 태스크가 매니페스트 병합까지만 돈다. 검사 추가로 늘어난 빌드 시간은 재지 않았다(변경 전 기준 시간이 없다).
+- 9 `retired` 누수. 옛 소비자가 끝나면(`invokeOnCompletion`) 스스로 맵에서 빠진다. 시험: `aRetiredConsumerLeavesTheMapWhenItEnds`.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 3차 리뷰 반영
+
+쓰기가 모두 성공하는 경우는 8개 시점 모두 기록 하나로 확인됐고, 남은 것은 쓰기가 실패하거나 삭제·정리와 겹치는 경로였다. 원칙은 그대로다: 발동 id마다 결과 기록이 정확히 하나이고, 기록은 실제 일어난 일과 맞아야 한다.
+
+**차단 1~5**
+
+1. 복구 순서. 일지 항목이 남은 발동 id(`RUNNING`이어서 "중단됨" 기록을 저장하지 못한 것)는 `recoverStale`이 `inFlight`에 잡고 슬롯만 다음으로 넘긴 뒤 도착 표시 대조에서 건드리지 않는다. 표시는 일지 쪽 기록이 확정되어 `onSettled`가 부를 때만 지워진다. 다음 시작이 일지를 먼저 처리한다. 시험: `aJournalEntryWhoseInterruptedRecordCouldNotBeSavedKeepsItsArrivalMarkFromBeingSettledAsNotStarted`(저장 실패를 가짜 저장소 `FlakyRunStore`로 주입).
+2. 타이머 발동의 쓰기 순서.
+   - 도착 표시를 쓰지 못하면 슬롯을 넘기지 않고 실행하지 않는다(티켓 없음). 같은 발동 id로 60초 뒤 알람을 한 번 더 걸어 다시 시도한다(디스크가 돌아오면 그 알람이 정상 도착으로 실행된다). 이유: 표시 없이 실행하면 슬롯이 아직 그 발동을 기다리는 채로 `QUEUED` 전에 죽을 때 기록이 0개가 된다. 실행하지 않는 쪽이 가장 방어적이고 "놓침" 기록이 사실과 맞다(실제로 실행되지 않았다). 표시는 있는데 슬롯 쓰기만 실패하면 발동은 실행하고(재시작이 표시를 확정하고 슬롯을 넘긴다), 다음 알람은 걸지 않는다(디스크가 모르는 발동 id로 알람을 걸지 않기 위해). 두 경우 모두 일정 저장 실패 표시와 알림이 나온다. 다음 알람은 다음 앱 시작의 `applyPlan`이 다시 만든다(한계).
+   - 알람을 거는 모든 경로(`applyPlan`의 새 슬롯·시각 변경·종류 변경·`rearm`·취소, `commitAlarm`, `claimOverdue`, `moveSlotPast`)가 슬롯이 디스크에 쓰인 뒤에만 알람을 걸거나 취소한다. `applyPlan`은 슬롯 변경 중에는 걸 알람과 취소할 알람을 모아 두었다가 `updateSlots`가 끝난 뒤 처리한다. 쓰기가 실패하면 모아 둔 알람은 걸지 않는다(이미 걸려 있던 알람이 그대로 남는다). 시험: `anArrivalMarkThatCannotBeWrittenKeepsTheSlotRunsNothingAndSetsARetry`, `aSlotThatCannotBeWrittenAfterTheMarkSetsNoAlarmForAnIdTheDiskDoesNotKnow`, `anAlarmIsSetOnlyAfterItsSlotIsOnDisk`.
+3. 삭제와 실행 시작. 실행은 "매크로를 읽은 뒤, 시작 전이 한 단계(`claimStart`)"에서 큐의 삭제 표시(`forgotten`)와 같은 잠금 안에서 판정한다. 삭제 표시가 있으면 액션도 기록도 없이 일지 항목과 도착 표시만 정리한다(`dropUnstarted`). 소비자가 이미 큐에서 꺼낸 요청도 이 판정을 지나므로 다시 만든 매크로를 대상으로 실행되지 않는다(요청이 자신이 제출된 큐 = 매크로 세대를 기억하는 셈이다). `forget`은 대기 중 요청의 일지 항목만 지우고 `journal.deleteMacro`를 부르지 않는다. 충돌 지점의 결정: "삭제된 매크로의 발동은 기록 없이 정리"와 "일지 없이 효과 없음, 결과 확정 전에는 일지 유지"가 부딪히면, 액션이 이미 시작됐으면 일지를 유지한다. 그 실행은 기록 없이 끝나고(`persist`가 저장을 건너뜀) 그때 일지를 지운다. 도중에 프로세스가 죽으면 다음 시작이 "매크로가 없다"고 보고 항목만 지운다. 기존 테스트 `forgettingAMacroClearsItsJournalAndItsQueue`의 기대값을 이에 맞춰 "삭제 직후 일지에 진행 중 실행의 `RUNNING` 항목 하나만 남는다"로 바꿨다(대기 중 둘의 항목은 지워진다는 기존 확인은 그대로다). 시험: `aRequestTheConsumerAlreadyHoldsIsDroppedByTheDeletionAndNeverRunsAgainstTheNewMacro`, `aRunWhoseActionStartedKeepsItsJournalEntryThroughTheDeletionUntilItsResultIsSettled`.
+4. 저장 직후 정리. 저장한 그 호출은 방금 쓴 기록을 보관 한도 정리에서 제외한다(`prune(keep)`). 한도(매크로당 최신 200건)는 이력 정책이다: 발동이 확정되면 도착 표시와 일지가 지워지고 알람은 한 번 울린 뒤 사라지므로 그 발동 id가 다시 올 길은 "200건 이상 뒤에 늦게 도착하는 옛 알람"뿐이고(실제로는 일어나지 않는다), 그 경우 중복 방지가 보관 범위 밖으로 풀려도 기록은 새로 생길 뿐 실행되지는 않는다(`current=false`이면 "시작하지 못함"). 고정 id인 부팅 발동은 대기 표시가 흔적을 확인한 뒤에만 지워지므로 다시 오지 않는다. 그래서 확정 사실을 한도 정리와 무관하게 유지하는 별도 장치는 두지 않았다. 시험: `aRecordSavedOlderThanTheNewestTwoHundredStaysAfterItsOwnSave`.
+5. 목록을 읽지 못하면 닫힌 쪽으로. `has`/`saveIfAbsent`의 존재 확인은 폴더가 있는데 목록이 `null`이면 `IOException`을 던진다("모름"을 "없음"으로 읽지 않는다). 실행 전 확인은 모르면 실행하지 않고 일지 항목과 도착 표시를 남긴다(다음 시작이 처리). 부팅 발동의 "이미 있음" 확인도 같은 규칙이고 모르면 부팅 대기를 지우지 않는다. 시험: `aFolderThatCannotBeListedFailsTheCheckAndTheSaveInsteadOfLookingEmpty`, `aFiringWhoseRecordFolderCannotBeListedDoesNotRunAndKeepsItsJournalEntry`.
+
+**고쳐야 함**
+
+6. id 기준 확정. 매크로 기록 폴더마다 프로세스 전역 잠금(`processLock`, 정규 경로 기준)을 `saveIfAbsent`가 잡아 저장소 객체가 둘이어도 확인과 생성이 한 단계다. "이미 있음"은 읽을 수 있는 기록 파일(이름의 id가 같고 내용이 파싱됨)일 때만 인정한다. 이름이 같은 읽을 수 없는 파일이 있으면(크래시로 반만 쓴 파일) 지우고 다시 만들고, 이름 자리가 폴더이면 `IOException`으로 저장을 실패시켜 일지가 남아 다시 시도되게 한다. 링크를 지원하지 않는 파일 시스템의 대체 경로는 존재 확인 + `ATOMIC_MOVE`에서 `CREATE_NEW` 배타 생성으로 바꿨다(덮어쓰지 않는다. 쓰는 도중 죽으면 반만 쓴 파일이 남지만 위 규칙이 처리한다). 파일 이름 체계는 바꾸지 않았다. 시험: `twoStoreObjectsOnTheSameFolderStillMakeOneRecord`, `aNameTakenByAFolderFailsTheSaveAndAHalfWrittenFileIsReplaced`, `theCreateWithoutALinkNeverReplacesAndOldTemporariesGoAtStart`.
+7. 낡은 실행 수. 파이프라인이 값을 밀어 넣지 않고 `updateService`가 잠금 안에서 현재 값(`pipeline.activeRuns()`)을 읽어 감독자에게 준다. 늦게 도착한 "0"은 새 제출을 지우지 못한다. 시험: `aStaleZeroFromAFinishedRunCannotTakeTheServiceDownUnderANewRun`.
+8. 갱신 타이머. 타이머 작업의 예외를 잡고(스레드가 죽지 않게), 스레드가 이미 죽었으면 새 타이머로 바꾼다. `CountedWake`는 갱신 등록·잠금 잡기·갱신·놓기의 예외를 로그만 남기고 삼켜 제출이 깨지지 않고 큐 개수가 새지 않는다. 시험: `aRenewalThatCannotBeSetOrFailsDoesNotBreakTheRunThatAsksForTheLock`, `theTimerRenewerKeepsWorkingAfterATaskThrew`.
+9. 부팅 대기 표시. 제출 합류(`recorded.join`, 일지 `QUEUED` 확정) 뒤에, 모든 부팅 발동이 흔적(도착 표시, 일지 항목, 기록)을 남겼을 때만 지운다. 확인하지 못하면 표시를 남기고 다음 시작이 다시 본다. 같은 발동 id가 고정이라 흔적이 있는 것은 다시 만들지 않는다. 이전에는 합류 전에 지워서 표시와 일지가 모두 실패하면 부팅 발동이 사라질 수 있었다. 시험: `aBootStaysPendingUntilTheJournalHasItsRunsAndTheStartIsHeldOpenForIt`, `aBootWhoseFiringLeftNoTraceStaysPendingAndIsMadeAgainWithoutDoubling`.
+10. 시작 시 고아 임시 파일. 기록·일지·장부 폴더의 `.<이름>.<무작위>.tmp` 중 1분이 지난 것을 지운다(`removeStaleTemporaries`; 이 프로세스가 쓰는 중인 파일은 건드리지 않는다). 읽을 수 없는 매크로 파일의 슬롯: 사용자가 끈 것이 아니므로 기록 없이 치우지 않는다. `unreadableIds`(`MacroRuntime`이 스냅샷의 `broken`에서 줌)에 있는 매크로의 슬롯과 알람은 `applyPlan`이 남겨 두고, 예정 시각이 지났으면 "놓침"으로 확정한다. 이유: 일시적 읽기 실패로 켜진 매크로의 지난 발동이 조용히 사라지면 안 된다. 시험: `aMacroFileThatCannotBeReadKeepsItsAlarmAndItsOverdueFiringIsMissedNotDropped`. 알려진 한계: 읽을 수 없는 파일의 매크로를 사용자가 끈 것이었다면 놓침이 남는다(파일을 읽지 못하므로 구분할 수 없다).
+
+**시험 보강**
+
+- 거짓 통과 2건: 부팅 시험은 일지 확정을 막아 둔 동안 방송이 끝나지 않고 대기 표시가 남아 있음을 단언한다. 지난 발동 경합 시험은 표시가 쓰인 직후 시작 대조를 끼워 넣고 그 사이 표시가 그대로 있고 기록이 없음을 단언한다(`inFlight` 추가를 표시 뒤로 옮기면 실패).
+- 충돌 시나리오(`crashScenario`)는 기록 개수에 더해 종류와 메시지를 단언한다(시작하지 못함 "arrived only", 중단됨 "interrupted before start"/"interrupted while running", 정상).
+- 각 새 시험은 수정을 임시로 되돌려(변이) 실패하는 것을 확인했다. 확인하지 못한 것은 보고서에 적었다.
+
+### M3a 4차 리뷰 반영
+
+네 번째 연속으로 같은 종류(읽지 못함이나 쓰지 못함을 "없음"이나 "끝남"으로 취급)가 나와서 지적된 곳만 고치지 않고 종류 전체를 한 규칙으로 닫았다.
+
+**규칙: 모르면 실행하지 않고, 확정하지 않고, 지우지 않는다.** 기록 파일, 요약 파일, 일지 항목, 도착 표시, 일정(슬롯), `state.json`을 읽는 경로는 결과를 셋으로 가른다: 있음(끝까지 읽었고 올바름), 없음(없다는 것을 확인), 모름(입출력 오류, 권한, 읽다가 실패). 끝까지 읽었는데 형식이 틀렸다고 증명된 파일만 손상이므로 치우거나 교체할 수 있다. 모름이면 그 발동은 실행하지 않고, 결과 기록을 쓰지 않고, 표시·일지·슬롯·대기 표시를 지우거나 넘기지 않고, 사용자에게 한 번 알리고(`Notices.ledgerUnreadable`, 상태 점검 `LEDGER_UNREADABLE`), 다음 시작에서 다시 본다. 구현: 읽기 실패는 `IOException`(장부는 `LedgerReadException`)으로 올라오고, 손상(`JSONException` 등)은 따로 센다. `File.exists()`/`isFile`은 "모름"을 "없음"으로 돌려주므로 결정에 쓰는 곳은 `Files.notExists`/`deleteIfExists`로 바꿨다. 읽기 호출 전수와 처리는 최종 보고의 표에 있다.
+
+- 기록 파일: 목록은 읽히는데 파일을 못 읽으면 `has`/`saveIfAbsent`가 `IOException`(같은 id의 두 번째 파일을 만들지 않음). 화면용 목록(`read`, `summaryFor`)만 못 읽은 항목을 건너뛴다. 결정에 쓰는 경로는 `readStrict`.
+- 일지: `RunJournal.scan()`이 항목(유효), `corrupt`(끝까지 읽었고 항목이 아님), `unreadable`(읽기 실패)을 가른다. 폴더 목록 실패는 전체가 "모름"이라 시작 대조를 모두 미룬다. 읽지 못한 항목의 id와 남아 있는 항목의 id는 붙들고(`inFlight`) 슬롯만 넘긴다. 손상이 증명된 일지는 도착 표시가 있으면 "중단됨, 실행됐을 수 있음" 기록으로 확정하고 손상 건수로 센다.
+- 도착 표시: `scanMarks()`가 같은 3분류. 읽지 못한 표시는 치우지 않고 그 발동을 붙든다. 이전에는 모든 예외가 손상으로 취급돼 지워졌다. 손상이 증명된 것만 지운다(`discardCorruptMarks`).
+- 일정과 `state.json`: 읽기 실패는 "모름"(옮기거나 덮어쓰지 않음), 끝까지 읽었는데 틀린 것만 `*.broken.json`으로 치우고 손상으로 센다. 일정을 볼 수 없으면 알람 도착은 실행하지 않고 같은 발동으로 60초 뒤 다시 시도하며, 놓침 판정도 하지 않는다. 대기 부팅 여부를 알 수 없으면 아무것도 실행하거나 지우지 않는다. 한계: 상태를 읽지 못하는 동안 온 `BOOT_COMPLETED`는 실제 부팅인지 알 수 없어 처리하지 않는다(그 부팅의 `boot.completed` 매크로가 실행되지 않고 사용자에게 알린다. 되풀이 실행보다 낫다고 봤다).
+- 도착 표시를 확정할 때 슬롯을 못 넘기면(읽기·쓰기 실패) 확정하지 않는다. 확정하고 슬롯이 그대로면 알람이 다시 걸려 "시작하지 못함" 기록 뒤에 실행된다.
+- 부팅 증거는 디스크(표시, 일지, 기록)만이다. 메모리(`inFlight`)는 증거가 아니다. 이전에는 모든 쓰기가 실패한 첫 시도의 `inFlight`를 같은 프로세스의 재시도가 믿고 실행 0회·기록 0개로 대기를 지웠다. 증거가 모름이면 대기를 남긴다.
+
+**개별 수정**
+
+- 요약 쓰기 실패가 완성된 기록을 지우던 것: 전체 기록이 확정되면 그것이 결과다. 요약이 실패해도 기록은 남기고(`writeSummary`), 요약이 없으면 시작 시 재구성과 목록을 읽을 때(`summaryFor`) 다시 만든다.
+- 보관 한도(200건)와 복구 원천: 지난번 결론("확정된 id는 다시 올 수 없으니 이력 정책")은 복구 원천이 남아 있는 동안은 틀렸다(예: `finishBoot` 쓰기가 실패해 부팅 대기가 남은 채 기록이 한도로 지워지면 재시작이 같은 id를 다시 실행). 이제 도착 표시, 일지 항목(읽지 못한 것과 손상된 것 포함), 슬롯의 현재 발동 id, 대기 중인 부팅(`boot-<카운터>-*`)이 부를 수 있는 id의 기록은 정리하지 않는다(`RecoverySources`가 정리 때마다 스냅샷을 줌). 원천을 읽지 못하면 그때는 정리를 미룬다. 일반 `save`도 방금 쓴 기록은 정리하지 않는다.
+- 알람 걸기: 슬롯 변경과 알람 걸기·취소를 한 잠금(`commitLock`) 안에서 하고, 걸기 직전에 디스크의 그 키의 현재 슬롯이 같은 발동 id인지 확인한다(다르면 걸지 않음). 취소도 슬롯이 디스크에서 사라진 것을 확인한 뒤에만 한다. 일정을 읽을 수 없으면 걸지 않는다.
+- 링크가 없는 대체 경로의 쓰기: 버퍼가 빌 때까지 쓰고 `force`한 뒤에 성공으로 돌려준다.
+
+**유지하는 결정**
+
+- 실행 중에 지운 매크로의 실행은 결과 기록을 남기지 않는다. 리뷰어는 이것을 규칙 위반으로 봤지만 "매크로를 지우면 그 매크로의 실행 기록도 지운다"(M2b)가 우선이다: 지운 매크로의 기록 폴더는 없어야 하고 홈에 지운 매크로의 실행이 보이면 안 된다. "발동마다 기록 하나"는 살아 있는 매크로에 대한 규칙이며, 사용자가 매크로를 지우면 그 매크로의 발동은 기록과 함께 사라진다. 일지는 실행이 끝나거나 다음 시작 때 기록 없이 정리한다. 설계서 7절에 "장애 범위"로 적었고 `RunPipeline.forget`에 주석을 달았다.
+
+**한계(그대로)**: 전원이 끊긴 직후 마지막 쓰기의 보존(디렉터리 `fsync` 없음), 사용자가 지운 매크로의 기록, 한도를 넘긴 오래된 이력. 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 5차 리뷰 반영: 장부를 파일 하나로
+
+**왜 구조를 바꿨나.** 1차부터 4차까지 매번 새 차단이 나온 원인은 개별 버그가 아니라 구조였다. 발동의 상태가 파일 다섯 종류(도착 표시 `arrived/*`, 일정 `schedule.json`, 실행 일지 `run-journal/*`, 부팅 상태 `state.json`, 실행 기록 `runs/**`)에 나뉘어 따로 쓰이고 따로 실패했다. 그래서 "A는 써졌는데 B는 실패", "A는 읽히는데 B는 안 읽힘"의 조합이 끝없이 나왔고(5차 리뷰의 P1 여섯 건이 모두 이 조합이다), 조합을 하나씩 막는 코드가 다음 조합의 원인이 됐다. 조합을 막는 대신 조합이 생길 수 없게 했다: 상태 전이 하나가 쓰기 하나다.
+
+**장부(`triggers/FiringLedger.kt`)**
+
+- 파일 하나 `files/firing-ledger/ledger.json`(버전 1)에 알람 슬롯(등록마다: 매크로 id, 위치, 개정 값, 다음 예정 시각, 그 발동 id, 정확/부정확), 진행 중인 발동(발동 id → 매크로 id, 매크로 세대, 트리거 종류, 단계, 도착·예정 시각, 받은 프로세스, 매크로 해시, 결과 요약, 실행 중 삭제 표시), 처리한 부팅 횟수, 매크로별 세대, 손상 시각이 있다. 상태는 불변 값(`LedgerState`)이고 전이는 그 위의 순수 함수다(`accept`, `advance`, `finish`, `remove`, `forgetMacro`). 거부(역행, 중복, 없는 id, 다른 세대)는 `null`이다.
+- `transact { 현재 상태 -> 새 상태 }`: 장부 잠금 하나 아래에서 메모리의 상태로 새 상태를 계산하고, 다르면 파일 전체를 원자적으로 바꾸고(임시 파일 `fsync` 후 원자적 이름 바꾸기), 쓰기가 성공한 뒤에만 메모리를 바꾼다. 실패하면 둘 다 그대로이고 `IOException`. 같은 잠금 안에서 커밋된 상태로 알람을 건다(`afterCommit`), 그래서 어떤 키에 마지막으로 걸린 알람은 늘 디스크의 슬롯이다.
+- 읽기는 프로세스마다 한 번이고 결과는 셋이다. 없음(확인됨) → 빈 장부. 모름(입출력 오류) → 런타임 전체 보류: 어떤 발동도 받거나 실행하지 않고 알람을 걸거나 취소하지 않고 지우지 않으며, 알리고, 다음 계기(트리거 도착, 화면 열기)마다 다시 읽는다. 끝까지 읽었는데 형식이나 값이 틀림 → `ledger.broken.json`으로 한 번 치우고 손상 시각이 적힌 빈 장부로 시작한다. 치우기가 실패하면 모름이다(재귀 없음, 망가진 파일을 덮어쓰지 않음). 필드 값(시·분 범위, 키와 매크로 id의 일치, id 형식, 단계와 결과 요약의 짝, 간격 하한)도 검사한다.
+- 옛 파일(`arrived/`, `schedule.json`, `state.json`, `run-journal/`과 그 `*.broken.json`)은 이 브랜치가 출시된 적이 없어 변환하지 않고 시작 때 지운다(`MacroRuntime.removeOldLedgerFiles`).
+
+**흐름**
+
+- 단계는 한 방향: `ARRIVED → QUEUED → RUNNING → DONE`. 이미 장부에 있는 발동 id를 다시 받으면 아무것도 하지 않는다(같은 id가 두 번 대기열에 들어갈 수 없다).
+- 알람 도착(`commitAlarm`)은 한 전이: 알람의 발동 id가 그 슬롯의 현재 id이면 발동을 `ARRIVED`로 넣고 슬롯을 다음 발동으로 넘긴 뒤, 커밋된 슬롯으로 다음 알람을 건다. 진행 중인 발동이거나(중복 전달) 어디에도 없으면(이미 확정됐거나 슬롯이 그 사이 바뀜) 조용히 무시한다. 실행 여부를 기록 파일로 판단하지 않으므로 보관 한도 정리로 기록이 지워져도 같은 발동이 다시 실행되지 않는다. 쓰기가 실패하면 받아들여지지 않은 것이고 슬롯도 그대로이므로, 정규 알람과 다른 식별자(`dalkak-alarm://retry/<키>`)의 재시도 알람을 같은 발동 id로 60초 뒤에 건다.
+- 알람 외 트리거(전원, 배터리, `intent.received`)와 수동 실행도 같은 장부를 거친다. 발동은 `ARRIVED`가 확정된 순간부터 있다. 쓰지 못하면 받아들여지지 않았고 기록을 남길 수 없으므로 알린다(`Notices.runRecordLost`). 드라이런은 기존 결정대로 장부를 거치지 않는다. `intent.received`의 "너무 자주" 안내도 발동처럼 `DONE`(버려짐)으로 넣고 기록한 뒤 뺀다.
+- 실행: `QUEUED`가 확정돼야 차례를 기다리고, `RUNNING`(매크로 해시 포함)이 확정돼야 액션을 실행한다. 둘 중 하나라도 쓰지 못하면 실행하지 않고 "시작하지 못함"으로 끝낸다. 대기열은 매크로별 선입선출, 상한 10.
+- 완료: (가) `DONE` 전이로 결과 요약(종류, 상태, 시작·종료 시각, 실패 이유 앞 300자), (나) 기록을 `saveIfAbsent`로 저장, (다) 장부에서 뺀다. 단계마다 실패하면 같은 프로세스 안에서 간격(1초부터 두 배씩, 최대 60초)을 두고 다시 시도하며 액션은 다시 실행하지 않는다. 첫 시도는 호출 안에서 바로 한다(코루틴을 `UNDISPATCHED`로 시작).
+- 복구: 장부의 발동마다 받은 프로세스(`session`)가 적혀 있어, 다른 프로세스가 남긴 것만 정리한다(이 프로세스가 시작 전에 받은 알람은 건드리지 않는다. 전에는 메모리 집합 `inFlight`로 했던 일이다). `DONE`인데 기록이 없으면 결과 요약으로 기록을 만들고 "(앱이 종료돼 단계별 기록은 남지 않았어요)"를 적는다. `RUNNING`은 "중단됨"(끝까지 실행됐는지 알 수 없음), `ARRIVED`/`QUEUED`는 "시작하지 못함"(액션이 돌지 않았음이 확실). 예정 시각이 허용 지연을 넘긴 슬롯은 "놓침"을 `DONE`으로 넣고 슬롯을 넘기는 것이 한 전이다. 복구와 계획 공개가 끝나기 전에 온 방송과 알람은 도착 전이까지만 하고, 실행 제출은 그 뒤에 한다(`recovered`).
+- 부팅: "부팅 횟수 N을 처리함 + 그 부팅의 `boot.completed` 발동들을 `ARRIVED`로 추가"가 한 전이다(대기 표시가 없다). 발동 id는 `boot-<N>-<매크로>-<위치>`. `BOOT_COMPLETED`뿐 아니라 프로세스 시작과 이후 계획을 다시 적용할 때마다 대조하므로 방송을 놓쳤거나 그때 쓰기가 실패해도 다음 기회에 한 번 만든다. 같은 횟수의 `BOOT_COMPLETED`(강제 종료 후 재실행)는 아무것도 만들지 않는다. 앱의 첫 시작(장부에 횟수가 없음)은 횟수만 기억한다.
+- 삭제: 계획 잠금 아래에서 한 전이로 그 매크로의 슬롯과 시작하지 않은 발동(`ARRIVED`, `QUEUED`, 기록을 기다리는 `DONE`)을 빼고 매크로의 세대를 올리고, `RUNNING`은 "실행 중 삭제"로 표시해 끝날 때 기록 없이 뺀다. 그 커밋 안에서 빠진 슬롯의 알람을 취소한다(이번에 찾은 것: 전에는 삭제한 매크로의 알람이 남았다. 울려도 무시되지만 일정과 알람이 어긋났다). 기록 저장과 삭제는 매크로별 기록 잠금으로 직렬화하고, 저장은 그 잠금 안에서 발동이 아직 장부에 있는지 확인한다. 그래서 삭제가 끝난 뒤 기록 파일이 되살아나지 않는다. 화면은 삭제 전에 그 매크로를 먼저 빼고(그 뒤 만드는 계획에 나오지 않게), 실패하면 디스크를 다시 읽는다. 세대: 계획은 만들 때의 세대를 함께 공개하고(`Published`), 발동은 그 세대로 받아들여진다. 삭제 뒤의 옛 계획이나 다시 만든 매크로에서 옛 세대의 발동은 받아들여지지 않는다. 수동 실행은 세대를 먼저 읽고 화면의 매크로 존재를 확인한다.
+- 매크로 목록을 모를 때: `MacroStore.listAll()`이 폴더를 읽지 못하면 빈 목록이 아니라 `IOException`. 목록이 확인되지 않은 시작은 계획만 공개하고 슬롯·알람·발동·부팅을 건드리지 않는다(`listingKnown`, 시스템 방송 경로 포함). 매크로를 저장해 목록을 다시 읽으면 그때 시작을 마친다.
+- 기록 저장소: `saveIfAbsent`는 마지막 방어선으로 남았다. `has()`는 폴더가 확인된 없음일 때만 "없음"이고, `isFile`로 걸러 내지 않는다(이름으로 고르고, 폴더로 확인된 것만 건너뛰며, 읽지 못하면 `IOException`). 200건 정리에서 보호하는 id는 장부의 현재 상태(메모리)의 발동과 슬롯이다. 장부를 모르면 정리를 미룬다. 오늘 실행 수는 요약이 없어도 전체 기록이 읽히면 센다. 요약을 읽지 못하면 목록에서 빠지지 않고 전체 기록으로 대신한다.
+- 알림: 지속되는 읽기 실패와 일정 저장 실패의 시스템 알림은 `SharedPreferences`("notices")에 마지막 시각을 두고 하루 한 번만 올린다(`DailyGate`; 장부를 못 쓰는 상황이므로 장부 밖에 둔다). 상태 점검의 "읽지 못함"은 할 수 있는 조치(저장 공간 확인 후 다시 열기, 기기 다시 시작, 그래도 안 되면 앱 데이터 삭제와 그때 매크로·기록·설정이 모두 지워진다는 것)를, "손상"은 무엇이 일어났고 무엇을 했는지를 적는다.
+
+**잠금 순서.** 계획 잠금(코루틴 `Mutex`, `applyPlan`과 삭제) → 매크로의 기록 잠금(`RunPipeline.recordLocks`, 기록 저장과 삭제) → 장부 잠금(`FiringLedger`, 전이 하나). 역순으로 잡는 곳은 없다. 장부 잠금 안에서는 상태 계산과 파일 쓰기, 그리고 알람 걸기·취소만 한다(기록 저장소와 그 밖의 Android 호출은 하지 않는다). 대기열 잠금(`RunPipeline.lock`)은 따로이고 그 안에서 다른 잠금을 잡지 않는다(CPU 잠금 획득만 한다). 메인 스레드 수신기가 디스크 쓰기를 기다리는 것은 도착 전이 한 번이다(장부가 보류 중이면 그 전에 읽기 한 번).
+
+**설계와 다르게 한 곳**
+
+- 슬롯이 바뀐 뒤 늦게 온 옛 알람(개정 값이 다른 알람이 슬롯의 현재 발동도 아닌 경우)은 "시작하지 못함"을 남기지 않고 무시한다. 그 발동은 받아들여진 적이 없고, 그런 알람에 기록을 만들려면 "이미 확정된 발동"과 구별해야 하는데 구별할 수 있는 것이 기록 파일뿐이라 6번의 규칙(기록으로 판단하지 않음)과 부딪힌다. 액션을 반복하지 않는 쪽을 골랐다. 실제로는 슬롯을 바꿀 때 같은 키의 알람이 교체되므로 오지 않는다. 받아들여진 뒤 계획의 개정 값이 달라진 발동(앱이 죽은 사이 편집)은 기존대로 "시작하지 못함"이다.
+- `QUEUED`에서 끝난 발동은 이전의 "중단됨"이 아니라 설계 8번대로 "시작하지 못함"(문구는 그대로 "실행을 시작하기 전에 앱이 종료돼 실행되지 않았어요")이다.
+- 매크로 파일이 없는 발동(앱 밖에서 지운 경우 포함)은 지운 매크로와 같게 기록 없이 뺀다(전에는 "매크로 파일을 찾을 수 없어" 기록). 지운 매크로의 기록 폴더가 없어야 한다는 규칙을 기록 저장 한 곳에서 지키려는 것이다.
+- 삭제가 장부 전이 뒤 파일 삭제에서 실패하면, 이미 빠진 시작하지 않은 발동은 기록 없이 사라진다(매크로는 남는다). 순서를 바꾸면 지운 매크로의 발동이 실행 기록을 만들 수 있어 장부를 먼저 했다.
+
+**테스트**
+
+- 무작위 사건 순서(`FiringSimulationTest`): 한 스레드에서 정해진 순서로 코루틴을 돌리는 디스패처, 가짜 시계·알람(키마다 하나, 재부팅에 지워짐)·기록 저장소(쓰기·읽기 실패, 200건 정리)·장부 파일(쓰기·읽기 실패) 위에서 고정 시드로 사건을 섞는다(알람 도달·전달·중복·지연, 알람에 깨어난 새 프로세스, 전원·배터리·인텐트, 실제·가짜 부팅, 종료와 재시작, 실패 구간, 매크로 끄기·켜기·삭제·재생성·트리거 수정, 화면 열기, 액션 완료, 200건 채우기, 수동 실행과 드라이런, 재시도 시간 경과). 사건마다와 "저장소를 정상으로 돌리고 재시작 두 번" 뒤에 불변식을 검사한다. 5,000 시퀀스 × 50 사건이 약 7초. 실패하면 시드와 사건 목록을 낸다. 시퀀스가 의도한 경로(모든 기록 종류, 무시된 중복 전달, 정리된 기록, 실행 중 삭제, 재시도, 읽기 실패 시작, 재시작이 마친 `DONE`)에 실제로 닿았는지도 단언한다.
+- 수정을 임시로 깨뜨려 무작위 테스트가 잡는지 확인했다: 현재 슬롯이 아닌 알람도 받기(5차 P1 "정리 후 재실행"), 부팅 횟수를 적지 않기(P1 부팅 재시도·대기 덮어쓰기), 재시작이 기록 없는 `DONE`을 기록 없이 빼기(P1 결과 고립), 읽지 못한 장부를 빈 것으로 읽기(P1 읽기 안전), 저장 때 장부 확인 빼기(P2 삭제 후 부활), 놓침 확정 때 슬롯을 넘기지 않기. 모두 잡았다. 그 밖의 것은 단위·시나리오 테스트를 깨뜨려 확인했다(세션 구분 없애기, 복구 전 실행, 재시도 알람이 정규 식별자 쓰기, 목록 모를 때 계획 적용, 삭제 때 알람 취소 빼기, 치우기 실패를 빈 장부로, `has()`의 `isFile` 거르기, 요약 없는 기록 세지 않기, 중복 수락, 역행 허용, 쓰기 전에 메모리 바꾸기, 하루 한 번 알림 빼기).
+- `HttpRequestHandlerTest.timedOutRetryWaitsForPreviousTransportToClose`: 제품 결함은 없었다(시간 초과된 시도는 연결을 끊고 작업을 기다린 뒤에야 돌아온다). 테스트가 서버 쪽 동시 연결 수로 겹침을 세어 스레드 순서에 따라 뒤바뀌었고, 클라이언트가 머리를 보내기 전에 끊으면 `readLine()`이 `null`이라 서버 스레드가 죽었다. 서버를 스레드 하나로 순서대로 받게 바꿔 "두 번째 시도가 연결된 순간 첫 번째 소켓에 이미 끝이 와 있다"를 단언한다. 단계 시간 제한이 소켓 읽기 제한으로도 넘어가 소켓이 스스로 끝나며 겹침을 가렸으므로, 서버가 100ms마다 한 바이트씩 보내 단계 시간 제한만 시도를 끝내게 했다. 끊기와 기다림을 빼는 변이에서 실패함을 확인했다.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 6차 리뷰 반영
+
+두 리뷰어 모두 장부의 핵심(전이 하나 = 쓰기 하나, 쓰기 성공 뒤 메모리 변경, 잠금 순서, 보장 시작점)은 타당하다고 봤다. 남은 지적은 장부 바깥(매크로 폴더, 알람 등록, 메인 스레드)과 삭제였다. 무작위 테스트가 재시도 알람을 통째로 빼도 통과한 것이 가장 큰 교훈이라 테스트의 안정화 방식부터 바꿨고, 바꾼 테스트가 아래의 결함 여섯 개를 더 찾았다.
+
+**1. 삭제를 장부에 적는다.** 삭제는 네 단계이고 모두 그 매크로의 기록 잠금 아래에서 한다: (가) 장부 전이 "삭제 진행 중"(`LedgerState.deleting`, 매크로 id와 세대), (나) 매크로 파일 삭제, (다) 기록 폴더 삭제, (라) 한 전이로 슬롯·발동 제거, 세대 증가, "진행 중" 해제(그 커밋 안에서 알람 취소). 진행 중에는 그 매크로의 발동을 받지 않고(`accept`), 시작하지 않고(`advance`), 기록을 쓰지 않는다. (나)가 실패하면, 파일이 아직 있을 때만 삭제를 취소하고 발동은 그대로 둔다(받아들여진 결과가 살아 있는 매크로에서 사라지지 않는다). (나) 뒤의 실패는 "진행 중"으로 남아 같은 프로세스의 재시도(`RunPipeline.DeletionPending`)나 다음 시작(`resumeDeletions`, 복구보다 먼저)이 끝낸다. 끝날 때까지 같은 id의 저장·복제를 거부하고 이유를 보인다("같은 id의 매크로를 지우는 중이라…"). 대기·실행 단계 전이도 같은 기록 잠금 아래에서 하므로 삭제를 반쯤 본 채 멈추는 발동이 없다.
+
+**2. 매크로 폴더의 "모름".** `MacroStore`는 이름(확장자)으로 고르고 `isFile`로 거르지 않는다. 파일 하나는 셋이다: 없음(`Files.notExists`로 확인됨), 매크로, 열 수 없음(조회·읽기 실패는 `UNREADABLE`). `idsOnDisk`는 조회를 거부당한 이름도 포함하므로 복구는 그 매크로의 발동을, 고아 정리는 그 기록을 버리지 않는다. 새 매크로 저장은 이름이 비어 있음이 확인될 때만, 삭제는 `deleteIfExists`(조회 실패는 오류)다. 고아 기록 정리와 옛 장부 파일 정리는 장부와 매크로 목록이 모두 확인된 시작에서만 한다. 화면을 열 때마다 폴더를 다시 읽는다(목록을 못 읽은 시작은 그때 이어서 끝내고, 읽히게 된 파일의 슬롯과 임시 부팅 발동이 정리된다).
+
+**3. 실행된 버전.** `RUNNING` 전이에 실제 실행할 매크로의 버전과 해시를 적는다. 재시작이 결과 요약으로 만드는 기록과 "중단됨" 기록이 그 버전을 쓴다.
+
+**4. 장부 준비 실패와 손상 표시.** `DiskLedgerFile`은 생성자에서 던지지 않는다(폴더 문제는 첫 읽기·쓰기에서 드러나 보류나 쓰기 실패로 간다). `load()`는 모든 예외를 "모름"으로 받는다. 치운 파일(`ledger.broken.json`)의 시각을 손상의 근거로도 쓰므로, 치운 뒤 새 장부 쓰기가 실패해도 재시작 뒤 상태 점검에 손상이 보인다.
+
+**5. 받아들이는 경계.** 세대는 등록과 같은 계획 스냅샷에서 온다(`Registration.generation`, 공개할 때 써 넣음). 장부를 모르는 채 만든 계획은 "장부의 것"(-1)으로 두고 받을 때 채운다(장부를 모르는 동안에는 삭제가 일어날 수 없다). 매크로 목록이 모름인 동안 알람은 받지 않고 슬롯을 넘기지 않으며 재시도 알람을 건다. 삭제 진행 중인 매크로의 알람도 같다. 첫 계획 공개 전에는 등록이 없어 방송이 발동을 만들지 않고, 수동 실행은 장부의 세대를 쓴다.
+
+**6. 부팅.** 부팅 전이 안에서 발동 id를 새로 만든다(UUID). 처리 판정은 횟수의 변화(같지 않음)이고, 줄어든 것도 새 시작으로 본다(초기화나 기기 이전 뒤 `2 → 1 → 2`는 세 번의 부팅, 각각 한 번). 앱의 첫 시작은 횟수만 기억한다. 부팅 때 읽을 수 없는 매크로는 부팅 트리거를 가졌는지 모르므로 매크로마다 하나의 임시 발동(`Firing.provisional`)을 받아 둔다. 읽히게 되면 켜진 부팅 매크로였으면 "시작하지 못함"("기기를 시작했을 때 매크로 파일을 읽을 수 없어…")으로 확정하고(늦게 실행하지 않는다), 아니면 기록 없이 버린다(그 매크로의 발동이 아니었다).
+
+**7. 알람 등록 실패.** 프로세스가 직접 건 알람을 메모리에 둔다(`armed`: 슬롯 키 → 발동 id). 프로세스는 아무것도 걸지 않은 채 시작하고(부팅·강제 종료·업데이트는 알람을 지우고 프로세스도 끝낸다), 울린 알람은 거기서 빠진다. 계획을 적용할 때마다(화면 열기 포함, 개정 값이 같아도) 이 프로세스가 걸지 않은 슬롯은 모두 다시 건다(같은 발동 id·같은 시각이라 무해). 목록을 모를 때와 계획의 쓰기가 실패했을 때도 이미 디스크에 있는 슬롯의 알람은 건다(아무것도 바꾸지 않는다). 기기가 등록을 거부하면(재시도 알람 포함) 그 슬롯을 "미등록"으로 세어 상태 점검에 보이고("알람 N개를 기기에 걸지 못했어요"), 60초마다 다시 건다.
+
+**8. 메인 스레드.** 알람 수신기는 `goAsync()` 안에서 I/O 스레드로 넘기고(`receiveAlarm`), 방송의 제한 시간은 수신 시각부터 잰다. 서비스의 전원·배터리·인텐트 수신기는 전용 `HandlerThread`로 등록한다. 수동 실행 제출은 I/O로. 한 방송이 여러 매크로를 발동하면 한 전이로 받는다(`fireMany`, `onIntent`도 안내 기록까지 한 번에). 장부 크기의 상한: 세대 표에서 디스크에 없는 매크로의 항목은 시작 때 지운다(새 프로세스에는 삭제 전의 계획이 없다). 대기 중인 발동은 매크로당 10개로 제한되고, 기록하지 못한 결과는 쌓일 수 있으므로 장부의 발동이 500개가 되면 새 발동을 받지 않고 알린다. 실패 이유는 300자까지. "도착을 다른 일보다 먼저 디스크에"는 그대로다(방송이 끝나기 전에 확정).
+
+**9.** 슬롯을 없앨 때 정규 알람과 재시도 알람을 함께 취소한다(`AndroidAlarmPort.cancel`).
+
+**10. 조용히 삼키던 곳.** 기록 저장소가 받지 못하는 id(`IllegalArgumentException`)는 받아들이는 단계에서 막고(매크로 id 64자 상한), 그래도 오면 발동을 지우지 않고 장부에 남겨 상태 점검의 "끝난 실행 N건의 기록을 아직 저장하지 못했어요"에 센다. `advance`의 중복 방어(실행 중 삭제 표시, 세대)는 도달할 수 없어서 지웠다(실행 중 삭제 표시는 `RUNNING`에만 붙고 단계 검사가 거부한다. 세대가 다른 발동은 삭제가 함께 지운다). 대신 "삭제 진행 중"의 거부를 넣고 테스트로 묶었다.
+
+**테스트가 찾은 결함(모두 고침).** 바꾼 무작위 테스트가 찾았다: 이전 시작이 남긴 실행 중 발동을 삭제가 영원히 남겨 둠(다른 프로세스의 실행 중 발동은 끝낼 이가 없으니 함께 지운다), 파일이 이미 없는데 삭제 재개가 실패해 삭제를 취소함, 목록을 못 읽은 순간의 첫 계획 적용이 복구 없이 "준비됨"을 내서 죽은 프로세스의 발동이 영원히 남음, 재부팅 뒤 읽을 수 없는 매크로의 슬롯에 알람이 다시 걸리지 않음, 울린 알람을 여전히 걸린 것으로 셈, 등록이 거부된 재시도 알람이 아무 흔적도 남기지 않음.
+
+**테스트**
+
+- 무작위 사건 순서(`FiringSimulationTest`): 사건을 더했다(매크로 파일 삭제 실패, 기록 폴더 삭제 실패, 매크로 폴더 목록 실패, 목록은 되는데 조회 거부, 알람 등록 거부, 부팅 횟수의 감소·재사용, 시계 뒤로, 실행 직전 편집, 같은 발동의 중복 제출과 중복 완료). 안정화는 세 번 검사한다: (가) 재시작도 화면 열기도 없이 저장소만 되돌리고 시간이 흐른 뒤 "디스크의 슬롯마다 알람이 걸려 있다", (나) 같은 프로세스에서 화면을 한 번 연 뒤 전부, (다) 재시작 두 번 뒤 다시 전부. 불변식을 더했다: 기록의 매크로 버전 = 실제 실행 버전, 부팅 때 읽을 수 없던 매크로마다 발동이 기다림, 재생성한 매크로는 옛 기록을 갖지 않음(테스트가 따로 센 매크로의 "몇 번째"로 판단, 장부의 세대는 정리되므로 쓰지 않음). 예외는 셋만 남겼다(각 주석): 삭제가 끝나기 전의 기록, 장부를 모르는 동안의 삭제 여부, 기록 없이 버려지는 임시 부팅 발동. 5,000 시퀀스 × 50 사건, 약 7초.
+- 실제 스레드(`RuntimeStressTest`): 편집·삭제·재생성·계획 적용, 알람(중복 포함), 방송, 수동 실행, 액션 완료, 가끔 실패하는 장부 쓰기와 매크로 파일 삭제를 다섯 스레드가 동시에 2초씩 3회 돌린 뒤 같은 규칙을 검사한다. 실제 기록 저장소와 매크로 폴더를 쓴다.
+- HTTP 재시도 테스트: 둘째 시도의 요청을 읽은 순간 첫 연결을 기다리지 않고(논블로킹 한 번) 본다. 재시도를 먼저 걸고 150ms 뒤 첫 연결을 닫는 변이에서 실패한다.
+- 실제 기기·에뮬레이터에서는 확인하지 않았다(수신기의 I/O 이전, `HandlerThread` 등록, 두 알람의 취소 포함).
+
+### M3a 7차 리뷰 반영: 삭제는 되돌리지 않는다
+
+**왜 취소를 없앴나.** 6차에서 "파일 삭제가 실패하면 삭제를 취소한다"를 넣었더니 취소라는 상태가 차단 둘을 낳았다. (가) 파일 삭제와 취소 쓰기가 모두 실패하는 동안 실행이 끝나면 기록 저장이 삭제 표시를 보고 "기록 없음"으로 발동을 지웠고, 나중에 취소가 성공하면 매크로는 살아 있는데 기록이 0개였다. (나) 취소가 재시도 중일 때 두 번째 삭제가 파일은 지우고 기록 삭제는 실패했는데, 옛 취소가 공유 표시를 지워 정리가 끝난 것으로 처리됐고 같은 id로 다시 만든 매크로가 옛 기록을 물려받았다. 둘 다 "삭제가 된 것인지 아닌지"가 한동안 정해지지 않아서 생긴다. 그래서 정하는 순간을 하나로 했다: **장부에 "삭제 진행 중"이 확정된 순간 삭제는 확정이고 되돌리지 않는다.** 취소 코드(`callOff`, `cancelDeletion`, 취소 재시도, `resumeDeletions`의 취소)와 그 상태를 지웠다.
+
+**새 규칙**
+
+- 표시가 있는 매크로는 그 순간부터 삭제된 것이다. 목록·홈에 보이지 않고(`MacroListing.without`, 시작·저장·화면 열기·삭제 뒤 목록 읽기), 계획에 들어가지 않고(`TriggerRuntime.planOf`: 화면의 목록에 있어도 표시가 있으면 뺀다. 읽을 수 없는 파일 목록에서도 뺀다), 새 발동을 받지 않고(`accept`), 대기 중 발동은 시작하지 않고(`advance`), 알람이 울려도 받지 않으며, 실행 중이던 발동은 끝나면 기록 없이 정리된다(`saveRecord`가 표시를 보고 `NO_RECORD`. 취소가 없으니 이 판단이 뒤집히지 않는다). 대기열은 표시를 쓴 직후 비운다(`forget`).
+- 파일이나 기록 삭제가 실패하면 취소하지 않고 같은 프로세스에서 간격(1초부터 두 배, 최대 60초)을 두고 계속 다시 시도하고, 다음 시작에서도 이어서 한다(`resumeDeletions`, 복구보다 먼저). 매크로 파일이 남아 있어도 표시가 있으면 목록에도 계획에도 없다.
+- 표시는 파일과 기록이 모두 없어진 것이 확인된 뒤 마지막 전이(`forgetMacro`: 슬롯·발동 제거, 세대 증가, 표시 해제, 그 커밋 안에서 알람 취소)에서만 지운다. 표시가 있는 동안 두 번째 삭제는 장부를 쓰지 않고 아무것도 하지 않는다(재시도는 이미 하나가 돈다). 같은 id의 저장·복제(그리고 켜고 끄기)는 거부한다. 이 검사는 `MacroRuntime`의 쓰기 잠금 안에서 `TriggerRuntime.idsFree`로 한다: 장부를 읽은 상태에서만 판단하고, 장부를 읽을 수 없으면 판단할 수 없으니 쓰지 않는다. 전에는 잠금을 기다리기 전에 검사해서 기록 정리 중에 id가 되살아날 수 있었다.
+- 표시를 쓰는 것 자체가 실패하면 삭제는 시작되지 않은 것이다: 사용자에게 알리고, 화면은 디스크를 다시 읽고, 매크로와 발동은 그대로다.
+- 계속 재시도 중인 삭제는 상태 점검에 보인다(`DELETIONS_PENDING`, 장부의 표시 수. 지운 매크로 N개의 파일이나 실행 기록을 아직 지우지 못했어요).
+
+**같이 고친 곳**
+
+- 시작: 삭제 복구를 먼저 하고 그 뒤에 매크로 폴더를 읽어 첫 스냅샷을 만든다(전에는 복구 전 목록이라 지운 매크로의 알람이 되살아날 수 있었다). 폴더를 모르고 시작했다가 `applyPlan`이 처음 복구하는 경우도 복구를 계획보다 먼저 한다. 다만 이 경우는 표시로 거르는 것(`planOf`)이 이미 막아 주므로 순서만 바꾼 변이는 테스트가 잡지 못한다(둘이 겹친다).
+- 복구가 건너뛴 발동: 표시가 있는 매크로의 발동은 복구가 건너뛰는데, 취소가 없으니 삭제가 끝나는 전이가 그 매크로의 모든 발동(다른 프로세스가 남긴 실행 중인 것까지)을 뺀다. 그래서 다음 프로세스 시작까지 남는 경로는 없다(테스트: 삭제가 시작 때 끝나지 못한 뒤 저장소가 회복되면 건너뛴 발동이 기록 없이 사라진다). 임시 부팅 발동은 계획을 적용할 때마다 정리되므로 이 경로가 아니다.
+- `retryLater`: 슬롯 확인과 재시도 알람 걸기를 장부 잠금 안에서 한다(취소와 같은 잠금). 삭제가 그 사이에 슬롯을 지우고 알람을 취소해도 지운 매크로의 재시도 알람이 남지 않는다. 표시된 매크로의 알람은 "나중에 다시"가 아니라 받지 않는다(`WAIT`와 재시도 삭제).
+- `RuntimeStressTest`: 20초 제한에 걸린 것은 시간으로 정한 부하(스레드를 2초 돌림)와 정리 대기의 20초 제한이었다. 작업을 편집 400단계(횟수)로 바꾸고 정리 대기는 120초(멈춤을 잡기 위한 상한)로 했다. 검사하는 불변식은 그대로다.
+
+**테스트**
+
+- 취소를 확인하던 테스트 셋을 새 규칙으로 바꿨다(취소는 이제 없으므로 기대값이 달라진 것이 아니라 성질을 옮긴 것): `FiringLedgerTest.aDeletionInProgress...`(취소 단언을 지우고 "표시는 끝으로만 풀린다"를 넣음), `TriggerRuntimeTest.aDeletionWhoseFileCannotGoIs...`(→ (가): 파일이 안 지워지는 동안 결과가 끝나도 기록 없이 정리되고 삭제는 끝까지 감, 지킨 성질 "받아들인 결과가 살아 있는 매크로에서 사라지지 않는다"는 이제 해당 없음: 그 매크로는 삭제됐다), `aDeletionCutShortByAKillIsFinishedOrCalledOff...`(→ 세 중단 지점과 시작 때 끝나지 않는 경우), `RunPipelineTest.aRunThatComesWhileADeletionIsCalledOff...`(→ 표시가 있으면 실행하지 않음).
+- 새 테스트: (가) `aRunThatEndsWhileTheFileCannotBeDeletedLeavesNoRecordAndTheDeletionStillEnds`, `aDeletionWhoseFileCannotGoStaysDeleted...`. (나) `theMarkIsClearedOnlyWhenFileAndRecordsAreBothGone...`, `aSecondDeletionSaveOrCopyWhileOneGoesOn...`. 표시 쓰기 실패 `aDeletionWhoseMarkCannotBeWritten...`(둘 다). 중단 지점 `aDeletionKilledRightAfterTheMark...`, `...AfterTheFileWent...`, `...AfterTheRecordsWent...`, 시작 때 끝나지 못함 `aDeletionThatStillCannotEndAtTheNextStart...`, 폴더를 모른 채 시작 `aDeletionFoundWhileTheFolderWasUnknown...`, 재시도 알람 잠금 `aRetryAlarmIsSetUnderTheLedgerLock...`.
+- 무작위 테스트: 시작 순서(복구 뒤에 목록), 목록에서 표시된 매크로 빼기, 저장의 `idsFree` 거부를 `MacroRuntime`과 같게 했다. 불변식을 더했다(약화한 것 없음): 표시가 시작된 매크로의 기록이 쓰이지 않는다(저장소가 쓰기 순간에 검사), 정리가 끝나면 지워진 매크로의 슬롯이 없다. "취소된 삭제" 통계를 "시작하지 못한 삭제(표시 쓰기 실패)"와 "삭제 중 거부된 저장"으로 바꾸고 둘 다 실제로 닿았는지 단언한다.
+- 변이로 되돌려 확인했다: 파일 삭제 실패 때 표시를 지우는 취소(일곱 테스트와 무작위 테스트가 잡음), 기록 삭제를 표시 해제 뒤로 미루기, 저장이 표시를 보지 않기, 계획이 표시를 거르지 않기, 재시도 알람을 잠금 밖에서 걸기, `idsFree`가 항상 참. 모두 잡았다. 잡지 못한 것: 복구-계획 순서 바꾸기(위, `planOf`와 겹침).
+- `MacroRuntime`은 Android 객체라 단위 테스트가 없다. 시작 순서와 쓰기 잠금 안의 검사는 `TriggerRuntime.idsFree`·`MacroListing.without`로 뺀 부분만 테스트했고(`MacroStoreTest`), 나머지 연결은 컴파일과 리뷰로만 확인했다. 실제 기기·에뮬레이터에서는 확인하지 않았다.
+
+### M3a 병합 (2026-11-28)
+
+병합 기준을 바꿨다(사용자 결정, 2026-11-28): 리뷰-수정은 한 변경에 2회차까지, 그 뒤 남은 지적은 기기나 실제 실행에서 재현되는 것만 고치고 나머지는 후속 과제로 기록한 뒤 병합한다. M3a는 리뷰가 7회차까지 갔고, 뒤쪽 회차는 기기에서 거의 일어나지 않는 조건을 고치다 새 차단을 만들었다.
+
+마지막 확인(커밋 `9912a9c`): 두 모델 모두 차단 없음. Codex는 직전 차단 2건(삭제 취소 중 기록 유실, 두 번째 삭제 뒤 id 재사용)이 닫혔음을 확인했고, Claude Sonnet은 마지막 두 커밋에서 차단을 찾지 못했다.
+
+에뮬레이터(API 36)에서 확인한 것: 정시 알람이 그 분에 실행, 예정 시각을 15분 넘긴 알람이 "놓침" 1건, 셸 방송 8회 중 실행 6·버려짐 1, 대기 중 강제 종료가 "중단됨" 1건, 앱을 다시 열어도 알람 수 불변, 재부팅 후 앱을 열지 않아도 프로세스·알람·서비스 복구와 부팅 매크로 1회 실행(강제 종료 후 재실행으로는 다시 실행되지 않음), 앱 화면에서 매크로 삭제 시 파일·기록·장부 항목이 사라지고 같은 id로 다시 만든 매크로가 기록 0건에서 시작, 충돌·ANR 0건.
+
+기기에서 확인하지 못한 것: `DUMP` 권한이 없는 앱의 방송이 거부되는지(권한 요구가 걸려 있는 것까지만 확인), 서비스 시작 거부, `WakeLock` 갱신, 쓰기·읽기 실패 경로 전체(실패 주입 테스트로만), API 26 기기.
+
+후속 과제로 넘긴 지적:
+- 기록 폴더(`runs/`)의 조회가 거부되는 상태에서 매크로를 지우면 `File.exists()`가 거짓이라 삭제 표시가 풀리고, 같은 id로 다시 만든 뒤 접근이 돌아오면 옛 기록이 보인다(`RunStore.kt:228`, `RunPipeline.kt:479`). 앱 전용 폴더에서 조회만 거부되는 상태는 기기에서 만들지 못했다.
+- `TriggerRuntime.receiveAlarm`에 `try/finally`가 없어, `commitAlarm`이 `IOException` 외의 예외를 내면 방송이 끝나지 않는다. 그런 예외가 나는 경로는 찾지 못했다.
+- `BackgroundService`: `onDestroy`와 `apply`가 겹치면 수신기 스레드가 남을 수 있다. `lastLevel`이 `@Volatile`이 아니다.
+- 시작 때 매크로 폴더를 읽지 못하면 그 프로세스 동안 홈의 기록·오늘 실행 수가 비어 보인다.
+- `MacroRuntime`의 연결(시작 순서, 쓰기 잠금 안의 id 검사, 목록 필터)에 단위 테스트가 없다.
+- 기록 저장을 재시도하는 동안 서비스와 `WakeLock`을 붙잡지 않는다. 기록 읽기 오류가 상태 점검에 보이지 않는다.
+- 무작위 테스트가 다루지 않는 것: 목록을 모르는 상태의 알람 수락.
+- 디렉터리 `fsync`가 없어 전원이 갑자기 끊긴 직후의 마지막 쓰기는 보장하지 않는다(설계서 7절에 명시).

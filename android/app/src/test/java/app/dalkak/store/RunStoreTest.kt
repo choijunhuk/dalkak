@@ -92,8 +92,9 @@ class RunStoreTest {
             assertEquals(5, store.countStartedBetween("sample", Instant.ofEpochSecond(8), Instant.ofEpochSecond(13)))
             val badSummary = root.resolve("sample").listFiles()!!.single { it.name.endsWith("-run-11.summary.json") }
             badSummary.writeText("{")
+            // A summary that cannot be read does not hide the run: the full record stands in for it.
             val recent = store.history("sample", 0, 10)
-            assertEquals(9, recent.records.size)
+            assertEquals((12 downTo 3).map { "run-$it" }, recent.records.map { it.id })
             assertEquals(10, recent.nextOffset)
             assertEquals(older, store.history("sample", requireNotNull(recent.nextOffset), 10))
         } finally {
@@ -208,6 +209,303 @@ class RunStoreTest {
             assertEquals("x", store.load("sample", "x")?.record?.id)
             assertEquals(listOf("a-x"), store.listUnreviewedFailures(setOf("sample"), emptySet()).map { it.id })
             assertTrue(store.listUnreviewedFailures(setOf("sample"), setOf("a-x")).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun saveIfAbsentNeverMakesASecondRecordForTheSameRunId() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(record("run-1", 1), null, RunKind.NOT_STARTED))
+            // A later start time and another status would be another file name: the id decides.
+            val later = record("run-1", 5).copy(status = RunStatus.FAILED)
+            assertEquals(SaveResult.ALREADY_EXISTED, store.saveIfAbsent(later, null, RunKind.NORMAL))
+            assertTrue(store.has("sample", "run-1"))
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith("run-1.json") && !f.name.endsWith(".summary.json") }!!.size)
+            assertEquals(RunKind.NOT_STARTED, store.load("sample", "run-1")!!.kind)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoThreadsSavingTheSameRunIdMakeOneFileEachTime() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            repeat(100) { n ->
+                val id = "race-$n"
+                val results = java.util.Collections.synchronizedList(mutableListOf<SaveResult>())
+                val start = java.util.concurrent.CountDownLatch(1)
+                val threads = (1..2).map { who ->
+                    Thread { start.await(); results += store.saveIfAbsent(record(id, 10 + who), null, RunKind.NORMAL) }.also(Thread::start)
+                }
+                start.countDown()
+                threads.forEach(Thread::join)
+                assertEquals(1, results.count { it == SaveResult.SAVED })
+                assertEquals(id, 1, root.resolve("sample").listFiles { f -> f.name.endsWith("-$id.json") }!!.size)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicCreateDoesNotReplaceAnExistingFile() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val file = root.resolve("a.json")
+            assertTrue(atomicCreate(file, "first"))
+            assertFalse(atomicCreate(file, "second"))
+            assertEquals("first", file.readText())
+            assertEquals(listOf("a.json"), root.list()!!.toList())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRecordSavedOlderThanTheNewestTwoHundredStaysAfterItsOwnSave() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            (1..200).forEach { store.save(record("run-$it", 1_000 + it)) }
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(record("old-one", 1), null, RunKind.INTERRUPTED))
+            assertTrue(store.has("sample", "old-one"))
+            // It is the next save's pruning that may take it; the firing id was settled when it was saved.
+            store.save(record("run-201", 2_000))
+            assertFalse(store.has("sample", "old-one"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aFolderThatCannotBeListedFailsTheCheckAndTheSaveInsteadOfLookingEmpty() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            val folder = root.resolve("sample")
+            folder.setReadable(false)
+            try {
+                org.junit.Assume.assumeTrue("cannot make the folder unreadable here", folder.listFiles() == null)
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.has("sample", "run-1") }
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                    store.saveIfAbsent(record("run-1", 9), null, RunKind.NORMAL)
+                }
+            } finally {
+                folder.setReadable(true)
+            }
+            assertEquals(1, folder.listFiles { f -> f.name.endsWith("run-1.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoStoreObjectsOnTheSameFolderStillMakeOneRecord() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val a = JsonRunStore(root)
+            val b = JsonRunStore(root)
+            repeat(100) { n ->
+                val id = "two-$n"
+                val results = java.util.Collections.synchronizedList(mutableListOf<SaveResult>())
+                val start = java.util.concurrent.CountDownLatch(1)
+                val threads = listOf(a to 10, b to 11).map { (store, second) ->
+                    Thread { start.await(); results += store.saveIfAbsent(record(id, second), null, RunKind.NORMAL) }.also(Thread::start)
+                }
+                start.countDown()
+                threads.forEach(Thread::join)
+                assertEquals(1, results.count { it == SaveResult.SAVED })
+                assertEquals(id, 1, root.resolve("sample").listFiles { f -> f.name.endsWith("-$id.json") }!!.size)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aNameTakenByAFolderFailsTheSaveAndAHalfWrittenFileIsReplaced() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            val rec = record("run-1", 5)
+            val name = "%019d.%06d-S-run-1.json".format(java.util.Locale.US, 5_000L, 0)
+            root.resolve("sample").mkdirs()
+            // A folder where the record file should go: not a record, and the save must fail, not claim "already there".
+            root.resolve("sample/$name").mkdirs()
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.saveIfAbsent(rec, null, RunKind.NORMAL) }
+            assertFalse(store.has("sample", "run-1"))
+            root.resolve("sample/$name").deleteRecursively()
+            // A half written file of a crashed write has the name: it is not a record, and the save replaces it.
+            root.resolve("sample/$name").writeText("{ half")
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(rec, null, RunKind.NORMAL))
+            assertEquals(rec, store.load("sample", "run-1")!!.record)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun theCreateWithoutALinkNeverReplacesAndOldTemporariesGoAtStart() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val noLink: (java.nio.file.Path, java.nio.file.Path) -> Unit = { _, _ -> throw UnsupportedOperationException() }
+            val file = root.resolve("b.json")
+            assertTrue(atomicCreate(file, "first", noLink))
+            assertFalse(atomicCreate(file, "second", noLink))
+            assertEquals("first", file.readText())
+            assertEquals(listOf("b.json"), root.list()!!.toList())
+            val old = root.resolve(".x.json.123.tmp").also { it.writeText("x"); it.setLastModified(System.currentTimeMillis() - 120_000L) }
+            val fresh = root.resolve(".y.json.456.tmp").also { it.writeText("y") }
+            removeStaleTemporaries(root)
+            assertFalse(old.exists())
+            assertTrue(fresh.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRecordFileThatCannotBeReadIsNotNoRecord() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            val file = root.resolve("sample").listFiles { f -> f.name.endsWith("-run-1.json") }!!.single()
+            file.setReadable(false)
+            try {
+                org.junit.Assume.assumeTrue("cannot make the file unreadable here", runCatching { file.readText() }.isFailure)
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.has("sample", "run-1") }
+                // The same id, another start time: a second file would be a second record.
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                    store.saveIfAbsent(record("run-1", 9), null, RunKind.NORMAL)
+                }
+            } finally {
+                file.setReadable(true)
+            }
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith("-run-1.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aSummaryThatCannotBeWrittenDoesNotTakeTheFinishedRecordBack() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-0", 1))
+            val folder = root.resolve("sample")
+            // The summary's name is taken by a folder that is not empty: writing the summary fails.
+            val blocked = "%019d.%06d-S-run-1.summary.json".format(java.util.Locale.US, 2_000L, 0)
+            folder.resolve(blocked).mkdirs()
+            folder.resolve(blocked).resolve("x").writeText("x")
+            assertEquals(SaveResult.SAVED, store.saveIfAbsent(record("run-1", 2), null, RunKind.NORMAL))
+            assertTrue(store.has("sample", "run-1"))
+            assertEquals(record("run-1", 2), store.load("sample", "run-1")!!.record)
+            // The same for the plain save.
+            folder.resolve("%019d.%06d-S-run-2.summary.json".format(java.util.Locale.US, 3_000L, 0)).also { it.mkdirs(); it.resolve("x").writeText("x") }
+            store.save(record("run-2", 3))
+            assertTrue(store.has("sample", "run-2"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aMissingSummaryIsMadeAgainFromTheRecordWhenTheHistoryAsks() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            root.resolve("sample").listFiles { f -> f.name.endsWith(".summary.json") }!!.forEach { it.delete() }
+            assertEquals(listOf("run-1"), store.listSummaries("sample").map { it.id })
+            assertEquals(1, root.resolve("sample").listFiles { f -> f.name.endsWith(".summary.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRunIdThatARecoverySourceCanStillCallBackIsNeverPruned() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            var asking = true
+            val store = JsonRunStore(root, protect = { { id -> asking && id == "run-1" } })
+            (1..205).forEach { store.save(record("run-$it", it)) }
+            assertTrue(store.has("sample", "run-1"))
+            assertFalse(store.has("sample", "run-2"))
+            // When the sources cannot be read, nothing is pruned at all.
+            val unknown = JsonRunStore(Files.createTempDirectory("run-store").toFile(), protect = { throw java.io.IOException("unknown") })
+            (1..205).forEach { unknown.save(record("run-$it", it)) }
+            assertTrue(unknown.has("sample", "run-1"))
+            asking = false
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aWriteThatTakesOnlyPartOfTheBufferStillWritesAllOfIt() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val noLink: (java.nio.file.Path, java.nio.file.Path) -> Unit = { _, _ -> throw UnsupportedOperationException() }
+            val text = "x".repeat(100) + "끝"
+            val three: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Int = { channel, buffer ->
+                val part = buffer.slice().also { if (it.remaining() > 3) it.limit(3) }
+                channel.write(part).also { buffer.position(buffer.position() + it) }
+            }
+            val file = root.resolve("c.json")
+            assertTrue(atomicCreate(file, text, noLink, three))
+            assertEquals(text, file.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRecordWhoseFolderListsButCannotBeEnteredIsUnknownNotAbsent() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 1))
+            val folder = root.resolve("sample")
+            // Names can be listed, but nothing inside can be looked at (no search permission).
+            folder.setExecutable(false)
+            try {
+                val names = folder.list()
+                org.junit.Assume.assumeTrue("cannot make the folder untraversable here",
+                    names != null && names.isNotEmpty() && runCatching { folder.resolve(names.first()).readText() }.isFailure)
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.has("sample", "run-1") }
+                org.junit.Assert.assertThrows(java.io.IOException::class.java) { store.saveIfAbsent(record("run-1", 9), null, RunKind.NORMAL) }
+            } finally {
+                folder.setExecutable(true)
+            }
+            assertEquals(1, folder.listFiles { f -> f.name.endsWith("-run-1.json") }!!.size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aRunWhoseSummaryIsMissingOrUnreadableStillCountsAndShows() {
+        val root = Files.createTempDirectory("run-store").toFile()
+        try {
+            val store = JsonRunStore(root)
+            store.save(record("run-1", 10))
+            store.save(record("run-2", 20))
+            val folder = root.resolve("sample")
+            val summaries = folder.listFiles { f -> f.name.endsWith(".summary.json") }!!.sortedBy { it.name }
+            summaries[0].delete()
+            summaries[1].writeText("{ not a summary")
+            assertEquals(2, store.countStartedBetween("sample", Instant.ofEpochSecond(0), Instant.ofEpochSecond(100)))
+            assertEquals(listOf("run-2", "run-1"), store.history("sample", 0, 10).records.map { it.id })
         } finally {
             root.deleteRecursively()
         }

@@ -64,7 +64,7 @@ import app.dalkak.ui.components.RoleLine
 import app.dalkak.ui.components.RunLine
 import app.dalkak.ui.components.matchesMacroYaml
 import app.dalkak.ui.components.presentedSteps
-import app.dalkak.ui.components.runStatusText
+import app.dalkak.ui.components.runLabelText
 import app.dalkak.ui.components.summary
 import app.dalkak.ui.icons.DalkakIcons
 import app.dalkak.ui.theme.LocalDalkakColors
@@ -104,7 +104,7 @@ fun RunDetailScreen(
                         tint = runColor(record.status),
                         modifier = Modifier.padding(end = 8.dp).size(24.dp),
                     )
-                    Text(runStatusText(record.status), style = MaterialTheme.typography.titleMedium)
+                    Text(runLabelText(stored.kind, record.status), style = MaterialTheme.typography.titleMedium)
                     if (record.dryRun) {
                         Text(
                             stringResource(R.string.run_detail_dry_run),

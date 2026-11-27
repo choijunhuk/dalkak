@@ -9,22 +9,59 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.time.Instant
 import java.util.Locale
 import java.util.logging.Logger
 
+/**
+ * Why a record exists. [NORMAL] records come from the engine. The others are written by the app when a
+ * run did not complete the normal way, so a trigger that fired always leaves a trace.
+ */
+enum class RunKind {
+    NORMAL,
+
+    /** The process died while the run was waiting or running. */
+    INTERRUPTED,
+
+    /** The trigger fired but the macro could not be started (unreadable, invalid). */
+    NOT_STARTED,
+
+    /** The trigger fired but the macro's queue was full or the trigger came too often. */
+    DROPPED,
+
+    /** The run was due while the device was off. */
+    MISSED,
+}
+
+/** What [RunStore.saveIfAbsent] did. */
+enum class SaveResult { SAVED, ALREADY_EXISTED }
+
 interface RunStore {
-    fun save(record: RunRecord, yamlHash: String?)
+    fun save(record: RunRecord, yamlHash: String?, kind: RunKind = RunKind.NORMAL)
+
+    /**
+     * Saves the record only when the macro has no record with this run id, as one step: the last line of
+     * defence for "one record per firing". The record already there is never replaced.
+     */
+    fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind = RunKind.NORMAL): SaveResult
+
+    /** True when the macro has a record (of any kind) with this run id. */
+    fun has(macroId: String, runId: String): Boolean
     fun listSummaries(macroId: String, limit: Int = 10): List<RunSummary>
     fun history(macroId: String, offset: Int, limit: Int): RunPage
     fun load(macroId: String, runId: String): StoredRun?
     fun countStartedBetween(macroId: String, start: Instant, end: Instant): Int
     fun deleteMacro(macroId: String)
+    fun listSystemIssuesSince(macroId: String, since: Instant): List<RunSummary>
 }
 
 private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
 
-data class StoredRun(val record: RunRecord, val yamlHash: String?)
+private fun readKind(json: JSONObject): RunKind =
+    if (json.has("kind")) RunKind.valueOf(json.getString("kind").uppercase()) else RunKind.NORMAL
+
+data class StoredRun(val record: RunRecord, val yamlHash: String?, val kind: RunKind = RunKind.NORMAL)
 data class RunPage(val records: List<RunSummary>, val nextOffset: Int?)
 
 data class RunSummary(
@@ -38,33 +75,91 @@ data class RunSummary(
     val dryRun: Boolean,
     val failureReason: String?,
     val yamlHash: String?,
+    val kind: RunKind = RunKind.NORMAL,
 )
 
 class JsonRunStore(
     private val directory: File,
+    /**
+     * Asked at every pruning: says whether a run id is still in the firing ledger (a firing whose record may be
+     * written again after a restart). Such a record is never pruned. If this throws (the ledger is unknown),
+     * nothing is pruned.
+     */
+    private val protect: () -> (String) -> Boolean = { { false } },
     private val pruneDelete: (File) -> Boolean = File::delete,
 ) : RunStore {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("실행 기록 폴더를 만들 수 없습니다.")
-        directory.listFiles()?.filter(File::isDirectory)?.forEach(::reconcile)
+        removeStaleTemporaries(directory)
+        directory.listFiles()?.filter(File::isDirectory)?.forEach { removeStaleTemporaries(it); reconcile(it) }
     }
 
     @Synchronized
-    fun save(record: RunRecord) = save(record, null)
+    fun save(record: RunRecord) = save(record, null, RunKind.NORMAL)
 
     @Synchronized
-    override fun save(record: RunRecord, yamlHash: String?) {
+    override fun save(record: RunRecord, yamlHash: String?, kind: RunKind) {
         val folder = folder(record.macroId)
         require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
         val file = File(folder, fileName(record))
-        atomicWrite(file, RunRecordJson.encode(record, yamlHash))
+        atomicWrite(file, RunRecordJson.encode(record, yamlHash, kind))
+        writeSummary(file, record, yamlHash, kind)
+        prune(folder, keep = file)
+    }
+
+    /**
+     * The full record is the result. A summary that cannot be written does not take the record back (that
+     * would turn a finished run into "interrupted"): it is written again at the next start ([reconcile]) or
+     * when the history asks for it ([summaryFor]).
+     */
+    private fun writeSummary(file: File, record: RunRecord, yamlHash: String?, kind: RunKind) {
         try {
-            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash)))
+            atomicWrite(summaryFile(file), summaryJson(summary(record, yamlHash, kind)))
         } catch (failure: IOException) {
-            if (!file.delete()) LOGGER.warning("실행 기록 저장 실패 후 파일 정리에 실패했습니다: ${file.name}")
-            throw failure
+            LOGGER.warning("실행 기록 요약을 쓰지 못했습니다. 기록은 남깁니다: ${file.name}: ${failure.message}")
         }
-        prune(folder)
+    }
+
+    @Synchronized
+    override fun saveIfAbsent(record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult {
+        val folder = folder(record.macroId)
+        require(RUN_ID.matches(record.id)) { "올바른 실행 id가 아닙니다." }
+        // Every store object of this folder in the process takes the same lock: the check and the create are one step.
+        synchronized(processLock(folder)) {
+            if (hasIn(folder, record.id)) return SaveResult.ALREADY_EXISTED
+            val file = File(folder, fileName(record))
+            val text = RunRecordJson.encode(record, yamlHash, kind)
+            if (!atomicCreate(file, text)) {
+                // The name is taken, by something that is not a readable record of this id (hasIn said no): a half
+                // written file of a crash is replaced, anything else (a folder) fails the save so it is tried again.
+                if (!file.isFile || !file.delete() || !atomicCreate(file, text)) throw IOException("기록 파일 이름을 쓸 수 없습니다: ${file.name}")
+            }
+            writeSummary(file, record, yamlHash, kind)
+            // The record just saved stays even when it is older than the newest 200: it is the proof that
+            // this firing has its result. The next save's pruning is the one that may remove it.
+            prune(folder, keep = file)
+            return SaveResult.SAVED
+        }
+    }
+
+    /** Throws [IOException] when the folder cannot be listed: "unknown" is never read as "none". */
+    @Synchronized
+    override fun has(macroId: String, runId: String): Boolean {
+        require(RUN_ID.matches(runId)) { "올바른 실행 id가 아닙니다." }
+        return hasIn(folder(macroId), runId)
+    }
+
+    /** A readable record file of [runId]. A file of that name that cannot be read is not a record. */
+    private fun hasIn(folder: File, runId: String): Boolean {
+        // Only a folder confirmed absent means "no record"; exists()/isFile read a failed stat as "not there".
+        if (Files.notExists(folder.toPath())) return false
+        // A name whose stat fails is read below, and that read failing is "unknown", not "absent": only a name proven
+        // to be a folder is passed over (isFile would also pass over the ones it could not look at).
+        val files = folder.listFiles { file -> FILE_NAME.matches(file.name) && !Files.isDirectory(file.toPath()) }
+            ?: throw IOException("실행 기록 폴더를 읽을 수 없습니다.")
+        return files.any { file ->
+            FILE_NAME.matchEntire(file.name)?.groupValues?.get(4) == runId && readStrict(file)?.record?.id == runId
+        }
     }
 
     @Synchronized
@@ -85,7 +180,7 @@ class JsonRunStore(
         val folder = folder(macroId)
         val files = retainedFiles(folder).asReversed().drop(offset)
         return RunPage(
-            files.take(limit).mapNotNull { readSummary(summaryFile(it)) },
+            files.take(limit).mapNotNull { summaryFor(it) },
             (offset + limit).takeIf { files.size > limit },
         )
     }
@@ -102,7 +197,8 @@ class JsonRunStore(
         val endMillis = end.toEpochMilli()
         return retainedFiles(folder(macroId)).count { file ->
             val millis = file.name.substringBefore('.').toLongOrNull()
-            millis != null && millis >= startMillis && millis < endMillis && summaryFile(file).isFile
+            // A record whose summary is missing (its write failed) still counts when the full record reads.
+            millis != null && millis >= startMillis && millis < endMillis && (summaryFile(file).isFile || read(file) != null)
         }
     }
 
@@ -112,10 +208,21 @@ class JsonRunStore(
             retainedFiles(folder(id)).asReversed().asSequence()
                 .filter { file -> FILE_NAME.matchEntire(file.name)?.groupValues?.get(3) == "F" }
                 .filter { file -> FILE_NAME.matchEntire(file.name)?.groupValues?.get(4) !in reviewedIds }
-                .take(10).mapNotNull { readSummary(summaryFile(it)) }
+                .take(10).mapNotNull { summaryFor(it) }
         }.filter { it.status == RunStatus.FAILED && it.id !in reviewedIds }
             .sortedWith(compareByDescending<RunSummary> { it.endedAt }.thenByDescending { it.id })
             .toList()
+
+    /** Newest first. Reads only the small summary files, newest back to [since]. */
+    @Synchronized
+    override fun listSystemIssuesSince(macroId: String, since: Instant): List<RunSummary> {
+        val sinceMillis = since.toEpochMilli()
+        return retainedFiles(folder(macroId)).asReversed().asSequence()
+            .takeWhile { (it.name.substringBefore('.').toLongOrNull() ?: 0L) >= sinceMillis }
+            .mapNotNull { summaryFor(it) }
+            .filter { it.kind != RunKind.NORMAL }
+            .toList()
+    }
 
     @Synchronized
     override fun deleteMacro(macroId: String) {
@@ -152,15 +259,15 @@ class JsonRunStore(
                         if (file.name != "${stored.record.id}.json") return@forEach
                         val safe = stored.record.withoutHttpRequestPayloads()
                         val migrated = File(folder, fileName(safe))
-                        atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
-                        atomicWrite(migrated, RunRecordJson.encode(safe, stored.yamlHash))
-                        atomicWrite(summaryFile(migrated), summaryJson(summary(safe, stored.yamlHash)))
+                        atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                        atomicWrite(migrated, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                        atomicWrite(summaryFile(migrated), summaryJson(summary(safe, stored.yamlHash, stored.kind)))
                         if (!file.delete()) LOGGER.warning("기존 실행 기록 정리에 실패했습니다: ${file.name}")
                     } else if (!summaryFile(file).isFile) {
                         read(file)?.let { stored ->
                             val safe = stored.record.withoutHttpRequestPayloads()
-                            atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash))
-                            atomicWrite(summaryFile(file), summaryJson(summary(safe, stored.yamlHash)))
+                            atomicWrite(file, RunRecordJson.encode(safe, stored.yamlHash, stored.kind))
+                            atomicWrite(summaryFile(file), summaryJson(summary(safe, stored.yamlHash, stored.kind)))
                         }
                     }
                 } catch (failure: IOException) {
@@ -170,16 +277,32 @@ class JsonRunStore(
         prune(folder)
     }
 
-    private fun prune(folder: File) {
-        recordFiles(folder).asReversed().drop(200).forEach { file ->
+    private fun prune(folder: File, keep: File? = null) {
+        val old = recordFiles(folder).asReversed().drop(200).filter { it != keep }
+        if (old.isEmpty()) {
+            pruneSidecars(folder)
+            return
+        }
+        val recoverable = try {
+            protect()
+        } catch (failure: Exception) {
+            LOGGER.warning("복구 원천을 알 수 없어 오래된 기록 정리를 미룹니다: ${failure.javaClass.simpleName}")
+            return
+        }
+        old.filter { it != keep && FILE_NAME.matchEntire(it.name)?.groupValues?.get(4)?.let(recoverable) != true }.forEach { file ->
             if (pruneDelete(file)) {
                 if (!pruneDelete(summaryFile(file)) && summaryFile(file).exists())
                     LOGGER.warning("오래된 실행 기록 요약을 지울 수 없습니다: ${file.name}")
             } else LOGGER.warning("오래된 실행 기록을 지울 수 없습니다: ${file.name}")
         }
+        pruneSidecars(folder)
+    }
+
+    /** Summaries whose record is gone (they are rebuilt from a record, never the other way round). */
+    private fun pruneSidecars(folder: File) {
         folder.listFiles { file -> file.isFile && file.name.endsWith(".summary.json") }?.forEach { sidecar ->
             val record = File(folder, sidecar.name.removeSuffix(".summary.json") + ".json")
-            if (FILE_NAME.matches(record.name) && !record.exists() && !pruneDelete(sidecar))
+            if (FILE_NAME.matches(record.name) && Files.notExists(record.toPath()) && !pruneDelete(sidecar))
                 LOGGER.warning("남은 실행 기록 요약을 지울 수 없습니다: ${sidecar.name}")
         }
     }
@@ -204,7 +327,7 @@ class JsonRunStore(
 
     private fun summaryFile(file: File) = File(file.parentFile, file.name.removeSuffix(".json") + ".summary.json")
 
-    private fun summary(record: RunRecord, yamlHash: String?) = RunSummary(
+    private fun summary(record: RunRecord, yamlHash: String?, kind: RunKind) = RunSummary(
         record.id, record.macroId, record.macroVersion, record.triggerType,
         record.startedAt, record.endedAt, record.status, record.dryRun,
         if (record.status == RunStatus.FAILED) record.errorMessage
@@ -212,6 +335,7 @@ class JsonRunStore(
             ?: record.steps.lastOrNull { it.attemptErrors.isNotEmpty() }?.attemptErrors?.lastOrNull()
         else null,
         yamlHash,
+        kind,
     )
 
     private fun summaryJson(summary: RunSummary) = JSONObject().apply {
@@ -225,7 +349,24 @@ class JsonRunStore(
         put("dryRun", summary.dryRun)
         put("failureReason", summary.failureReason ?: JSONObject.NULL)
         put("yamlHash", summary.yamlHash ?: JSONObject.NULL)
+        if (summary.kind != RunKind.NORMAL) put("kind", summary.kind.name.lowercase())
     }.toString()
+
+    /** The summary of a record file. A summary that is missing (its write failed) is made again from the record. */
+    private fun summaryFor(recordFile: File): RunSummary? {
+        val sidecar = summaryFile(recordFile)
+        if (Files.notExists(sidecar.toPath())) {
+            return read(recordFile)?.let { stored ->
+                val safe = stored.record.withoutHttpRequestPayloads()
+                writeSummary(recordFile, safe, stored.yamlHash, stored.kind)
+                summary(safe, stored.yamlHash, stored.kind)
+            }
+        }
+        // A summary that cannot be read must not hide the run: the full record says the same.
+        return readSummary(sidecar) ?: read(recordFile)?.let { stored ->
+            summary(stored.record.withoutHttpRequestPayloads(), stored.yamlHash, stored.kind)
+        }
+    }
 
     private fun readSummary(file: File): RunSummary? = try {
         val json = JSONObject(file.readText(Charsets.UTF_8))
@@ -234,6 +375,7 @@ class JsonRunStore(
             json.getString("triggerType"), Instant.parse(json.getString("startedAt")),
             Instant.parse(json.getString("endedAt")), RunStatus.valueOf(json.getString("status").uppercase()),
             json.getBoolean("dryRun"), json.nullableString("failureReason"), json.nullableString("yamlHash"),
+            readKind(json),
         )
         summary.takeIf {
             it.macroId == file.parentFile?.name &&
@@ -243,6 +385,23 @@ class JsonRunStore(
         null
     }
 
+    /**
+     * A record file in three kinds: the record (read, valid), null (read to the end and not a valid record
+     * of this folder: proven damage) or an [IOException] (the read failed: unknown, never "no record").
+     */
+    private fun readStrict(file: File): StoredRun? {
+        val text = file.readText(Charsets.UTF_8)
+        return try {
+            RunRecordJson.decodeStored(text).takeIf {
+                it.record.macroId == file.parentFile?.name &&
+                    (file.name == "${it.record.id}.json" || file.name == fileName(it.record))
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** For lists on screen: a record that cannot be read is left out here. Nothing that decides about a firing uses this. */
     private fun read(file: File): StoredRun? = try {
         RunRecordJson.decodeStored(file.readText(Charsets.UTF_8)).takeIf {
             it.record.macroId == file.parentFile?.name &&
@@ -251,6 +410,10 @@ class JsonRunStore(
     } catch (_: Exception) { null }
 
     private companion object {
+        private val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        fun processLock(folder: File): Any = locks.getOrPut(folder.canonicalPath) { Any() }
+
         val LOGGER: Logger = Logger.getLogger(JsonRunStore::class.java.name)
         val MACRO_ID = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
         val RUN_ID = Regex("[A-Za-z0-9-]+")
@@ -259,8 +422,8 @@ class JsonRunStore(
 }
 
 object RunRecordJson {
-    fun encode(record: RunRecord, yamlHash: String? = null): String =
-        encodeRecord(record, preserveNumberTypes = true, yamlHash = yamlHash)
+    fun encode(record: RunRecord, yamlHash: String? = null, kind: RunKind = RunKind.NORMAL): String =
+        encodeRecord(record, preserveNumberTypes = true, yamlHash = yamlHash, kind = kind)
 
     fun forClipboard(record: RunRecord, yamlHash: String? = null): String =
         encodeRecord(record, preserveNumberTypes = false, yamlHash = yamlHash)
@@ -268,7 +431,12 @@ object RunRecordJson {
     fun forClipboardIfSmall(record: RunRecord, yamlHash: String? = null, maxBytes: Int = 256 * 1024): String? =
         forClipboard(record, yamlHash).takeIf { it.toByteArray(Charsets.UTF_8).size <= maxBytes }
 
-    private fun encodeRecord(record: RunRecord, preserveNumberTypes: Boolean, yamlHash: String?): String = JSONObject().apply {
+    private fun encodeRecord(
+        record: RunRecord,
+        preserveNumberTypes: Boolean,
+        yamlHash: String?,
+        kind: RunKind = RunKind.NORMAL,
+    ): String = JSONObject().apply {
         put("id", record.id)
         put("macroId", record.macroId)
         put("macroVersion", record.macroVersion)
@@ -280,6 +448,7 @@ object RunRecordJson {
         put("errorMessage", record.errorMessage ?: JSONObject.NULL)
         put("droppedStepCount", record.droppedStepCount)
         if (yamlHash != null) put("yamlHash", yamlHash)
+        if (kind != RunKind.NORMAL) put("kind", kind.name.lowercase())
         put("steps", JSONArray().apply {
             record.steps.forEach { step ->
                 put(JSONObject().apply {
@@ -328,7 +497,7 @@ object RunRecordJson {
             errorMessage = value.nullableString("errorMessage"),
             droppedStepCount = value.getInt("droppedStepCount"),
         )
-        StoredRun(record, value.nullableString("yamlHash"))
+        StoredRun(record, value.nullableString("yamlHash"), readKind(value))
     }
 
     fun fields(values: Map<String, Any?>): String = jsonMap(values, preserveNumberTypes = false).toString(2)
