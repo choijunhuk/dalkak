@@ -23,6 +23,8 @@ import app.dalkak.triggers.BatteryCrossing
 import app.dalkak.triggers.TriggerEvents
 import app.dalkak.triggers.TriggerPlan
 import app.dalkak.triggers.TriggerSpec
+import app.dalkak.triggers.WifiEvent
+import app.dalkak.triggers.WifiWatcher
 import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +64,8 @@ class AndroidServicePort(private val context: Context) : ServicePort {
  * The foreground service. It keeps the process alive while an enabled macro waits for something that
  * needs a running app, and while any run is going on (even for macros that wait for nothing, like
  * `boot.completed`). It holds the receivers Android only delivers to a running app: battery level,
- * power connected/disconnected and the `intent.received` actions. Alarms, boot and clock changes are
+ * power connected/disconnected, the `intent.received` actions and the Wi-Fi network reports. Notifications come
+ * through the system-bound listener service (triggers/DalkakNotificationListener). Alarms, boot and clock changes are
  * manifest receivers and work without it.
  *
  * The type is `specialUse` (see docs/DEVLOG.md M3a).
@@ -182,7 +185,7 @@ internal class TriggerListeners(
     private val runtime: MacroRuntime,
     private val scope: CoroutineScope,
 ) {
-    private class Registered(val signature: Any, val receiver: BroadcastReceiver)
+    private class Registered(val signature: Any, val close: () -> Unit)
 
     private val registered = HashMap<String, Registered>()
 
@@ -209,6 +212,26 @@ internal class TriggerListeners(
                     triggers.fireAll({ it == spec }) { TriggerEvents.power(spec, null, now) }
                 }
             })
+        }
+        // The watcher keeps its own baseline, so a refresh that leaves Wi-Fi triggers in the plan leaves it alone too.
+        try {
+            keep("wifi", if (plan.usesWifi) true else null) {
+                val watcher = WifiWatcher(AndroidWifiPort(context, handler), HandlerWifiDelay(handler)) { event ->
+                    val spec = if (event == WifiEvent.CONNECTED) TriggerSpec.WifiConnected else TriggerSpec.WifiDisconnected
+                    val now = Instant.now()
+                    triggers.fireAll({ it == spec }) { TriggerEvents.wifi(spec, now) }
+                }
+                try {
+                    watcher.start()
+                } catch (failure: RuntimeException) {
+                    watcher.close()
+                    throw failure
+                }
+                Registered(Unit, watcher::close)
+            }
+        } catch (failure: RuntimeException) {
+            // Android refused the callback (too many registered, or no permission): the next refresh tries again.
+            java.util.logging.Logger.getLogger("TriggerListeners").warning("Wi-Fi 감시를 등록하지 못했습니다: ${failure.javaClass.simpleName}")
         }
         val actions = plan.registrations.mapNotNull { (it.spec as? TriggerSpec.IntentReceived)?.action }.toSet()
         keep("intent", if (intentTriggersEnabled && actions.isNotEmpty()) actions else null) {
@@ -238,7 +261,7 @@ internal class TriggerListeners(
         if (current != null && current.signature == signature) return
         current?.let { unregister(it) }
         val created = make()
-        registered[name] = Registered(signature, created.receiver)
+        registered[name] = Registered(signature, created.close)
     }
 
     private fun onBattery(intent: Intent) {
@@ -285,12 +308,10 @@ internal class TriggerListeners(
             context, receiver, filter, permission, handler,
             if (exported) ContextCompat.RECEIVER_EXPORTED else ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        return Registered(Unit, receiver)
+        return Registered(Unit) { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    private fun unregister(entry: Registered) {
-        runCatching { context.unregisterReceiver(entry.receiver) }
-    }
+    private fun unregister(entry: Registered) = entry.close()
 
     @Synchronized
     fun close() {

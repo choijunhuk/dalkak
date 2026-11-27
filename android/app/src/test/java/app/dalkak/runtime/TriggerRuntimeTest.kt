@@ -14,7 +14,9 @@ import app.dalkak.triggers.Firing
 import app.dalkak.triggers.FiringLedger
 import app.dalkak.triggers.LedgerJson
 import app.dalkak.triggers.LedgerState
+import app.dalkak.triggers.NotificationInfo
 import app.dalkak.triggers.Outcome
+import app.dalkak.triggers.ProblemKind
 import app.dalkak.triggers.Registration
 import app.dalkak.triggers.Stage
 import app.dalkak.triggers.TriggerEvents
@@ -103,6 +105,7 @@ class TriggerRuntimeTest {
             docs = { macros.listAll().macros.map { it.document } },
             unreadableIds = { macros.listAll().broken.map { it.id }.toSet() },
             listingKnown = listingKnown, bootCount = { device.bootCount }, intentEnabled = intentEnabled, zone = { utc }, waitMillis = waitMillis,
+            ownPackage = OWN_PACKAGE,
         )
 
         /** The same steps as `MacroRuntime.start`. */
@@ -145,6 +148,7 @@ class TriggerRuntimeTest {
 
     private fun firing(slot: AlarmSlot) = AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion)
 
+    private val OWN_PACKAGE = "app.dalkak"
     private val morning = Instant.parse("2026-11-27T07:00:00Z").toEpochMilli()
     private val dueToday = Instant.parse("2026-11-27T08:30:00Z").toEpochMilli()
     private val dueTomorrow = Instant.parse("2026-11-28T08:30:00Z").toEpochMilli()
@@ -836,6 +840,212 @@ class TriggerRuntimeTest {
         assertEquals(0, runBlocking { process.triggers.onIntent("app.test.GO", emptyMap(), true) })
         clock.elapsed += 31_000L
         assertEquals(1, runBlocking { process.triggers.onIntent("app.test.GO", emptyMap(), true) })
+    }
+
+    // ---- wifi.connected / wifi.disconnected ----
+
+    @Test
+    fun aWifiChangeStartsOnlyTheMacrosOfThatKindWithTheDocumentedValues() {
+        val seen = Collections.synchronizedList(mutableListOf<TriggerEvent>())
+        val process = Device().process(handler = ActionHandler { _, parameters -> seen += TriggerEvent("x", parameters); emptyMap() })
+        process.macros.save(yaml("up", "[{ wifi.connected: {} }]", title = "{{trigger.fired_at}}"))
+        process.macros.save(yaml("down", "[{ wifi.disconnected: {} }]"))
+        process.start()
+        assertEquals(2, process.triggers.plan.registrations.size)
+        val now = Instant.parse("2026-11-28T01:00:00Z")
+        process.triggers.fireAll({ it == TriggerSpec.WifiConnected }) { TriggerEvents.wifi(TriggerSpec.WifiConnected, now) }
+        process.idle()
+        assertEquals("wifi.connected", process.records("up").single().triggerType)
+        assertEquals(RunStatus.SUCCESS, process.records("up").single().status)
+        assertTrue(process.records("down").isEmpty())
+        assertEquals(now.toString(), seen.single().values["title"])
+    }
+
+    @Test
+    fun aWifiMacroWithANameIsNotInThePlanAndSoNeverRuns() {
+        val process = Device().process()
+        process.macros.save(yaml("named", "[{ wifi.connected: { ssid: Home } }]"))
+        process.start()
+        assertTrue(process.triggers.plan.registrations.isEmpty())
+        assertEquals(listOf(ProblemKind.SSID_NOT_SUPPORTED), process.triggers.plan.problems.map { it.kind })
+        process.triggers.fireAll({ it == TriggerSpec.WifiConnected }) { TriggerEvents.wifi(TriggerSpec.WifiConnected, Instant.EPOCH) }
+        process.idle()
+        assertTrue(process.records("named").isEmpty())
+    }
+
+    // ---- notification.received ----
+
+    private fun notification(
+        key: String = "k1", app: String = "com.bank", title: String = "신한", text: String = "입금 10,000원",
+        ongoing: Boolean = false, summary: Boolean = false,
+    ) = NotificationInfo(key, app, title, text, morning, ongoing, summary)
+
+    private val bankYaml = yaml(
+        "bank", "[{ notification.received: { app: com.bank, text_contains: DEPOSIT } }]", title = "{{trigger.text}}|{{trigger.package}}|{{trigger.title}}",
+    )
+
+    /** The listener's call, and the wait for what it hands to the I/O thread. */
+    private fun receive(process: Process, info: NotificationInfo) {
+        runBlocking { process.triggers.receiveNotification(info)?.join() }
+    }
+
+    @Test
+    fun aMatchingNotificationStartsTheMacroWithItsValuesAndOthersDoNot() {
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val process = Device().process(handler = ActionHandler { _, parameters -> seen += parameters.getValue("title") as String; emptyMap() })
+        process.macros.save(bankYaml)
+        process.start()
+        runBlocking {
+            assertEquals(1, process.triggers.onNotification(notification(text = "A deposit of 10,000")))
+            // Another app, another text, and text only in another case: the app and the substring decide.
+            assertEquals(0, process.triggers.onNotification(notification(app = "com.chat", text = "deposit")))
+            assertEquals(0, process.triggers.onNotification(notification(text = "출금")))
+            assertEquals(1, process.triggers.onNotification(notification(text = "deposit again", title = "T")))
+        }
+        process.idle()
+        // The engine reads the values as written on the trigger.
+        assertEquals(setOf("A deposit of 10,000|com.bank|신한", "deposit again|com.bank|T"), seen.toSet())
+        assertEquals(2, process.records("bank").size)
+        assertTrue(process.records("bank").all { it.triggerType == "notification.received" && it.status == RunStatus.SUCCESS })
+    }
+
+    @Test
+    fun theAppsOwnOngoingAndSummaryNotificationsStartNothing() {
+        val process = Device().process()
+        process.macros.save(yaml("any", "[{ notification.received: {} }]"))
+        process.start()
+        receive(process, notification(app = OWN_PACKAGE))
+        receive(process, notification(key = "o", ongoing = true))
+        receive(process, notification(key = "s", summary = true))
+        process.idle()
+        assertTrue(process.records("any").isEmpty())
+        receive(process, notification(key = "ok"))
+        process.waitUntil("one run") { process.records("any").size == 1 }
+    }
+
+    @Test
+    fun theSameNotificationAgainRunsOnceAndAChangeOrARemovalRunsAgain() {
+        val ran = AtomicInteger()
+        val process = Device().process(handler = countingHandler(ran))
+        process.macros.save(yaml("any", "[{ notification.received: {} }]"))
+        process.start()
+        receive(process, notification(text = "one"))
+        receive(process, notification(text = "one"))
+        receive(process, notification(text = "one"))
+        process.idle()
+        assertEquals(1, ran.get())
+        receive(process, notification(text = "two"))
+        process.idle()
+        assertEquals(2, ran.get())
+        process.triggers.notificationRemoved("k1")
+        receive(process, notification(text = "two"))
+        process.idle()
+        assertEquals(3, ran.get())
+    }
+
+    @Test
+    fun aNotificationShowingWhenTheListenerBindsIsNotRunAgainWhenPostedAgainWithTheSameContent() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("any", "[{ notification.received: {} }]"))
+        first.start()
+        // The process died; a new one is started by the listener binding and finds the notification still showing.
+        val ran = AtomicInteger()
+        val second = device.process(handler = countingHandler(ran))
+        second.start()
+        second.triggers.notificationsShowing(listOf(notification(text = "one")))
+        receive(second, notification(text = "one"))
+        second.idle()
+        assertEquals(0, ran.get())
+        receive(second, notification(text = "two"))
+        second.waitUntil("the changed one ran") { ran.get() == 1 }
+        second.idle()
+    }
+
+    @Test
+    fun aMacroWithTheSameWifiTriggerTwiceRunsOncePerChange() {
+        val ran = AtomicInteger()
+        val process = Device().process(handler = countingHandler(ran))
+        process.macros.save(yaml("twice", "[{ wifi.connected: {} }, { wifi.connected: {} }]"))
+        process.start()
+        assertEquals(2, process.triggers.plan.registrations.size)
+        process.triggers.fireAll({ it == TriggerSpec.WifiConnected }) { TriggerEvents.wifi(TriggerSpec.WifiConnected, Instant.EPOCH) }
+        process.idle()
+        assertEquals(1, ran.get())
+        assertEquals(1, process.records("twice").size)
+    }
+
+    @Test
+    fun theNotificationQueueIsBoundedKeepsTheFirstAndRefusesTheRest() {
+        val device = Device()
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val process = device.process(maxPending = 100, handler = ActionHandler { _, parameters -> seen += parameters.getValue("title") as String; emptyMap() })
+        process.macros.save(yaml("any", "[{ notification.received: {} }]", title = "{{trigger.text}}"))
+        // Not started: the notifications wait for the plan.
+        val limit = TriggerRuntime.NOTIFICATION_QUEUE_LIMIT
+        val jobs = (0 until limit + 10).map { n -> process.triggers.receiveNotification(notification(key = "k$n", text = "m$n")) }
+        assertEquals(limit, jobs.count { it != null })
+        assertTrue(jobs.take(limit).all { it != null } && jobs.drop(limit).all { it == null })
+        process.start()
+        runBlocking { withTimeout(10_000) { jobs.filterNotNull().forEach { it.join() } } }
+        process.idle()
+        // The macro's own limit lets the first twenty to come through (the queue hands them over in order; the runs
+        // themselves may overlap, so only which ones ran is checked).
+        assertEquals((0 until TriggerRuntime.NOTIFICATION_LIMIT).map { "m$it" }.toSet(), seen.toSet())
+        // Room again once the queue has drained; a refused one was not counted as seen.
+        assertNotNull(process.triggers.receiveNotification(notification(key = "k$limit", text = "m$limit")))
+    }
+
+    @Test
+    fun oneNotificationStartsEveryMatchingMacroInOneLedgerWrite() {
+        val device = Device()
+        val process = device.process()
+        listOf("a", "b", "c").forEach { process.macros.save(yaml(it, "[{ notification.received: {} }, { notification.received: { app: com.bank } }]")) }
+        process.macros.save(yaml("other", "[{ notification.received: { app: com.chat } }]"))
+        process.start()
+        val written = Collections.synchronizedList(mutableListOf<String>())
+        device.ledgerFile.afterWrite = { written += it }
+        // Two triggers of one macro match: still one run each.
+        assertEquals(3, runBlocking { process.triggers.onNotification(notification()) })
+        assertEquals(3, LedgerJson.decode(written.first()).firings.values.count { it.typeId == "notification.received" })
+        process.idle()
+        assertEquals(1, process.records("a").size)
+        assertTrue(process.records("other").isEmpty())
+    }
+
+    @Test
+    fun aMacroRunsTwentyTimesAMinuteFromNotificationsWithOneNoteForTheRest() {
+        val clock = FakeClock(morning)
+        val ran = AtomicInteger()
+        val process = Device(clock).process(maxPending = 100, handler = countingHandler(ran))
+        process.macros.save(yaml("chat", "[{ notification.received: {} }]"))
+        process.start()
+        repeat(35) { n -> runBlocking { process.triggers.onNotification(notification(key = "k$n", text = "m$n")) } }
+        process.idle()
+        assertEquals(TriggerRuntime.NOTIFICATION_LIMIT, ran.get())
+        val dropped = process.records("chat").filter { it.kind == RunKind.DROPPED }
+        assertEquals(1, dropped.size)
+        assertEquals("notification.received", dropped.single().triggerType)
+        clock.elapsed += 61_000L
+        assertEquals(1, runBlocking { process.triggers.onNotification(notification(key = "later", text = "later")) })
+    }
+
+    @Test
+    fun aNotificationThatArrivesBeforeTheStartIsKeptAndRunsAfterIt() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("any", "[{ notification.received: {} }]"))
+        // A new process, woken by the listener binding: the notification comes before the plan exists.
+        val second = device.process()
+        val waiting = second.triggers.receiveNotification(notification(text = "early"))!!
+        Thread.sleep(100)
+        assertTrue(waiting.isActive)
+        assertTrue(second.records("any").isEmpty())
+        second.start()
+        runBlocking { withTimeout(5_000) { waiting.join() } }
+        second.waitUntil("the early notification ran") { second.records("any").size == 1 }
+        second.idle()
+        assertEquals(RunStatus.SUCCESS, second.records("any").single().status)
     }
 
     // ---- boot ----

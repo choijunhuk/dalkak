@@ -24,6 +24,7 @@ import app.dalkak.store.StoredRun
 import app.dalkak.triggers.FiringLedger
 import app.dalkak.triggers.LedgerJson
 import app.dalkak.triggers.LedgerState
+import app.dalkak.triggers.NotificationInfo
 import app.dalkak.triggers.Stage
 import app.dalkak.triggers.TriggerEvents
 import app.dalkak.triggers.TriggerSpec
@@ -311,8 +312,8 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         val whenClause = when (id) {
             "m1" -> "[{ time.at: { at: \"${listOf("06:30", "07:10", "08:00", "09:45")[n % 4]}\" } }]"
             "m2" -> "[{ time.every: { interval: \"${listOf("15m", "40m")[n % 2]}\" } }, { power.connected: {} }]"
-            else -> if (n % 2 == 0) "[{ boot.completed: {} }, { intent.received: { action: app.sim.GO } }, { battery.level: { percent: 20 } }]"
-            else "[{ intent.received: { action: app.sim.GO } }, { boot.completed: {} }]"
+            else -> if (n % 2 == 0) "[{ boot.completed: {} }, { intent.received: { action: app.sim.GO } }, { battery.level: { percent: 20 } }, { notification.received: { app: app.sim.chat } }]"
+            else "[{ intent.received: { action: app.sim.GO } }, { boot.completed: {} }, { notification.received: { text_contains: DEPOSIT } }]"
         }
         val enabled = if (n >= 100) "\nenabled: false" else ""
         return "dalkak: 1\nid: $id\nname: $id\nversion: 1.0.$n$enabled\nwhen: $whenClause\ndo:\n  - notify: { title: '{{run.id}}', text: '{{macro.version}}' }\n"
@@ -482,7 +483,8 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             roll < 93 -> "manual ${pick()} ${random.nextBoolean()}"
             roll < 96 -> "resubmit"
             roll < 98 -> "resettle"
-            else -> "tick"
+            roll < 104 -> "tick"
+            else -> "notification"
         }
     }
 
@@ -522,6 +524,15 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
                 p.pump()
             }
             "intent" -> p.launch { p.triggers.onIntent("app.sim.GO", emptyMap(), senderTrusted = true) }
+            // A notification from the listener: a few keys and contents, so repeats, updates and non-matching ones all happen.
+            "notification" -> {
+                val key = "k${random.nextInt(3)}"
+                val text = listOf("Deposit 10,000", "deposit again", "hello")[random.nextInt(3)]
+                val from = listOf("app.sim.chat", "app.sim.other")[random.nextInt(2)]
+                p.triggers.receiveNotification(NotificationInfo(key, from, "title", text, clock.wallMillis))
+                if (random.nextInt(4) == 0) p.triggers.notificationRemoved(key)
+                p.pump()
+            }
             // A boot clears every alarm. The counter usually goes up; a reset or a restore can make it go down and come back.
             "reboot" -> {
                 alarms.pending.clear()
@@ -783,6 +794,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             "time", "clockback", "deliver", "redeliver", "power", "battery", "intent", "reboot", "boot", "kill", "wake",
             "ledgerwrite", "ledgerread", "storewrite", "storeread", "storedelete", "macrodelete", "macrolist", "unreadable",
             "alarmrefuse", "toggle", "delete", "recreate", "edit", "screen", "finish", "fill", "manual", "resubmit", "resettle", "tick",
+            "notification",
         )
     }
 }

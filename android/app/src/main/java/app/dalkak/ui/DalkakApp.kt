@@ -199,6 +199,8 @@ fun DalkakApp(state: DalkakState) {
                                 )
                             HealthAction.OPEN_POLICY_SETTINGS ->
                                 openSettings(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                            HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS ->
+                                openSettings(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                             null -> Unit
                         }
                     }

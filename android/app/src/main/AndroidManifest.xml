@@ -57,6 +57,17 @@
                 android:value="Waits for the battery, power, clock and broadcast triggers of macros the user created and enabled, and runs those macros." />
         </service>
 
+        <!-- notification.received. The system binds it once the user allows notification access. Not exported (as in the platform's example): the system server may bind it, and the permission keeps other apps from it. -->
+        <service
+            android:name=".triggers.DalkakNotificationListener"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".triggers.AlarmReceiver"
             android:exported="false" />

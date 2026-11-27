@@ -561,3 +561,73 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - `writeThenSync`에서 파일 쓰기 뒤 목록 읽기가 실패하면 결과가 `WRITE_FAILED`인데 파일은 이미 바뀌었다(재시도는 멱등).
 - `clipboard.set`·`tts.speak`의 텍스트는 비밀 변수가 아니면 실행 기록 입력 요약에 평문으로 남는다(설계대로). 편집기에서 비밀 변수 사용을 안내할 것.
 - `vibrate` 액션 미구현(`VIBRATE` 권한 미승인). `sms.send`는 `full` 판 조각에서.
+
+## 2026-11-28 M3b-2 알림·Wi-Fi 트리거
+
+트리거 `wifi.connected`, `wifi.disconnected`, `notification.received`를 구현했다. 설계서 6절의 대표 예시(알림 → `http.request`, `{{trigger.text}}`)가 처음 동작한다. 레지스트리 정의는 그대로고(엔진 변경 없음), 편집기에서 세 트리거의 "아직 실행되지 않아요"가 사라졌다(`ANDROID_TRIGGER_IDS`).
+
+### 트리거가 채우는 `trigger.*` 값 (M3a 표에 이어서)
+
+| 트리거 | 값 |
+|---|---|
+| `wifi.connected`, `wifi.disconnected` | `fired_at` |
+| `notification.received` | `package`(보낸 앱), `title`, `text`, `posted_at`(보낸 앱이 올린 시각), `fired_at` |
+
+엔진은 트리거 값의 이름을 정의하지 않고 그대로 읽으므로 엔진은 바꾸지 않았다(`{{trigger.text}}`는 이미 내장 참조).
+
+### `wifi.connected` / `wifi.disconnected`
+
+- 서비스 안에서 `ConnectivityManager.registerNetworkCallback`(전송 방식 Wi-Fi, 서비스의 `HandlerThread` 핸들러)으로 받는다. 순수 로직은 `WifiWatcher`, 플랫폼 호출은 `WifiNetworkPort`/`WifiDelay` 뒤(`AndroidWifiPort`)에 둬서 JVM에서 시험한다.
+- **기준선**: 등록 직전에 지금 연결된 Wi-Fi 네트워크를 읽어 기준으로 삼는다(`allNetworks`는 API 31에서 deprecated지만 "지금 상태"를 얻는 방법이 이것뿐이라 `@Suppress`로 쓴다. 변화 통지는 콜백이 맡는다). 등록 직후 Android가 이미 연결된 네트워크를 `onAvailable`로 알려 주는데 기준선에 있는 네트워크이므로 연결로 세지 않는다. 상태가 바뀔 때만 발동한다: 연결 중에 또 다른 Wi-Fi가 붙거나 같은 보고가 반복돼도 발동하지 않는다(네트워크 집합이 비었다가 차는 순간만 변화). 계획이 바뀌어도 Wi-Fi 트리거가 계속 있으면 감시자는 그대로라 기준선이 유지되고, Wi-Fi 트리거가 모두 사라졌다가 다시 생기면 새 기준선을 잡는다(배터리와 같다).
+- **깜빡임**: 연결은 즉시 발동하고, 해제는 5초(`WifiWatcher.GRACE_MILLIS`) 기다린다. 그 안에 Wi-Fi가 다시 붙으면(AP 사이 로밍, 공유기가 무선을 재시작) 연결도 해제도 발동하지 않는다. 이유: 이 처리가 없으면 한 번 깜빡일 때 `disconnected`와 `connected` 매크로가 둘 다 돈다. 대가는 `wifi.disconnected`가 5초 늦는 것이다. 값은 로밍 재결합이 보통 2~3초 안에 끝나는 점에서 잡았고 기기에서 조정할 수 있다.
+- **`ssid`**: 읽으려면 위치 권한이 필요해 이번 범위 밖이다. `ssid`를 적은 트리거는 계획 단계에서 `SSID_NOT_SUPPORTED`로 등록하지 않고(조용히 모든 Wi-Fi에서 도는 것이 가장 나쁜 결과라서), 상태 점검에 "Wi-Fi 이름을 적은 트리거 N개는 아직 지원하지 않아 등록하지 않았어요"(해당 매크로 열기 버튼)로 올리고, 편집기의 트리거 시트에도 같은 이유를 보인다. 기존 `wifi.is_connected` 조건은 실행 시점에 실패하지만 트리거는 실행 전에 알 수 있어 등록 단계에서 막았다.
+- **`ACCESS_WIFI_STATE`는 선언하지 않았다.** 공식 문서(developer.android.com/reference/android/net/ConnectivityManager)에서 `registerNetworkCallback`(Handler 변형, API 26), `getAllNetworks`, `getNetworkCapabilities`가 요구하는 권한은 `ACCESS_NETWORK_STATE` 하나다. `ACCESS_WIFI_STATE`는 `WifiManager`(연결 정보, SSID)용인데 이 앱은 쓰지 않는다. 레지스트리의 `permissions`는 그대로 뒀다(권한 도출은 엔진 쪽이고 이 값을 고치면 편집기의 권한 안내가 달라진다). `AppManifestTest`가 `ACCESS_WIFI_STATE`와 위치 권한이 없음을 고정한다.
+- 등록이 거부되면(콜백 수 한도, `SecurityException`) 서비스를 죽이지 않고 경고만 남기고 다음 갱신에 다시 시도한다.
+- 한계: 서비스가 꺼져 있던 동안의 변화는 놓친다(서비스를 시작할 때 기준선을 다시 잡는다). 인터넷에 검증되지 않은 Wi-Fi도 연결로 센다(`wifi.is_connected`는 기본 네트워크 기준이라 다르다). VPN, 제한된 네트워크는 요청에서 빠진다(기본 `NetworkRequest.Builder` 조건).
+
+### `notification.received`
+
+- `DalkakNotificationListener`(`NotificationListenerService`)를 매니페스트에 선언했다. `android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"`와 `NotificationListenerService` 액션 필터. **`exported`는 `false`다.** 공식 문서(developer.android.com/reference/android/service/notification/NotificationListenerService)의 선언 예가 `android:exported="false"`이고, 시스템 서버는 내보내지 않은 서비스도 묶을 수 있다. 그래서 병합 매니페스트 허용 목록(`app/build.gradle.kts`)에는 보호 수단 없는 비공개(`"-"`)로 적었고 내보낸 구성요소는 여전히 런처 액티비티뿐이다. 문서의 "모든 콜백은 메인 스레드"(API 24 이상)에 따라 리스너는 읽어서 넘기기만 하고 장부 쓰기는 런타임이 IO로 한다(`TriggerRuntime.receiveNotification`).
+- **서비스 필요 여부**: 알림 접근이 허용되면 시스템이 리스너를 묶어 프로세스를 살려 두고 시작시키므로 `notification.received`만 쓰는 매크로는 포그라운드 서비스를 요구하지 않는다(`needsService`가 `Boot`처럼 제외, 알림창의 "기다리는 매크로 N개"에도 안 센다). 실행 중인 매크로가 있으면 기존대로 서비스가 뜬다.
+- **사용자 허용**: 상태 점검에 "알림을 받으면 실행하는 매크로가 있지만 알림 접근이 꺼져 있어요" 항목과 `ACTION_NOTIFICATION_LISTENER_SETTINGS`를 여는 버튼을 더했다. 허용 여부는 `NotificationManagerCompat.getEnabledListenerPackages`로 읽는다(새 의존성 아님).
+- **필터**: `app`은 패키지 이름 정확히 일치(앞뒤 공백은 지움, 비우면 모든 앱), `text_contains`는 제목 또는 본문에 들어 있는지 **대소문자를 가리지 않는 부분 문자열**(패턴 아님. Kotlin `ignoreCase`는 글자별 비교라 기기 언어에 영향받지 않는다). `{{ }}` 템플릿이거나 문자열이 아니면 `UNRESOLVED_VALUE`로 등록하지 않고 상태 점검의 "트리거를 등록하지 못했어요"에 올린다(알림이 오기 전에는 풀 수 없다). 본문은 확장 텍스트(`EXTRA_BIG_TEXT`)가 있으면 그것을, 없으면 `EXTRA_TEXT`를 쓴다.
+- **무시하는 알림**: 이 앱 자신의 알림(자기 알림으로 무한 반복을 막음. 포그라운드 서비스 알림도 여기 해당), 진행 중(`FLAG_ONGOING_EVENT`: 재생기·다운로드·통화는 계속 바뀌지만 "받은" 것이 아니다), 그룹 요약(`FLAG_GROUP_SUMMARY`: 요약 아래 개별 알림이 따로 오므로 같은 메시지로 두 번 도는 것을 막는다). 요약 알림만 보고 싶은 사용자는 아직 없다고 보고 단순하게 갔다.
+- **같은 알림의 갱신**: 같은 key에 같은 내용(앱 패키지·제목·본문)이 다시 오면 발동하지 않고, 내용이 바뀌면 발동한다(`NotificationDedupe`, 최근 256개 key 기억). 알림이 지워지면(`onNotificationRemoved`) 그 key를 잊어서 같은 key로 올라온 새 알림은 발동한다. 앱이 같은 알림을 이유 없이 다시 올리거나 리스너가 다시 붙을 때 되풀이되는 것을 막으면서, 같은 문구의 새 알림은 놓치지 않기 위해서다. 판정은 메인 스레드에서 순서대로 동기적으로 하고(비동기로 미루면 올림·지움 순서가 뒤집힌다), 그 뒤 일을 IO로 넘긴다.
+- **개인 정보**: 제목·본문은 설계서 8절 `medium` 위험도대로 트리거 값에 담긴다. 한 값은 4096자(`MAX_EXTRA_TEXT`, 서로게이트 쌍을 자르지 않음)로 자른다. 실행 기록이 한 값을 8192자까지 남기므로(`SecretMask`) 기록이 이 값을 다시 자르지 않는다. 필터는 자르기 전 전체 내용으로 비교한다. `Log.*`/`java.util.logging`에는 알림 내용을 남기지 않는다(리스너·런타임 모두). 내용이 실행 기록의 입력 요약에 남는 것은 `clipboard.set`·`tts.speak`와 같이 설계대로다.
+- **매크로당 분당 20회**(`TriggerRuntime.NOTIFICATION_LIMIT`). `intent.received`의 6회보다 넉넉하게: 채팅방은 1분에 수십 개가 오지만 사람이 읽는 속도보다 빠른 매크로 실행은 기기를 지치게 하고 실행 기록 보관(200건)을 밀어낸다. 넘으면 창마다 "버려짐" 1건("알림이 너무 자주 와서 이후 알림은 무시했어요. 1분에 20번까지만 실행해요"). 이 한도 로직을 `intent.received`와 하나(`fireLimited`)로 합쳤고 인텐트의 동작은 그대로다.
+- **런타임 준비 전 도착**: 리스너가 프로세스를 먼저 시작시키므로 알림이 계획보다 먼저 올 수 있다. `onNotification`은 계획이 게시될 때까지 기다리고(알림은 메모리에서 대기), 계획이 게시되면 곧바로 장부에 ARRIVED로 받아들이고, 실행은 기존 발동처럼 시작 복구가 끝난 뒤(`submitWhenRecovered`)에 한다. 한계: 알림이 오고 계획이 게시되기 전에 프로세스가 죽으면 그 알림은 장부에 없어 사라진다(알람처럼 장부에 먼저 적으려면 어떤 매크로가 맞는지 알아야 하는데 그 정보가 계획에 있다). 다음 알림은 정상이다.
+- 한 알림이 여러 매크로를 발동하면 `acceptAll` 한 번(장부 쓰기 한 번)으로 묶는다. 한 매크로의 트리거가 여럿 맞아도 그 매크로는 한 번만 돈다(인텐트와 같은 규칙).
+
+### 테스트
+
+- `NotificationTriggersTest`(필터, 대소문자, 자기·ongoing·요약, 같은 key 갱신, 지움, 용량), `WifiWatcherTest`(기준선, 상태 변화만, 깜빡임, 둘 중 하나 끊김, 닫기), `TriggerPlanTest`(계획 단계: `ssid` 거부, 템플릿 거부, 서비스 불필요, 값 필드, 자르기), `TriggerRuntimeTest`(값 전달, 한도와 버려짐 기록, 한 번의 장부 쓰기, 시작 전 도착), `HealthCheckTest`, `AppManifestTest`, `FiringSimulationTest`(알림 도착 사건 `notification`을 무작위 사건에 추가, 기존 불변식 그대로).
+
+### 확인하지 못한 것
+
+플랫폼 호출(`AndroidWifiPort`, `DalkakNotificationListener`)과 시스템이 리스너를 묶고 풀어 주는 동작은 JVM으로 확인할 수 없다. 에뮬레이터에서 확인할 것: 알림 접근 허용 후 알림 발동, 허용 해제 시 상태 점검, Wi-Fi 끄기·켜기, 5초 안 재연결 때 발동 없음, 서비스 시작 시 이미 연결된 Wi-Fi가 연결로 세지지 않음.
+
+### 리뷰 1회차 반영
+
+1. **Wi-Fi 기준선과 등록 사이의 끊김.** 순서를 바꿨다: 콜백을 먼저 등록하고, 등록 직후 들어오는 보고(이미 있던 네트워크를 알리는 `onAvailable` 포함)는 `starting` 동안 모아 두며, 그 뒤에 현재 상태(`current()`)로 기준선을 맞추고 모아 둔 보고를 순서대로 처리한다. 등록 뒤의 변화는 콜백이 알리므로 기준선과 등록 사이에 빠지는 틈이 없다. 시작 시 이미 연결된 상태는 기준선이라 "연결" 발동으로 세지 않는 규칙은 그대로다(`announced`는 기준선에서 정한다).
+2. **알림 재게시와 중복 제거 캐시.** `onListenerConnected`에서 `getActiveNotifications()`로 지금 떠 있는 알림을 발동 없이 캐시에 채운다(`NotificationDedupe.remember`). 캐시에서 빼는 것은 `onNotificationRemoved`의 key뿐이고, 조회로 순서가 바뀌던 접근 순서 LRU를 삽입 순서로 바꿨다(다시 올라온 key만 가장 새것이 된다). 상한은 **4096**: Android는 앱당 떠 있는 알림 수를 제한하고(플랫폼 소스의 `MAX_PACKAGE_NOTIFICATIONS`가 50. 공개 문서에서는 확인하지 못했고 소스 기억에 의존한다) 알림을 올리는 앱은 기기당 수십 개이므로 떠 있을 수 있는 알림은 많아야 수백 개다. 그 열 배 넘게 잡아도 항목당 key + 32바이트라 1MB 안팎이다. 넘치면 가장 오래 전에 올라온 key부터 잊는다. 내용은 SHA-256 지문(패키지·제목·본문·짧은 본문, 필드마다 길이를 붙여 이어 붙임 방지)으로만 들고 있어 긴 본문이 메모리에 남지 않는다. 방어 쪽 선택: 리스너가 연결될 때 이미 떠 있던 알림은 프로세스가 죽어 있던 동안 올라온 것이라도 "본 것"으로 친다(시스템은 연결 때 `onNotificationPosted`를 다시 보내지 않으므로 어차피 못 받던 알림이고, 같은 알림으로 두 번 실행하지 않는 쪽이 낫다). `getActiveNotifications()`가 실패하면(보안 예외 등) 캐시가 빈 채로 두고 반복 한 번의 발동을 감수한다.
+3. **같은 Wi-Fi 트리거가 둘인 매크로.** `fireAll`이 매크로별로 하나만 받는다(`distinctBy macroId`, 알림 경로와 같은 규칙). 전원 트리거에도 같은 규칙이 적용된다.
+4. **펼친 알림 줄의 키워드.** 리스너가 `EXTRA_BIG_TEXT`, 없으면 `EXTRA_TEXT_LINES`(줄바꿈으로 이음), 없으면 `EXTRA_TEXT`를 `trigger.text`로 쓰고, 필터는 제목·`trigger.text`·짧은 본문(`EXTRA_TEXT`) 셋 모두에서 찾는다(`NotificationInfo.shortText`). **`trigger.text`는 펼친 본문**으로 정했다: 매크로가 쓰려는 것은 메시지 전체이고(예: 그대로 `http.request`로 보냄), 짧은 줄은 보내는 앱이 잘라 낸 것이다. 길이 상한은 그대로 한 값 4096자(`MAX_EXTRA_TEXT`). 필터는 자르기 전 전체로 비교한다.
+5. **메인 스레드의 디스크 대기.** `WifiWatcher`가 락을 쥔 채 콜백(`onEvent` → `fireAll` → 장부 쓰기)을 부르지 않는다. 상태 변경은 락 안에서 하고 사건은 락을 푼 뒤 넘긴다(`available`, `settle`, `start`). `close()`가 장부 `fsync`를 기다리지 않는다.
+6. **알림 접수 대기열의 상한.** 알림마다 코루틴을 띄우던 것을 `TriggerRuntime.NOTIFICATION_QUEUE_LIMIT = 64`개짜리 대기열과 소비자 하나로 바꿨다. 순서가 유지된다(이전엔 IO 스레드 여럿이라 순서도 보장되지 않았다). 값 64: 바쁜 채팅방이 시작이 끝나기 전에 올리는 양보다 넉넉하고, 본문을 붙든 채 쌓이는 양을 64개로 막는다. 넘치면 **새로 온 알림을 버린다**(가장 오래된 것이 먼저 처리되어야 순서가 맞고, 새것을 버리는 쪽이 이미 대기 중인 것의 결과를 바꾸지 않는다). 버린 알림은 "본 것"으로 적지 않아 나중에 같은 알림이 다시 오면 처리된다. 대기열 앞단은 메인 스레드이고 계획이 아직 없을 수도 있어 어느 매크로에 "버려짐" 기록을 남길지 알 수 없고 장부 쓰기를 메인에서 할 수도 없으므로 **기록은 남기지 않고** 로그에 내용 없이 건수만 남긴다(처음 버릴 때 한 줄, 대기열이 풀리면 총 건수).
+7. **병합 매니페스트 검사.** `verifyMergedManifest<Variant>`가 리스너 서비스의 `android:permission`이 `BIND_NOTIFICATION_LISTENER_SERVICE`이고 인텐트 필터에 `android.service.notification.NotificationListenerService` 액션이 있는지 모든 변형에서 확인한다.
+
+테스트: `WifiWatcherTest`(등록 사이 끊김 뒤에도 다음 연결·해제 발동, 등록 중 보고는 기준선까지 대기, 락 밖 전달), `NotificationTriggersTest`(안 보이는 줄의 키워드, `remember`, 접근으로 순서가 바뀌지 않음), `TriggerRuntimeTest`(리스너가 다시 묶인 뒤 같은 내용 재게시는 발동하지 않고 바뀌면 발동, 같은 Wi-Fi 트리거 둘은 한 번, 대기열 상한·순서·거절).
+
+### M3b-2 병합 (2026-11-28)
+
+리뷰 2회차(Codex, Claude Sonnet) 모두 병합을 막는 차단 없음. Codex는 1회차 차단 4건 중 3건과 P2 2건, P3을 닫힘으로 확인했다.
+
+에뮬레이터(API 36)에서 확인: 시작 시 이미 연결된 Wi-Fi는 발동하지 않음, 알림 접근 허용 전에는 발동하지 않음, 허용 후 맞는 알림 1회와 본문 전달, 같은 key·내용 재게시 무시, 키워드 없는 알림 무시, 강제 종료 중 올라온 알림도 발동(시스템이 리스너를 다시 묶음), 강제 종료·재실행 뒤 같은 알림 같은 내용 재게시는 무시하고 내용이 바뀌면 발동, 묶음 알림 둘째 줄의 키워드로 발동하고 펼친 본문 전달, Wi-Fi 10초 끄기·켜기에 해제 1·연결 1(2초 끄기는 재연결까지 약 6초라 5초 기준대로 발동), 충돌·ANR 0건.
+
+후속 과제로 넘긴 지적:
+- 중복 제거 캐시(4096개)가 넘치면 아직 떠 있는 알림의 key도 밀려나, 같은 알림이 같은 내용으로 다시 올라오면 다시 실행된다(Codex가 JVM에서 재현).
+- 리스너 연결 콜백이 대기 중일 때 새 알림이 오면, 떠 있는 알림 스냅샷이 그것을 "본 것"으로 채워 뒤따르는 게시 콜백이 무시된다. 알림 하나를 놓칠 수 있다(두 리뷰어 지적, Codex가 콜백 순서를 흉내 낸 JVM에서 재현, 기기 미확인). 막으려면 게시 시각(`postTime`)을 지문에 넣고 스냅샷은 연결 이전 게시분만 채울 것.
+- Wi-Fi가 감시 등록 시점에 연결돼 있다가 기준선을 읽기 전에 끊기면 연결·해제가 한 번씩 더 발동한다(JVM 재현).
+- 해제 5초 유예 중에 서비스가 재시작되면 해제 발동이 사라진다. 유예 타이머가 `postDelayed`라 CPU가 잠들면 늦어질 수 있다(`drop()`에서 짧은 `WakeLock`).
+- 알림을 "본 것"으로 적은 뒤 장부 쓰기가 실패하면 같은 key·내용의 재게시는 다시 발동하지 않는다(받아들여지기 전 소실, 7절 범위 안).
+- 알림 내용(제목·본문)은 실행 기록의 트리거 값에 남는다(설계서 8절 위험도 medium). 사용자 판정 대기.

@@ -11,12 +11,13 @@ enum class HealthItemId {
     SERVICE, BATTERY_OPTIMIZATION, EXACT_ALARM, NOTIFICATIONS, INTENT_SETTING,
     INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
     ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING, OVERLAY_PERMISSION, POLICY_ACCESS,
+    NOTIFICATION_ACCESS, WIFI_NAME_UNSUPPORTED,
 }
 
 /** What the button of an item does. Items that are fine have none. */
 enum class HealthAction {
     RESTART_SERVICE, OPEN_BATTERY_SETTINGS, OPEN_EXACT_ALARM_SETTINGS, REQUEST_NOTIFICATIONS,
-    OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR, OPEN_OVERLAY_SETTINGS, OPEN_POLICY_SETTINGS,
+    OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR, OPEN_OVERLAY_SETTINGS, OPEN_POLICY_SETTINGS, OPEN_NOTIFICATION_ACCESS_SETTINGS,
 }
 
 data class HealthItem(
@@ -79,6 +80,13 @@ data class HealthInput(
     val usesSilentRinger: Boolean = false,
     /** Do Not Disturb access is allowed. */
     val policyAccessAllowed: Boolean = true,
+    /** An enabled macro waits for `notification.received`. */
+    val usesNotificationTrigger: Boolean = false,
+    /** The user allowed this app to read notifications (system settings, "notification access"). */
+    val notificationAccessAllowed: Boolean = true,
+    /** Wi-Fi triggers that name a network (`ssid`): not supported yet, so not registered. */
+    val unsupportedSsidTriggers: Int = 0,
+    val firstUnsupportedSsidMacroId: String? = null,
 )
 
 object HealthCheck {
@@ -127,6 +135,18 @@ object HealthCheck {
                     if (input.policyAccessAllowed) HealthItem(HealthItemId.POLICY_ACCESS, HealthLevel.OK)
                     else HealthItem(HealthItemId.POLICY_ACCESS, HealthLevel.ATTENTION, action = HealthAction.OPEN_POLICY_SETTINGS),
                 )
+            }
+            if (input.usesNotificationTrigger) {
+                add(
+                    if (input.notificationAccessAllowed) HealthItem(HealthItemId.NOTIFICATION_ACCESS, HealthLevel.OK)
+                    else HealthItem(HealthItemId.NOTIFICATION_ACCESS, HealthLevel.ATTENTION, action = HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS),
+                )
+            }
+            if (input.unsupportedSsidTriggers > 0) {
+                add(HealthItem(
+                        HealthItemId.WIFI_NAME_UNSUPPORTED, HealthLevel.ATTENTION, input.unsupportedSsidTriggers, HealthAction.OPEN_EDITOR,
+                        input.firstUnsupportedSsidMacroId,
+                    ))
             }
             if (input.problemTriggers > 0) {
                 add(HealthItem(

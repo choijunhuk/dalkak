@@ -45,10 +45,26 @@ sealed interface TriggerSpec {
     data class IntentReceived(val action: String) : TriggerSpec {
         override val typeId get() = "intent.received"
     }
+
+    data object WifiConnected : TriggerSpec {
+        override val typeId get() = "wifi.connected"
+    }
+
+    data object WifiDisconnected : TriggerSpec {
+        override val typeId get() = "wifi.disconnected"
+    }
+
+    /** [app] is a package name ("" = every app); [textContains] is looked for in title and text ("" = no filter). */
+    data class NotificationReceived(val app: String, val textContains: String) : TriggerSpec {
+        override val typeId get() = "notification.received"
+    }
 }
 
-/** Boot runs once per start and waits for nothing, so it does not need the foreground service. */
-val TriggerSpec.needsService: Boolean get() = this !is TriggerSpec.Boot
+/**
+ * Boot runs once per start and waits for nothing. A notification macro is waited for by the system's
+ * listener binding (which keeps the process alive and starts it), so neither needs the foreground service.
+ */
+val TriggerSpec.needsService: Boolean get() = this !is TriggerSpec.Boot && this !is TriggerSpec.NotificationReceived
 
 data class Registration(
     val macroId: String,
@@ -78,6 +94,9 @@ enum class ProblemKind {
 
     /** `intent.received` with an action the app refuses to listen for. */
     ACTION_NOT_ALLOWED,
+
+    /** `wifi.connected` / `wifi.disconnected` with an `ssid`: reading the name needs location access, which the app does not ask for. */
+    SSID_NOT_SUPPORTED,
 }
 
 data class PlanProblem(val macroId: String, val index: Int, val typeId: String, val kind: ProblemKind)
@@ -91,6 +110,8 @@ data class TriggerPlan(val registrations: List<Registration>, val problems: List
 
     val usesExactTime: Boolean get() = registrations.any { it.spec is TriggerSpec.At }
     val usesIntent: Boolean get() = registrations.any { it.spec is TriggerSpec.IntentReceived }
+    val usesWifi: Boolean get() = registrations.any { it.spec == TriggerSpec.WifiConnected || it.spec == TriggerSpec.WifiDisconnected }
+    val usesNotification: Boolean get() = registrations.any { it.spec is TriggerSpec.NotificationReceived }
 
     fun matching(predicate: (TriggerSpec) -> Boolean): List<Registration> = registrations.filter { predicate(it.spec) }
 }
@@ -147,7 +168,23 @@ private val BINDINGS: Map<String, (Map<String, Any?>) -> Bound> = mapOf(
             else -> Bound.Ok(TriggerSpec.IntentReceived(action))
         }
     },
+    "wifi.connected" to { parameters -> wifiBinding(parameters, TriggerSpec.WifiConnected) },
+    "wifi.disconnected" to { parameters -> wifiBinding(parameters, TriggerSpec.WifiDisconnected) },
+    "notification.received" to { parameters ->
+        val app = parameters["app"]
+        val contains = parameters["text_contains"]
+        // Both filters are text the app compares with a notification that does not exist yet: a template cannot be resolved first.
+        fun bad(value: Any?) = value != null && (value !is String || "{{" in value)
+        if (bad(app) || bad(contains)) Bound.Bad(ProblemKind.UNRESOLVED_VALUE)
+        else Bound.Ok(TriggerSpec.NotificationReceived((app as String?).orEmpty().trim(), (contains as String?).orEmpty()))
+    },
 )
+
+/** The same rule as the `wifi.is_connected` condition: a name is "not supported yet" instead of silently ignored. */
+private fun wifiBinding(parameters: Map<String, Any?>, spec: TriggerSpec): Bound =
+    if ((parameters["ssid"] as? String).orEmpty().isNotEmpty() || parameters["ssid"].let { it != null && it !is String }) {
+        Bound.Bad(ProblemKind.SSID_NOT_SUPPORTED)
+    } else Bound.Ok(spec)
 
 /** Triggers the app runs. The editor marks every other trigger "아직 실행되지 않아요". */
 val ANDROID_TRIGGER_IDS: Set<String> = BINDINGS.keys + "manual"
@@ -263,7 +300,7 @@ fun sanitizeExtras(raw: Map<String, Any?>): Map<String, Any?> {
     return result
 }
 
-private fun clipText(text: String): String {
+internal fun clipText(text: String): String {
     if (text.length <= MAX_EXTRA_TEXT) return text
     val end = if (Character.isHighSurrogate(text[MAX_EXTRA_TEXT - 1])) MAX_EXTRA_TEXT - 1 else MAX_EXTRA_TEXT
     return text.substring(0, end)
@@ -314,5 +351,19 @@ object TriggerEvents {
 
     fun intent(action: String, extras: Map<String, Any?>, firedAt: Instant) = TriggerEvent(
         "intent.received", mapOf("action" to action, "extras" to sanitizeExtras(extras), "fired_at" to firedAt.toString()),
+    )
+
+    fun wifi(spec: TriggerSpec, firedAt: Instant) = TriggerEvent(spec.typeId, mapOf("fired_at" to firedAt.toString()))
+
+    /**
+     * Title and text are clipped to [MAX_EXTRA_TEXT] (half the 8192 characters a run record keeps, so a record
+     * never cuts them). `posted_at` is when the sender posted it, `fired_at` when the app took it.
+     */
+    fun notification(info: NotificationInfo, firedAt: Instant) = TriggerEvent(
+        "notification.received",
+        mapOf(
+            "package" to info.packageName, "title" to clipText(info.title), "text" to clipText(info.text),
+            "posted_at" to Instant.ofEpochMilli(info.postedAtMillis).toString(), "fired_at" to firedAt.toString(),
+        ),
     )
 }

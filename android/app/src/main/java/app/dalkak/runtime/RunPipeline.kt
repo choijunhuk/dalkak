@@ -40,6 +40,9 @@ interface RunMessages {
     fun notStarted(reason: BrokenReason?, detail: String?): String
     fun queueFull(limit: Int): String
     fun tooOften(): String
+
+    /** The same for notifications, which have a limit of their own. */
+    fun notificationsTooOften(limit: Int): String = tooOften()
     fun missedWhileOff(): String
     fun notStartedJournal(): String
     fun notStartedTriggerChanged(): String
@@ -342,7 +345,9 @@ class RunPipeline(
             val done = retrying("결과") {
                 ledger.transact({ state ->
                     val firing = state.firings[firingId]
-                    val next = state.finish(firingId, outcome)
+                    // "Dropped" means the actions did not run. A request for a firing that already runs (a second submit
+                    // of it into a full queue) must not turn it into one; it ends with the run it is.
+                    val next = if (kind == RunKind.DROPPED && firing != null && firing.stage >= Stage.RUNNING) null else state.finish(firingId, outcome)
                     // True only when the firing is now DONE and wants its record; a deleted macro's firing left instead.
                     (next ?: state) to (next != null && firing?.orphaned == false)
                 })

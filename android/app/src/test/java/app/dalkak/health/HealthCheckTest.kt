@@ -17,6 +17,33 @@ class HealthCheckTest {
     private fun ids(report: HealthReport) = report.items.map { it.id }
 
     @Test
+    fun aNotificationMacroWithNotificationAccessOffAsksForTheSystemSettingAndNeedsNoService() {
+        val off = HealthCheck.evaluate(quiet.copy(usesNotificationTrigger = true, notificationAccessAllowed = false))
+        val item = off.items.single { it.id == HealthItemId.NOTIFICATION_ACCESS }
+        assertEquals(HealthLevel.ATTENTION, item.level)
+        assertEquals(HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS, item.action)
+        assertEquals(HealthLevel.ATTENTION, off.level)
+        // The listener is bound by the system: the service and its items are not asked about.
+        assertFalse(HealthItemId.SERVICE in ids(off))
+
+        val on = HealthCheck.evaluate(quiet.copy(usesNotificationTrigger = true, notificationAccessAllowed = true))
+        assertNull(on.items.single { it.id == HealthItemId.NOTIFICATION_ACCESS }.action)
+        assertEquals(HealthLevel.OK, on.level)
+        // Nothing is said when no macro waits for notifications.
+        assertFalse(HealthItemId.NOTIFICATION_ACCESS in ids(HealthCheck.evaluate(quiet.copy(notificationAccessAllowed = false))))
+    }
+
+    @Test
+    fun wifiTriggersThatNameANetworkAreReportedWithTheirReasonAndAMacroToOpen() {
+        val report = HealthCheck.evaluate(quiet.copy(unsupportedSsidTriggers = 2, firstUnsupportedSsidMacroId = "home"))
+        val item = report.items.single { it.id == HealthItemId.WIFI_NAME_UNSUPPORTED }
+        assertEquals(2, item.count)
+        assertEquals(HealthAction.OPEN_EDITOR, item.action)
+        assertEquals("home", item.target)
+        assertFalse(HealthItemId.WIFI_NAME_UNSUPPORTED in ids(HealthCheck.evaluate(quiet)))
+    }
+
+    @Test
     fun withoutBackgroundTriggersNothingIsSaidAboutTheService() {
         val report = HealthCheck.evaluate(quiet)
         assertEquals(HealthLevel.OK, report.level)

@@ -79,6 +79,8 @@ private fun healthMessage(item: HealthItem): String {
             },
         )
         HealthItemId.POLICY_ACCESS -> stringResource(if (ok) R.string.health_policy_ok else R.string.health_policy_attention)
+        HealthItemId.NOTIFICATION_ACCESS -> stringResource(if (ok) R.string.health_notification_access_ok else R.string.health_notification_access_attention)
+        HealthItemId.WIFI_NAME_UNSUPPORTED -> stringResource(R.string.health_wifi_name_attention, item.count)
     }
 }
 
@@ -94,6 +96,7 @@ private fun healthActionLabel(action: HealthAction): String = stringResource(
         HealthAction.OPEN_EDITOR -> R.string.health_action_macros
         HealthAction.OPEN_OVERLAY_SETTINGS -> R.string.health_overlay_action
         HealthAction.OPEN_POLICY_SETTINGS -> R.string.health_policy_action
+        HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS -> R.string.health_notification_access_action
     },
 )
 
