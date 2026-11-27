@@ -636,6 +636,62 @@ class TriggerRuntimeTest {
         assertEquals(process.wake.acquired.get(), process.wake.released.get())
     }
 
+    // ---- widget and tile presses ----
+
+    private fun tapperOf(process: Process, runs: app.dalkak.launchers.LauncherRuns = app.dalkak.launchers.LauncherRuns()) =
+        app.dalkak.launchers.LauncherTapper(
+            macros = { process.macros.listAll().macros }, deleting = process.triggers::deletionPending, runs = runs,
+            submit = { macro, event, runId -> process.triggers.submitManual(macro, false, event, runId) { true } },
+        )
+
+    @Test
+    fun aWidgetPressIsAcceptedInTheLedgerAndTheRunSeesTheSourceInItsTriggerValues() {
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val process = Device().process(handler = ActionHandler { _, params -> seen += params.getValue("title") as String; emptyMap() })
+        process.macros.save(yaml("hello", "[{ manual: { source: widget } }]", title = "{{trigger.source}}"))
+        process.start()
+        val runs = app.dalkak.launchers.LauncherRuns()
+        assertEquals(app.dalkak.launchers.TapResult.STARTED, tapperOf(process, runs).tap("hello", app.dalkak.launchers.LauncherSource.WIDGET))
+        process.idle()
+        assertEquals(listOf("widget"), seen.toList())
+        val record = process.records("hello").single()
+        assertEquals("manual", record.triggerType)
+        assertEquals(RunKind.NORMAL, record.kind)
+        // The id the press chose is the id of the record: the widget and the alert follow the run by it.
+        assertTrue(runs.isLauncherRun(record.id))
+        assertTrue(process.firings().isEmpty())
+    }
+
+    @Test
+    fun aPressWhileTheStartIsNotFinishedIsAcceptedAndRunsOnceTheStartIsDone() {
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val process = Device().process(handler = ActionHandler { _, params -> seen += params.getValue("title") as String; emptyMap() })
+        process.macros.save(yaml("hello", "[{ manual: { source: tile } }]", title = "{{trigger.source}}"))
+        // No start yet: the firing is accepted (ARRIVED) and waits.
+        assertEquals(app.dalkak.launchers.TapResult.STARTED, tapperOf(process).tap("hello", app.dalkak.launchers.LauncherSource.TILE))
+        assertEquals(Stage.ARRIVED, process.firings().values.single().stage)
+        assertTrue(seen.isEmpty())
+        process.start()
+        process.idle()
+        assertEquals(listOf("tile"), seen.toList())
+    }
+
+    @Test
+    fun pressingTenTimesFastQueuesTenAndTheRestAreDropped() {
+        val gate = CompletableDeferred<Unit>()
+        val process = Device().process(handler = ActionHandler { _, _ -> gate.await(); emptyMap() })
+        process.macros.save(yaml("hello", "[{ manual: {} }]"))
+        process.start()
+        val tapper = tapperOf(process)
+        val results = (1..12).map { tapper.tap("hello", app.dalkak.launchers.LauncherSource.WIDGET) }
+        assertEquals(10, results.count { it == app.dalkak.launchers.TapResult.STARTED })
+        assertEquals(2, results.count { it == app.dalkak.launchers.TapResult.QUEUE_FULL })
+        gate.complete(Unit)
+        process.idle()
+        assertEquals(2, process.records("hello").count { it.kind == RunKind.DROPPED })
+        assertEquals(10, process.records("hello").count { it.kind == RunKind.NORMAL })
+    }
+
     // ---- service and wake lock ----
 
     @Test

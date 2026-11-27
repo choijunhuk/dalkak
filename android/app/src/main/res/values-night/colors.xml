@@ -2,4 +2,8 @@
 <resources>
     <!-- DESIGN.md 3절 surface 다크 -->
     <color name="window_background">#121318</color>
+    <color name="widget_background">#1C1D24</color>
+    <color name="widget_outline">#33353F</color>
+    <color name="widget_text">#E6E7EE</color>
+    <color name="widget_sub">#A3A6B3</color>
 </resources>

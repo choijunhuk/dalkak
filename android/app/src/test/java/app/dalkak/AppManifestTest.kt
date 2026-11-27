@@ -51,7 +51,7 @@ class AppManifestTest {
     }
 
     @Test
-    fun onlyTheLauncherActivityIsExported() {
+    fun onlyTheLauncherTheTileAndThePickerAreExportedAndTheTileIsProtected() {
         val application = manifest.getElementsByTagName("application").item(0) as Element
         assertEquals(".DalkakApplication", name(application))
         val components = listOf("activity", "service", "receiver", "provider", "activity-alias")
@@ -60,14 +60,46 @@ class AppManifestTest {
             setOf(
                 ".MainActivity", ".service.BackgroundService", ".triggers.DalkakNotificationListener",
                 ".triggers.AlarmReceiver", ".triggers.BootReceiver",
+                ".launchers.LauncherWidgetProvider", ".launchers.LauncherTapReceiver",
+                ".launchers.LauncherTileService", ".launchers.LauncherPickerActivity",
             ),
             components.map(::name).toSet(),
         )
         // The intent filter alone must not export a component: every one says exported explicitly.
         val exported = components.filter { it.getAttribute("android:exported") == "true" }.map(::name)
-        assertEquals(listOf(".MainActivity"), exported)
+        assertEquals(setOf(".MainActivity", ".launchers.LauncherTileService", ".launchers.LauncherPickerActivity"), exported.toSet())
         components.forEach { assertEquals(name(it), true, it.hasAttribute("android:exported")) }
     }
+
+    @Test
+    fun theTileIsProtectedByTheSystemBindPermissionAndTheWidgetPartsAreNotExported() {
+        val services = manifest.getElementsByTagName("service")
+        val tile = (0 until services.length).map { services.item(it) as Element }.first { name(it) == ".launchers.LauncherTileService" }
+        assertEquals("android.permission.BIND_QUICK_SETTINGS_TILE", tile.getAttribute("android:permission"))
+        assertEquals(listOf("android.service.quicksettings.action.QS_TILE"), actionsOf(tile))
+        val receivers = manifest.getElementsByTagName("receiver")
+        fun receiver(name: String) = (0 until receivers.length).map { receivers.item(it) as Element }.first { name(it) == name }
+        val provider = receiver(".launchers.LauncherWidgetProvider")
+        assertEquals("false", provider.getAttribute("android:exported"))
+        assertEquals(listOf("android.appwidget.action.APPWIDGET_UPDATE"), actionsOf(provider))
+        // The press receiver takes explicit intents only.
+        val tap = receiver(".launchers.LauncherTapReceiver")
+        assertEquals("false", tap.getAttribute("android:exported"))
+        assertEquals(0, tap.getElementsByTagName("intent-filter").length)
+    }
+
+    @Test
+    fun thePickerAnswersOnlyTheWidgetConfigureAndTheTilePreferencesActions() {
+        val activities = manifest.getElementsByTagName("activity")
+        val picker = (0 until activities.length).map { activities.item(it) as Element }.first { name(it) == ".launchers.LauncherPickerActivity" }
+        assertEquals(
+            setOf("android.appwidget.action.APPWIDGET_CONFIGURE", "android.service.quicksettings.action.QS_TILE_PREFERENCES"),
+            actionsOf(picker).toSet(),
+        )
+    }
+
+    private fun actionsOf(element: Element) =
+        (0 until element.getElementsByTagName("action").length).map { name(element.getElementsByTagName("action").item(it) as Element) }
 
     @Test
     fun theServiceIsASpecialUseForegroundServiceWithItsReason() {

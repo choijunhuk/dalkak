@@ -716,3 +716,32 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 프로세스가 복원되면 알림 탭 인텐트가 다시 와서 같은 실행 화면이 한 번 더 열릴 수 있다.
 - 연속 실패 횟수는 메모리에만 있다.
 - 복구 알람(프로세스 회수 뒤)과 API 26~32의 실패 알림은 기기에서 확인하지 않았다.
+
+## 2026-11-28 M3c 위젯·빠른 설정 타일
+
+설계서 8절의 `manual` 출처(`source: app | widget | tile`) 가운데 위젯과 타일을 추가했다. 새 의존성과 권한은 없다(플랫폼 `AppWidgetProvider`/`RemoteViews`와 `TileService`).
+
+**결정과 이유**
+
+1. **대상 매크로**: 켜져 있고 `when`에 `manual`이 있으며 그 `source`가 비었거나 해당 위치(`widget`/`tile`)인 것. `source: app`만 있으면 나오지 않는다. 문자열이 아닌 값은 "빈 값"으로 보지 않는다. 삭제가 시작된 매크로는 목록이 아직 가지고 있어도 대상이 아니다(`launchables`).
+2. **실행 경로**: 누름은 앱 안의 방송(내보내지 않은 `LauncherTapReceiver`, `FLAG_IMMUTABLE`, 위젯마다 다른 data URI)이나 타일 서비스로 들어와 `MacroRuntime.tapLauncher` → `TriggerRuntime.submitManual`(화면의 수동 실행과 같은 길)로 **장부에 발동을 받아들인 뒤** 실행한다. 트리거 값은 `{source: widget|tile}`이라 템플릿에서 `trigger.source`로 읽는다. 시작(계획·복구)이 끝나기 전의 누름은 기존대로 ARRIVED로 받아 두었다가 시작 뒤에 실행한다. 수신기는 `goAsync()`로 받아들임이 끝날 때까지 방송을 붙잡고(상한 9초), 장부 쓰기는 IO 스레드에서 한다. 누름이 프로세스를 새로 띄운 경우 매크로 목록이 읽힐 때까지(최대 8초) 기다린 뒤 누른다. 매크로별 대기열 규칙(대기 상한 10, 넘치면 "버려짐" 기록)은 그대로다. 매크로는 위젯이 기억한 id로 찾고 인텐트에 실린 값은 쓰지 않는다.
+3. **`submitManual`에 `runId`**: 위젯·타일이 "실행 중"과 실패 알림을 실행 id로 따라가야 해서, 호출자가 id를 정할 수 있게 선택 인자를 더했다(기본은 지금처럼 무작위).
+4. **실패 알림**: 위젯·타일에서 시작한 실행은 사용자가 직접 눌렀지만 앱을 보고 있지 않으므로 수동 실행으로 보아 알림에서 빼지 않고 **포함**한다(`FailureAlerts.startedAway`). 그 실행 id는 메모리(`LauncherRuns`)에만 있다. 프로세스가 죽은 뒤 복구된 "시작하지 못함" 기록은 이 표시를 잃어 알리지 않는다. 앱 화면의 수동 실행은 그대로 알리지 않는다.
+5. **"실행 중" 표시**: 위젯은 누르는 즉시 이름과 "실행 중…"을 그린다(디스크를 읽기 전에, 위젯이 기억한 이름으로). 기록이 저장되면(`onRecordSaved`) 마지막 결과(✓/✕ 성공·실패·버려짐 + 상대 시각)로 바뀐다. 타일은 누르면 바로 활성, 기록이 저장되면 비활성과 부제. 기록이 끝내 오지 않아도 15분 뒤에는 "실행 중"으로 보지 않는다. 상대 시각은 다시 그릴 때만 바뀐다(위젯은 주기 갱신을 하지 않는다. `updatePeriodMillis=0`).
+6. **다르게 결정한 것**
+   - **타일을 처음 추가했을 때** 선택 화면을 바로 열지 않는다. `onTileAdded`에서는 액티비티를 시작할 수 없어서, 타일이 "매크로 고르기"로 나오고 누르면(또는 길게 누르면) 선택 화면이 열린다.
+   - 잠금 화면에서는 선택 화면뿐 아니라 **실행도** `unlockAndRun`으로 잠금 해제 뒤에 한다(기기와 외부에 효과를 내는 매크로이므로).
+   - 위젯 제공자 `receiver`는 **`exported=false`**. 공식 문서의 Views 위젯 예제가 `false`이고(Glance 예제는 `true`), 시스템 프로세스의 방송은 내보내지 않은 구성요소도 받는다. 에뮬레이터에서 위젯이 갱신되는지 확인 필요(아래).
+   - 누름이 장부에 받아들여지지 않으면(`NOT_ACCEPTED`) 위젯은 이전 모습으로 돌아갈 뿐 알림은 없다. 화면의 수동 실행이 쓰는 안내 메시지 채널은 앱 화면이 있을 때만 의미가 있다.
+7. **매니페스트(보호 수단)**
+   - `LauncherWidgetProvider`(receiver): `exported=false`, `APPWIDGET_UPDATE` 필터.
+   - `LauncherTapReceiver`(receiver): `exported=false`, 필터 없음. 앱이 위젯에 붙인 불변 PendingIntent만 닿는다.
+   - `LauncherTileService`(service): `exported=true`, `android.permission.BIND_QUICK_SETTINGS_TILE`(시스템만 가짐), 필터는 `QS_TILE` 하나.
+   - `LauncherPickerActivity`(activity): `exported=true`(홈 화면과 시스템이 시작). 필터는 `APPWIDGET_CONFIGURE`와 `QS_TILE_PREFERENCES` 둘뿐이고, 다른 액션·위젯 id 0 이하·이 앱 위젯이 아닌 id·이 앱 타일이 아닌 구성요소 이름은 거부하며, 저장하는 매크로는 그 순간 목록에 있는 대상 매크로에 한한다.
+   - 병합 매니페스트 허용 목록과 검사(`app/build.gradle.kts`)에 위 구성요소를 보호 수단과 함께 적고, 선택 화면·타일·제공자의 필터 액션이 정해진 것과 다르면 빌드가 실패한다. `AppManifestTest`도 같은 내용을 확인한다.
+
+**공식 문서로 확인한 것**: 타일 서비스 선언(`exported=true`, `BIND_QUICK_SETTINGS_TILE`, `QS_TILE` 필터, 라벨 18자 이하), `ACTION_QS_TILE_PREFERENCES` 액티비티가 길게 누름을 대신한다는 것, 안전하지 않은 동작은 `unlockAndRun`, `onTileAdded`의 의미(developer.android.com/develop/ui/views/quicksettings-tiles). 위젯 설정 액티비티는 `APPWIDGET_CONFIGURE` 필터로 선언하고 결과에 `EXTRA_APPWIDGET_ID`를 담아 `RESULT_OK`, 취소는 `RESULT_CANCELED`(develop/ui/compose/glance/configuration). 위젯 제공자 선언과 `exported`(develop/ui/compose/glance/create-app-widget, Views 예제는 `false`). `startActivityAndCollapse(Intent)`는 API 34에서 폐기되어 34 이상은 `PendingIntent`로 부른다(lint `StartActivityAndCollapseDeprecated`가 막아서 낮은 버전 분기에만 억제를 달았다).
+
+**테스트(JVM, Robolectric 없음)**: `LauncherRulesTest` 17개(대상 선택 규칙의 `source` 조합·꺼짐·`manual` 없음·삭제 진행 중, 위젯 상태 "찾을 수 없음", 선택 화면 인자 검증, 눌렀을 때 `source`가 실린 수동 실행 제출, 받아들여지지 않은 누름, 15분 뒤 "실행 중" 해제), `FailureAlertsTest` 2개(위젯 실행은 알림·화면 수동 실행은 계속 제외, 버려짐 하루 한 번), `TriggerRuntimeTest` 3개(누름이 장부에 받아들여지고 실행이 `trigger.source`를 봄, 시작 전 누름은 ARRIVED로 기다렸다 실행, 12번 연타는 10개 실행·2개 버려짐), `AppManifestTest` 2개 추가. 수정을 되돌려 실패하는지 확인한 것: 실패 알림 포함 조건, 트리거 값의 `source`, `source` 비교. 모두 9개 테스트가 실패했다가 복구 뒤 통과.
+
+**기기에서만 확인되는 것**: 위젯 갱신(`exported=false` 제공자), 위젯 설정 화면 흐름, 타일 추가·길게 누름·잠금 화면, `goAsync` 시간, 다크 모드 색, 48dp 터치 영역과 접근성 라벨 읽기.

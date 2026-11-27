@@ -22,7 +22,7 @@ interface AlertText {
 
 /**
  * "A macro that ran in the background failed" as a system notification. Manual runs and dry runs say so on the screen
- * and never notify. Failures of one macro in a row share one notification (the same tag), which is updated with the
+ * and never notify, except a manual run the widget or the tile started ([startedAway]). Failures of one macro in a row share one notification (the same tag), which is updated with the
  * count. A run that was dropped (the queue was full or the trigger came too often) notifies once a day per macro.
  * A queued request that could not be delivered notifies as well, with its own tag. The notification names no
  * request content: the method and the host at most.
@@ -34,11 +34,13 @@ class FailureAlerts(
     private val nameOf: (String) -> String,
     /** True when the once-a-day notice for [key] may be shown now (and notes that it was). */
     private val dailyAllowed: (String) -> Boolean,
+    /** True for a run the widget or the tile started: a manual run too, but the user is not looking at the app, so it notifies. */
+    private val startedAway: (String) -> Boolean = { false },
 ) {
     private val streak = ConcurrentHashMap<String, Int>()
 
     fun runRecorded(record: RunRecord, kind: RunKind) {
-        if (record.dryRun || record.triggerType == "manual") return
+        if (record.dryRun || (record.triggerType == "manual" && !startedAway(record.id))) return
         when (record.status) {
             RunStatus.SUCCESS -> streak.remove(record.macroId)
             RunStatus.SKIPPED, RunStatus.CANCELLED -> Unit

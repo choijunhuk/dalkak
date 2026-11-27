@@ -539,4 +539,24 @@
     <string name="dev_intent_title">adb 인텐트 트리거 허용</string>
     <string name="dev_intent_body">켜면 intent.received 트리거를 쓰는 매크로가 정한 액션과 똑같은 방송을 받을 때 실행돼요. 이 방송은 이 기기의 다른 앱도 보낼 수 있어요. 방송에 담긴 값은 trigger.extras로만 전달되고 매크로 문법으로 읽지 않아요. 같은 매크로는 1분에 6번까지만 실행해요. 쓰지 않으면 꺼 두세요.</string>
     <string name="dev_intent_example">예: adb shell am broadcast -a 내.액션</string>
+
+    <!-- 홈 화면 위젯과 빠른 설정 타일 -->
+    <string name="widget_label">딸깍 매크로 실행</string>
+    <string name="widget_description">매크로 하나를 앱을 열지 않고 한 번 눌러 실행해요.</string>
+    <string name="widget_running">실행 중…</string>
+    <string name="widget_never_run">아직 실행하지 않았어요</string>
+    <string name="widget_last_ok">✓ %1$s · %2$s</string>
+    <string name="widget_last_bad">✕ %1$s · %2$s</string>
+    <string name="widget_missing">매크로를 찾을 수 없어요</string>
+    <string name="widget_missing_hint">눌러서 앱 열기</string>
+    <string name="widget_cd_ready">%1$s, %2$s. 누르면 실행해요</string>
+    <string name="widget_cd_missing">매크로를 찾을 수 없어요. 누르면 앱이 열려요</string>
+    <string name="tile_label">딸깍 실행</string>
+    <string name="tile_pick">매크로 고르기</string>
+    <string name="tile_missing">매크로를 찾을 수 없어요</string>
+    <string name="tile_running">실행 중</string>
+    <string name="launcher_pick_widget_title">위젯으로 실행할 매크로</string>
+    <string name="launcher_pick_tile_title">빠른 설정 타일로 실행할 매크로</string>
+    <string name="launcher_pick_loading">매크로를 불러오는 중이에요</string>
+    <string name="launcher_pick_empty">고를 수 있는 매크로가 없어요. 켜진 매크로의 \'언제\'에 \'직접 실행하면\'을 넣고, 실행 위치를 비워 두거나 위젯·타일로 정해 주세요.</string>
 </resources>

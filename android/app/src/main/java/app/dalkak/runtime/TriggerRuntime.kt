@@ -648,13 +648,20 @@ class TriggerRuntime(
      */
     enum class Manual { REQUESTED, QUEUE_FULL, NOT_ACCEPTED }
 
-    fun submitManual(macro: StoredMacro, dryRun: Boolean, trigger: TriggerEvent, isLive: () -> Boolean): Manual {
+    fun submitManual(
+        macro: StoredMacro,
+        dryRun: Boolean,
+        trigger: TriggerEvent,
+        /** The run's id when the caller must know it before the run ends (the widget and the tile follow their runs by it). */
+        runId: String = UUID.randomUUID().toString(),
+        isLive: () -> Boolean,
+    ): Manual {
         val id = macro.document.metadata.id
         // Before the first plan there is no generation to compare with: the ledger's own is the one of this moment.
         val generation = plan.registrations.firstOrNull { it.macroId == id }?.generation
             ?: ledger.current()?.generation(id) ?: 0L
         if (!isLive()) return Manual.NOT_ACCEPTED
-        val context = RunContext(trigger, dryRun = dryRun)
+        val context = RunContext(trigger, dryRun = dryRun, runId = runId)
         val request = RunRequest(id, context, macro, macro.document.metadata.version)
         val queued = if (dryRun) pipeline.submit(request).accepted else {
             if (acceptAll(listOf(arrival(context.runId, id, generation, macro.document.metadata.version, trigger.typeId))).isEmpty()) return Manual.NOT_ACCEPTED

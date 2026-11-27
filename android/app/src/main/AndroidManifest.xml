@@ -68,6 +68,50 @@
             </intent-filter>
         </service>
 
+        <!-- Home screen widget. Not exported: the widget broadcasts come from the system process, which a component that is not exported still accepts (Views widget sample in the Android documentation). -->
+        <receiver
+            android:name=".launchers.LauncherWidgetProvider"
+            android:exported="false"
+            android:label="@string/widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/launcher_widget_info" />
+        </receiver>
+
+        <!-- A press on the widget. Only the immutable pending intent this app puts on the widget reaches it. -->
+        <receiver
+            android:name=".launchers.LauncherTapReceiver"
+            android:exported="false" />
+
+        <!-- Quick settings tile. Exported as the documentation requires; only the system holds BIND_QUICK_SETTINGS_TILE. -->
+        <service
+            android:name=".launchers.LauncherTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Chooses the macro of a widget (the home screen starts it) or of the tile (long press). Exported because another app starts it; it accepts only these two intents and checks its arguments. -->
+        <activity
+            android:name=".launchers.LauncherPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+        </activity>
+
         <receiver
             android:name=".triggers.AlarmReceiver"
             android:exported="false" />
