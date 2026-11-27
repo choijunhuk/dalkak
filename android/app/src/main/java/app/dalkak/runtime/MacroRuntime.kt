@@ -17,6 +17,8 @@ import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.validate.MacroValidator
+import app.dalkak.engine.yaml.MacroParser
+import app.dalkak.engine.yaml.ParseResult
 import app.dalkak.health.HealthCheck
 import app.dalkak.health.HealthInput
 import app.dalkak.health.HealthReport
@@ -140,14 +142,17 @@ class MacroRuntime(private val app: Application) {
     fun start() {
         scope.launch { ServiceStatus.running.collect { refreshHealth() } }
         scope.launch(Dispatchers.IO) {
-            removeOldLedgerFiles()
             val initial = guarded(R.string.storage_read_failed) {
                 // Throws when the folder cannot be listed: then nothing below runs and the start leaves alarms alone.
                 val listing = macros.listAll()
                 val onDisk = macros.idsOnDisk()
-                onDisk?.let(runs::deleteOrphans)
-                // First thing after a start: the firings a process that died left in the ledger.
+                // First thing after a start: deletions and firings a process that died left in the ledger.
                 triggers.recoverStale(onDisk)
+                // Cleanups that remove by absence run only when both the ledger and the macro folder are known.
+                if (onDisk != null && triggers.ledgerKnown()) {
+                    runs.deleteOrphans(onDisk)
+                    removeOldLedgerFiles()
+                }
                 val ids = listing.macros.map { it.document.metadata.id }.toSet()
                 DalkakSnapshot(
                     loading = false,
@@ -184,11 +189,17 @@ class MacroRuntime(private val app: Application) {
 
     suspend fun save(editorId: String, yaml: String, previousId: String?): StoredMacro? =
         scope.async {
-            writeMacro(editorId) { macros.save(yaml, previousId ?: mutableSnapshot.value.savedEditorIds[editorId]) }
+            val id = (MacroParser().parse(yaml) as? ParseResult.Success)?.document?.metadata?.id
+            if (id != null && deletionPending(id)) null
+            else writeMacro(editorId) { macros.save(yaml, previousId ?: mutableSnapshot.value.savedEditorIds[editorId]) }
         }.await()
 
     suspend fun duplicate(id: String, newId: String, newName: String): StoredMacro? =
-        writeMacro { macros.duplicate(id, newId, newName) }
+        if (deletionPending(newId)) null else writeMacro { macros.duplicate(id, newId, newName) }
+
+    /** A deletion of [id] has not ended (its records are still being removed): the id cannot be used yet. */
+    private fun deletionPending(id: String): Boolean =
+        triggers.deletionPending(id).also { if (it) messages.trySend(R.string.storage_id_being_deleted) }
 
     fun setEnabled(id: String, enabled: Boolean) {
         scope.launch { writeMacro { macros.setEnabled(id, enabled) } }
@@ -211,8 +222,12 @@ class MacroRuntime(private val app: Application) {
                             savedEditorIds = state.savedEditorIds.filterValues { it != id },
                         )
                     }
-                val deleted = guarded(R.string.storage_delete_failed) {
-                    withContext(Dispatchers.IO) { triggers.deleteMacro(id) { macros.delete(id) } }
+                val deleted = try {
+                    guarded(R.string.storage_delete_failed) { withContext(Dispatchers.IO) { triggers.deleteMacro(id) } }
+                } catch (pending: RunPipeline.DeletionPending) {
+                    // The file is gone; the records could not go yet. It ends by itself, and the id is not free until then.
+                    messages.trySend(R.string.storage_delete_pending)
+                    null
                 }
                 if (deleted == null) guarded(R.string.storage_read_failed) {
                     val listing = withContext(Dispatchers.IO) { macros.listAll() }
@@ -304,7 +319,8 @@ class MacroRuntime(private val app: Application) {
     // ---- running ------------------------------------------------------------------------------
 
     /** A run the user asked for on screen. It shares the queue and the records with trigger runs. */
-    fun submitManual(macro: StoredMacro, dryRun: Boolean, trigger: TriggerEvent = TriggerEvent("manual")) {
+    fun submitManual(macro: StoredMacro, dryRun: Boolean, trigger: TriggerEvent = TriggerEvent("manual")) = scope.launch(Dispatchers.IO) {
+        // Off the main thread: accepting the run writes the ledger.
         val id = macro.document.metadata.id
         val accepted = triggers.submitManual(macro, dryRun, trigger) {
             mutableSnapshot.value.macros.any { it.document.metadata.id == id }
@@ -327,7 +343,15 @@ class MacroRuntime(private val app: Application) {
 
     private suspend fun syncPlan() {
         triggers.awaitReady()
-        if (listingRead) triggers.applyPlan()
+        // The folder is read again at every chance (screen, save): a file that could not be read may be readable now
+        // (its slots and provisional boot firings are settled by that), and a folder that could not be listed may list.
+        // While it cannot be listed the plan is not applied and accepted firings wait.
+        disk.withLock {
+            val listing = guarded(R.string.storage_read_failed) { withContext(Dispatchers.IO) { macros.listAll() } }
+            if (listing != null) mutableSnapshot.update { it.copy(macros = listing.macros, broken = listing.broken) }
+            listingRead = listing != null
+        }
+        triggers.applyPlan()
         refreshHealth()
     }
 
@@ -388,6 +412,8 @@ class MacroRuntime(private val app: Application) {
                 scheduleSaveFailed = triggers.scheduleSaveFailed,
                 ledgerDamage = triggers.ledgerDamageLast24h(),
                 ledgerUnreadable = triggers.ledgerUnreadable,
+                unarmedAlarms = triggers.unarmedAlarms,
+                pendingOutcomes = triggers.pendingOutcomes(),
             ),
         )
     }
@@ -407,6 +433,8 @@ class MacroRuntime(private val app: Application) {
     private suspend fun <T> guarded(@StringRes message: Int, block: suspend () -> T): T? =
         try {
             block()
+        } catch (pending: RunPipeline.DeletionPending) {
+            throw pending
         } catch (_: IOException) {
             messages.trySend(message)
             null
@@ -442,4 +470,5 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun notStartedArrived() = app.getString(R.string.run_not_started_arrived)
     override fun unexpectedFailure() = app.getString(R.string.run_failed_unexpected)
     override fun detailLost() = app.getString(R.string.run_detail_lost)
+    override fun notStartedBootUnreadable() = app.getString(R.string.run_not_started_boot_unreadable)
 }

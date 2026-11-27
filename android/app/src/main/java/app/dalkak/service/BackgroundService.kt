@@ -185,6 +185,10 @@ internal class TriggerListeners(
     private class Registered(val signature: Any, val receiver: BroadcastReceiver)
 
     private val registered = HashMap<String, Registered>()
+
+    /** The receivers run here, not on the main thread: each broadcast writes the ledger once (and `fsync`s). */
+    private val thread = android.os.HandlerThread("dalkak-triggers").apply { start() }
+    private val handler = android.os.Handler(thread.looper)
     private var lastLevel: Int? = null
 
     @Synchronized
@@ -245,12 +249,12 @@ internal class TriggerListeners(
         val previous = lastLevel
         lastLevel = percent
         val now = Instant.now()
-        runtime.triggers.plan.registrations.forEach { registration ->
-            val spec = registration.spec as? TriggerSpec.BatteryLevel ?: return@forEach
-            if (BatteryCrossing.crossed(previous, percent, spec.percent)) {
-                runtime.triggers.fire(registration, TriggerEvents.battery(spec, percent, now))
-            }
+        // Every macro this reading starts, from one plan, in one ledger write.
+        val fired = runtime.triggers.plan.registrations.mapNotNull { registration ->
+            val spec = registration.spec as? TriggerSpec.BatteryLevel ?: return@mapNotNull null
+            if (BatteryCrossing.crossed(previous, percent, spec.percent)) registration to TriggerEvents.battery(spec, percent, now) else null
         }
+        if (fired.isNotEmpty()) runtime.triggers.fireMany(fired)
     }
 
     private fun senderIsShell(receiver: BroadcastReceiver): Boolean {
@@ -278,7 +282,7 @@ internal class TriggerListeners(
 
     private fun register(filter: IntentFilter, exported: Boolean, receiver: BroadcastReceiver, permission: String? = null): Registered {
         ContextCompat.registerReceiver(
-            context, receiver, filter, permission, null,
+            context, receiver, filter, permission, handler,
             if (exported) ContextCompat.RECEIVER_EXPORTED else ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         return Registered(Unit, receiver)
@@ -292,6 +296,7 @@ internal class TriggerListeners(
     fun close() {
         registered.values.forEach { unregister(it) }
         registered.clear()
+        thread.quitSafely()
     }
 
     private companion object {

@@ -80,6 +80,7 @@ class TriggerRuntimeTest {
     ) {
         val clock = device.clock
         val macros = MacroStore(File(device.dir, "macros"))
+        val source = FlakyMacros(macros)
         val ledger = FiringLedger(device.ledgerFile) { clock.wallMillis }
         val runs = FlakyRunStore(JsonRunStore(File(device.dir, "runs"), protect = {
             val state = ledger.current() ?: throw IOException("unknown")
@@ -92,13 +93,13 @@ class TriggerRuntimeTest {
         val serviceRunning = MutableStateFlow(false)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val pipeline = RunPipeline(
-            scope = scope, macros = macros, runs = runs, ledger = ledger,
+            scope = scope, macros = source, runs = runs, ledger = ledger,
             executorFor = { lookup -> Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash" }, clock = { clock.now() }, maxPending = maxPending, wake = wake,
             retryPause = { delay(20) },
         )
         val triggers = TriggerRuntime(
-            scope, macros, pipeline, ledger, alarms, ServiceSupervisor(service, notices, serviceRunning), notices, TestMessages, clock,
+            scope, source, pipeline, ledger, alarms, ServiceSupervisor(service, notices, serviceRunning), notices, TestMessages, clock,
             docs = { macros.listAll().macros.map { it.document } },
             unreadableIds = { macros.listAll().broken.map { it.id }.toSet() },
             listingKnown = listingKnown, bootCount = { device.bootCount }, intentEnabled = intentEnabled, zone = { utc }, waitMillis = waitMillis,
@@ -616,7 +617,7 @@ class TriggerRuntimeTest {
         (1..3).forEach { triggerRun(process, n = it) }
         process.waitUntil("first run started") { running.get() == 1 }
         // Delete, make again under the same id.
-        runBlocking { process.triggers.deleteMacro("pc") { process.macros.delete("pc") } }
+        runBlocking { process.triggers.deleteMacro("pc") }
         process.macros.save(intentYaml)
         runBlocking { process.triggers.applyPlan() }
         val newRegistration = process.triggers.plan.registrations.single()
@@ -866,7 +867,8 @@ class TriggerRuntimeTest {
         second.idle()
         afterBootBroadcast(second)
         second.idle()
-        assertEquals(listOf("boot-8-pc-0"), second.records("pc").map { it.id })
+        // One firing of the new boot, under an id made in the boot transaction (not from the counter: a counter can come back).
+        assertEquals(1, second.records("pc").size)
         assertEquals(1, second.records("other").size)
         assertEquals("boot.completed", second.records("pc").single().triggerType)
         val third = device.process()
@@ -934,8 +936,9 @@ class TriggerRuntimeTest {
             second.triggers.applyPlan(rearm = true)
         }
         afterBootBroadcast(second)
+        // Nothing is cancelled, moved or made new; the slot already on disk gets its alarm (same id, same time).
         assertTrue(second.alarms.cancels.isEmpty())
-        assertTrue(second.alarms.sets.isEmpty())
+        assertEquals(listOf(second.state().slots.getValue("alarm#0")), second.alarms.sets.distinct())
         assertNotNull(second.state().slots["alarm#0"])
         assertEquals(Stage.RUNNING, second.firings().getValue(slot.firingId).stage)
         assertTrue(second.records("alarm").isEmpty())
@@ -1025,7 +1028,7 @@ class TriggerRuntimeTest {
         val process = Device().process()
         process.macros.save(alarmYaml())
         process.start()
-        runBlocking { process.triggers.deleteMacro("alarm") { process.macros.delete("alarm") } }
+        runBlocking { process.triggers.deleteMacro("alarm") }
         assertTrue(process.state().slots.isEmpty())
         assertTrue("alarm#0" in process.alarms.cancels)
         assertEquals(1L, process.state().generation("alarm"))
@@ -1178,5 +1181,228 @@ class TriggerRuntimeTest {
         assertEquals(listOf(RunKind.INTERRUPTED), second.records("alarm").map { it.kind })
         assertEquals(0, ran.get())
         assertTrue(second.firings().isEmpty())
+    }
+
+    // ---- M3a sixth review ----
+
+    @Test
+    fun aDeletionWhoseFileCannotGoIsCalledOffAndTheAcceptedOutcomesKeepTheirRecords() {
+        val device = Device()
+        val ran = AtomicInteger()
+        val process = device.process(handler = countingHandler(ran))
+        process.macros.save(intentYaml)
+        process.start()
+        // A run ended and its record cannot be written yet: its outcome waits in the ledger.
+        process.runs.failNextSaves.set(Int.MAX_VALUE)
+        assertTrue(triggerRun(process))
+        process.waitUntil("outcome") { process.firings().values.singleOrNull()?.stage == Stage.DONE }
+        process.source.failDelete = true
+        assertTrue(runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull() is IOException)
+        // The macro lives on, so does its outcome; once storage works, its record is written.
+        assertTrue(File(device.dir, "macros/pc.yaml").exists())
+        assertFalse(process.triggers.deletionPending("pc"))
+        process.runs.failNextSaves.set(0)
+        process.idle()
+        assertEquals(listOf(RunKind.NORMAL), process.records("pc").map { it.kind })
+        assertEquals(1, ran.get())
+    }
+
+    @Test
+    fun aDeletionWhoseRecordsCannotGoStaysPendingKeepsTheIdAndEndsByItself() {
+        val device = Device()
+        val process = device.process()
+        process.macros.save(intentYaml)
+        process.start()
+        assertTrue(triggerRun(process))
+        process.idle()
+        process.runs.failDelete = true
+        val failure = runCatching { runBlocking { process.triggers.deleteMacro("pc") } }.exceptionOrNull()
+        assertTrue(failure is RunPipeline.DeletionPending)
+        assertFalse(File(device.dir, "macros/pc.yaml").exists())
+        // The id cannot be made again while the old records are there, and nothing of the macro is accepted.
+        assertTrue(process.triggers.deletionPending("pc"))
+        assertFalse(triggerRun(process))
+        process.runs.failDelete = false
+        process.waitUntil("deletion ended") { !process.triggers.deletionPending("pc") }
+        assertFalse(File(device.dir, "runs/pc").exists())
+        assertEquals(1L, process.state().generation("pc"))
+    }
+
+    @Test
+    fun aDeletionCutShortByAKillIsFinishedOrCalledOffAtTheNextStart() {
+        val device = Device()
+        val first = device.process()
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.slot()
+        // Killed right after "deletion begun" was written: the file is still there.
+        device.leave(first.state().beginDeletion("alarm"))
+        val blocked = device.process()
+        blocked.source.failDelete = true
+        blocked.start()
+        // The file still cannot go: the deletion is called off and the macro keeps its slot.
+        assertFalse(blocked.triggers.deletionPending("alarm"))
+        assertEquals(slot.firingId, blocked.slot().firingId)
+        device.leave(blocked.state().beginDeletion("alarm"))
+        val next = device.process()
+        next.start()
+        assertFalse(File(device.dir, "macros/alarm.yaml").exists())
+        assertTrue(next.state().slots.isEmpty() && next.state().deleting.isEmpty())
+        assertTrue("alarm#0" in next.alarms.cancels)
+    }
+
+    @Test
+    fun aRegistrationOfThePlanBeforeADeletionCannotStartTheMacroMadeAgain() {
+        val ran = AtomicInteger()
+        val process = Device().process(handler = countingHandler(ran))
+        process.macros.save(yaml("pc", "[{ power.connected: {} }]"))
+        process.start()
+        val old = process.triggers.plan.registrations.single()
+        runBlocking { process.triggers.deleteMacro("pc") }
+        process.macros.save(yaml("pc", "[{ power.connected: {} }]"))
+        runBlocking { process.triggers.applyPlan() }
+        // A receiver that still holds the old registration: its generation is the deleted one.
+        assertFalse(process.triggers.fire(old, TriggerEvent("power.connected")))
+        assertTrue(process.triggers.fire(process.triggers.plan.registrations.single(), TriggerEvent("power.connected")))
+        process.idle()
+        assertEquals(1, ran.get())
+    }
+
+    @Test
+    fun anAlarmWhileTheMacroFolderIsUnknownIsNotAcceptedAndAskedForAgain() {
+        var known = true
+        val device = Device()
+        val process = device.process(listingKnown = { known })
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.slot()
+        device.clock.wallMillis = dueToday
+        known = false
+        assertNull(process.triggers.commitAlarm(firing(slot)))
+        assertEquals(slot, process.slot())
+        assertTrue(process.firings().isEmpty())
+        assertEquals(slot.firingId, process.alarms.retries.single().firingId)
+    }
+
+    @Test
+    fun aBootCounterThatGoesDownAndComesBackIsABootEachTimeAndEachRunsOnce() {
+        val ran = AtomicInteger()
+        val device = Device()
+        device.bootCount = 1
+        val first = device.process(handler = countingHandler(ran))
+        first.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        first.start()
+        listOf(2, 1, 2).forEach { count ->
+            device.bootCount = count
+            val process = device.process(handler = countingHandler(ran))
+            process.start()
+            afterBootBroadcast(process)
+            process.idle()
+        }
+        assertEquals(3, ran.get())
+        val records = device.process().records("pc")
+        assertEquals(3, records.size)
+        assertEquals(3, records.map { it.id }.toSet().size)
+    }
+
+    @Test
+    fun aBootMacroThatCannotBeReadAtTheBootWaitsAndIsNotStartedOnceItCanBeRead() {
+        val ran = AtomicInteger()
+        val device = Device()
+        val first = device.process()
+        first.macros.save(yaml("pc", "[{ boot.completed: {} }]"))
+        first.macros.save(yaml("other", "[{ power.connected: {} }]"))
+        first.start()
+        val good = File(device.dir, "macros/pc.yaml").readText()
+        val otherText = File(device.dir, "macros/other.yaml").readText()
+        File(device.dir, "macros/pc.yaml").writeText("{ not a macro")
+        File(device.dir, "macros/other.yaml").writeText("{ not a macro")
+        device.bootCount = 2
+        val booted = device.process(handler = countingHandler(ran))
+        booted.start()
+        booted.waitUntil("no runs") { booted.pipeline.activeRuns() == 0 }
+        // Neither can be read: each waits with a provisional firing; nothing ran, nothing was recorded.
+        assertEquals(setOf("pc", "other"), booted.firings().values.filter { it.provisional }.map { it.macroId }.toSet())
+        assertTrue(booted.records("pc").isEmpty())
+        File(device.dir, "macros/pc.yaml").writeText(good)
+        File(device.dir, "macros/other.yaml").writeText(otherText)
+        runBlocking { booted.triggers.applyPlan() }
+        booted.idle()
+        // The boot macro: "not started" (its boot passed unread); the other was never a boot macro: no record.
+        assertEquals(listOf("boot unreadable"), booted.records("pc").map { it.failureReason })
+        assertTrue(booted.records("other").isEmpty())
+        assertTrue(booted.firings().isEmpty())
+        assertEquals(0, ran.get())
+    }
+
+    @Test
+    fun anAlarmAndroidRefusesIsCountedAndSetAgainAtTheNextChance() {
+        val device = Device()
+        val process = device.process()
+        process.macros.save(alarmYaml())
+        process.alarms.refuseSet = true
+        process.start()
+        assertEquals(1, process.triggers.unarmedAlarms)
+        process.alarms.refuseSet = false
+        // A screen opening with nothing changed in the plan still sets the alarm that is missing.
+        runBlocking { process.triggers.applyPlan() }
+        assertEquals(0, process.triggers.unarmedAlarms)
+        assertEquals(process.slot(), process.alarms.pending["alarm#0"])
+        // The process also tries again by itself after a while.
+        process.alarms.refuseSet = true
+        device.clock.wallMillis = dueToday
+        deliver(process, process.slot())
+        process.idle()
+        assertEquals(1, process.triggers.unarmedAlarms)
+    }
+
+    @Test
+    fun aSlotThatGoesTakesItsRetryAlarmWithIt() {
+        val device = Device()
+        val process = device.process()
+        process.macros.save(alarmYaml())
+        process.start()
+        val slot = process.slot()
+        device.clock.wallMillis = dueToday
+        device.ledgerFile.failWrite = true
+        assertNull(process.triggers.commitAlarm(firing(slot)))
+        assertEquals(slot.firingId, process.alarms.pendingRetries["alarm#0"]?.firingId)
+        device.ledgerFile.failWrite = false
+        process.macros.save(alarmYaml().replace("name: alarm", "name: alarm\nenabled: false"), "alarm")
+        runBlocking { process.triggers.applyPlan() }
+        assertTrue(process.alarms.pendingRetries.isEmpty() && process.alarms.pending.isEmpty())
+    }
+
+    @Test
+    fun oneBatteryReadingThatStartsThreeMacrosIsOneLedgerWrite() {
+        val device = Device()
+        val process = device.process()
+        listOf("a", "b", "c").forEach { process.macros.save(yaml(it, "[{ battery.level: { percent: 20 } }]")) }
+        process.start()
+        val fired = process.triggers.plan.registrations.map { it to TriggerEvents.battery(it.spec as TriggerSpec.BatteryLevel, 20, Instant.now()) }
+        val written = Collections.synchronizedList(mutableListOf<String>())
+        device.ledgerFile.afterWrite = { written += it }
+        assertEquals(3, process.triggers.fireMany(fired))
+        // The first write after the reading already holds all three arrivals.
+        assertEquals(3, LedgerJson.decode(written.first()).firings.values.count { it.typeId == "battery.level" })
+        process.idle()
+        assertEquals(3, listOf("a", "b", "c").sumOf { process.records(it).size })
+    }
+
+    @Test
+    fun anAlarmBroadcastIsEndedByTheTimeSinceItWasReceived() {
+        val clock = FakeClock(morning, elapsed = 10_000L)
+        val device = Device(clock)
+        val first = device.process()
+        first.macros.save(alarmYaml())
+        first.start()
+        val slot = first.slot()
+        clock.wallMillis = dueToday
+        // A new process whose start never comes: the broadcast was received 8.9 s ago with 9 s to live.
+        val waiting = device.process(waitMillis = 9_000L)
+        val done = CompletableDeferred<Unit>()
+        waiting.triggers.receiveAlarm(firing(slot), receivedAtElapsed = clock.elapsed - 8_900L) { done.complete(Unit) }
+        runBlocking { withTimeout(2_000) { done.await() } }
+        assertEquals(Stage.ARRIVED, waiting.firings().getValue(slot.firingId).stage)
     }
 }

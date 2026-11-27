@@ -74,6 +74,8 @@
     <string name="storage_delete_failed">매크로를 삭제하지 못했어요. 다시 시도해 주세요.</string>
     <string name="storage_item_missing">파일을 찾을 수 없어요. 목록으로 돌아가 확인해 주세요.</string>
     <string name="run_requested">실행을 요청했어요.</string>
+    <string name="storage_delete_pending">매크로를 지웠지만 실행 기록을 아직 다 지우지 못했어요. 잠시 뒤 다시 시도해요.</string>
+    <string name="storage_id_being_deleted">같은 id의 매크로를 지우는 중이라 아직 저장할 수 없어요. 잠시 뒤 다시 시도해 주세요.</string>
     <string name="run_not_accepted">실행 요청을 저장하지 못해 실행하지 않았어요. 상태 점검을 확인해 주세요.</string>
     <string name="run_record_saved">실행 기록을 저장했어요.</string>
     <string name="run_record_write_failed">실행 기록을 저장하지 못했어요. 저장 공간을 확인해 주세요.</string>
@@ -396,6 +398,7 @@
     <string name="run_not_started_trigger_changed">알람이 울렸지만 그 사이 트리거가 바뀌었거나 지워져서 실행하지 않았어요.</string>
     <string name="run_not_started_arrived">트리거가 발동했지만 앱이 종료돼 실행을 시작하지 못했어요.</string>
     <string name="run_failed_unexpected">실행 중 예기치 못한 오류가 나서 멈췄어요.</string>
+    <string name="run_not_started_boot_unreadable">기기를 시작했을 때 매크로 파일을 읽을 수 없어 부팅 트리거를 실행하지 못했어요.</string>
     <string name="run_detail_lost">(앱이 종료돼 단계별 기록은 남지 않았어요)</string>
     <string name="notice_channel_name">중요한 알림</string>
     <string name="notice_run_record_lost">실행 기록을 저장하지 못했어요</string>
@@ -449,6 +452,8 @@
     <string name="health_schedule_attention">일정을 저장하지 못했어요. 저장 공간을 확인해 주세요. 정해진 시각 매크로가 실행되지 않을 수 있어요.</string>
     <string name="health_ledger_attention">최근 24시간 안에 실행 장부가 망가져 새 장부로 시작했어요. 그때 기다리던 실행은 기록 없이 사라졌을 수 있고, 알람은 매크로 설정대로 다시 걸었어요. 망가진 파일은 따로 보관했어요. 다시 생기면 저장 공간을 확인하고 기기를 다시 시작해 주세요.</string>
     <string name="health_unreadable_attention">실행 장부를 읽지 못해 트리거 실행을 모두 미루고 있어요. 저장 공간이 충분한지 확인한 뒤 앱을 다시 열어 주세요. 그래도 안 되면 기기를 다시 시작해 보세요. 그래도 계속되면 설정에서 이 앱의 데이터를 삭제해야 해요. 이때 매크로, 실행 기록, 설정이 모두 지워지니 필요한 매크로는 코드 화면에서 복사해 두세요.</string>
+    <string name="health_alarms_not_set">알람 %1$d개를 기기에 걸지 못했어요. 앱을 열 때마다 다시 걸어요. 계속되면 기기를 다시 시작해 주세요.</string>
+    <string name="health_outcomes_pending">끝난 실행 %1$d건의 기록을 아직 저장하지 못했어요. 결과는 장부에 있고, 저장할 수 있게 되면 기록이 생겨요. 저장 공간을 확인해 주세요.</string>
     <string name="health_action_macros">매크로 열기</string>
 
     <!-- 열 수 없는 매크로 파일 -->

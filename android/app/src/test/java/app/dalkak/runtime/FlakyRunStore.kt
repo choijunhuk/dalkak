@@ -23,8 +23,25 @@ class FlakyRunStore(private val inner: RunStore) : RunStore by inner {
         return inner.saveIfAbsent(record, yamlHash, kind)
     }
 
+    @Volatile var failDelete = false
+
+    override fun deleteMacro(macroId: String) {
+        if (failDelete) throw IOException("injected delete failure")
+        inner.deleteMacro(macroId)
+    }
+
     override fun has(macroId: String, runId: String): Boolean {
         if (failHas) throw IOException("injected list failure")
         return inner.has(macroId, runId)
+    }
+}
+
+/** A macro folder whose deletes can be made to fail. */
+class FlakyMacros(private val inner: app.dalkak.store.MacroSource) : app.dalkak.store.MacroSource by inner {
+    @Volatile var failDelete = false
+
+    override fun delete(id: String): Boolean {
+        if (failDelete && inner.idsOnDisk()?.contains(id) == true) throw IOException("injected delete failure")
+        return inner.delete(id)
     }
 }

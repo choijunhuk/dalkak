@@ -55,6 +55,8 @@ data class Registration(
     val macroVersion: String,
     val index: Int,
     val spec: TriggerSpec,
+    /** The macro's generation in the ledger when the plan this registration belongs to was published. */
+    val generation: Long = 0L,
 ) {
     val key: String get() = "$macroId#$index"
 

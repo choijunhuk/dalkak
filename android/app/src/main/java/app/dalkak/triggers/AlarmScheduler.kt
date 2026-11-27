@@ -35,8 +35,10 @@ class AndroidAlarmPort(private val context: Context) : AlarmPort {
         }
     }
 
+    /** Both alarms of the slot: its own and a retry that may be waiting beside it. */
     override fun cancel(key: String) {
-        manager.cancel(pendingIntent(key, null) ?: return)
+        pendingIntent(key, null)?.let(manager::cancel)
+        pendingIntent(key, null, retry = true)?.let(manager::cancel)
     }
 
     /** The data URI is the alarm's identity: one regular alarm per slot key, and a retry alarm beside it that never replaces it. */

@@ -13,6 +13,8 @@ interface AlarmPort {
      * alarm has an identity of its own: it never replaces the slot's alarm, and [cancel] does not touch it.
      */
     fun set(slot: AlarmSlot, retry: Boolean = false)
+
+    /** Cancels the slot's alarm and its retry alarm. */
     fun cancel(key: String)
     fun canScheduleExact(): Boolean
 }

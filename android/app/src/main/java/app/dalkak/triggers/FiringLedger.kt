@@ -96,6 +96,11 @@ data class Firing(
     val outcome: Outcome? = null,
     /** The macro was deleted while this firing ran: it leaves without a record. */
     val orphaned: Boolean = false,
+    /**
+     * A boot firing of a macro whose file could not be read at that boot: whether it has a boot trigger is not
+     * known. It waits; once the file can be read it is settled ("not started" if it is an enabled boot macro, gone otherwise).
+     */
+    val provisional: Boolean = false,
 )
 
 /**
@@ -110,26 +115,40 @@ data class LedgerState(
     val generations: Map<String, Long> = emptyMap(),
     /** When a damaged ledger file was put aside (shown by the status check for a day). */
     val damagedAtMillis: Long? = null,
+    /**
+     * Macros whose deletion has begun and not ended (id to the generation being deleted). Their firings are
+     * neither accepted nor started, their records are not written, and the id is not made again, until the
+     * deletion ends (file and records gone) or is called off (the file could not be deleted).
+     */
+    val deleting: Map<String, Long> = emptyMap(),
 ) {
     fun generation(macroId: String): Long = generations[macroId] ?: 0L
 
     /**
      * Adds a firing. Null when the id is already there (the existing one stays: one id never enters the
-     * queue twice) or when the macro has been deleted since the caller looked (another generation).
+     * queue twice), when the macro has been deleted since the caller's plan was made (another generation), or
+     * while its deletion is going on.
      */
     fun accept(firing: Firing): LedgerState? {
-        require(ID.matches(firing.id) && MACRO_ID.matches(firing.macroId)) { "올바르지 않은 발동입니다." }
-        if (firing.id in firings || firing.generation != generation(firing.macroId)) return null
+        require(ID.matches(firing.id) && MACRO_ID.matches(firing.macroId) && firing.macroId.length <= MAX_MACRO_ID) { "올바르지 않은 발동입니다." }
+        if (firing.id in firings || firing.generation != generation(firing.macroId) || firing.macroId in deleting) return null
         require((firing.stage == Stage.DONE) == (firing.outcome != null)) { "끝난 발동만 결과를 가집니다." }
         return copy(firings = firings + (firing.id to firing))
     }
 
-    /** Moves a firing forward to [to] (not to [Stage.DONE]: see [finish]). Null for an absent id, a step back or a repeat. */
-    fun advance(id: String, to: Stage, yamlHash: String? = null): LedgerState? {
+    /**
+     * Moves a firing forward to [to] (not to [Stage.DONE]: see [finish]). Null for an absent id, a step back, a
+     * repeat, or a macro whose deletion is going on. [macroVersion] and [yamlHash] are what is about to run.
+     */
+    fun advance(id: String, to: Stage, yamlHash: String? = null, macroVersion: String? = null): LedgerState? {
         require(to != Stage.DONE)
         val firing = firings[id] ?: return null
-        if (firing.stage >= to || firing.orphaned || firing.generation != generation(firing.macroId)) return null
-        return copy(firings = firings + (id to firing.copy(stage = to, yamlHash = yamlHash ?: firing.yamlHash)))
+        // An orphaned firing is RUNNING already, and a deletion removes every firing that has not started while it
+        // moves the generation on: the stage check alone refuses those. A deletion that has begun is checked here.
+        if (firing.stage >= to || firing.macroId in deleting) return null
+        return copy(firings = firings + (id to firing.copy(
+            stage = to, yamlHash = yamlHash ?: firing.yamlHash, macroVersion = macroVersion ?: firing.macroVersion,
+        )))
     }
 
     /**
@@ -140,31 +159,59 @@ data class LedgerState(
         val firing = firings[id] ?: return null
         if (firing.stage == Stage.DONE) return null
         if (firing.orphaned) return copy(firings = firings - id)
-        return copy(firings = firings + (id to firing.copy(stage = Stage.DONE, outcome = outcome)))
+        return copy(firings = firings + (id to firing.copy(stage = Stage.DONE, outcome = outcome, provisional = false)))
     }
 
     /** The firing leaves: its record is on disk, or its macro is gone. */
     fun remove(id: String): LedgerState? = if (id in firings) copy(firings = firings - id) else null
 
+    /** The first step of a deletion: from now on the macro's firings wait and nothing new of it is accepted. */
+    fun beginDeletion(macroId: String): LedgerState = copy(deleting = deleting + (macroId to generation(macroId)))
+
+    /** The macro file could not be deleted: the macro lives on, and so do its firings. */
+    fun cancelDeletion(macroId: String): LedgerState? = if (macroId in deleting) copy(deleting = deleting - macroId) else null
+
     /**
-     * A deleted macro: its slots and the firings that did not start go, a running one stays until it ends
-     * (then leaves without a record), and the macro's generation moves on.
+     * The last step of a deletion (file and records are gone): its slots and the firings that did not start
+     * go, a firing that [session] is running stays until it ends (then leaves without a record), and the
+     * macro's generation moves on. A running firing of another process is one a process that died left: nobody
+     * will end it, so it goes too.
      */
-    fun forgetMacro(macroId: String): LedgerState = copy(
+    fun forgetMacro(macroId: String, session: String): LedgerState = copy(
+        deleting = deleting - macroId,
         slots = slots.filterValues { it.macroId != macroId },
         firings = firings.mapNotNull { (id, firing) ->
             when {
                 firing.macroId != macroId -> id to firing
-                firing.stage == Stage.RUNNING -> id to firing.copy(orphaned = true)
+                firing.stage == Stage.RUNNING && firing.session == session -> id to firing.copy(orphaned = true)
                 else -> null
             }
         }.toMap(),
         generations = generations + (macroId to generation(macroId) + 1),
     )
 
+    /**
+     * At a start, with the macro folder known: the generations of macros that are not on disk any more go (the
+     * table would otherwise grow with every deleted id). A new process has no plan from before a deletion, so
+     * nothing can come back with the old generation.
+     */
+    fun pruneGenerations(liveMacroIds: Set<String>): LedgerState? {
+        val kept = generations.filterKeys { it in liveMacroIds || it in deleting || firings.values.any { f -> f.macroId == it } }
+        return if (kept.size == generations.size) null else copy(generations = kept)
+    }
+
     companion object {
         val ID = Regex("[A-Za-z0-9-]{1,128}")
         val MACRO_ID = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
+
+        /** The record store's limit for a macro id: a firing it could not record is never accepted. */
+        const val MAX_MACRO_ID = 64
+
+        /**
+         * At most this many firings are in the ledger. Firings that wait for the queue are limited per macro; what
+         * can pile up is outcomes whose record cannot be written. Past this, new firings are refused and the user is told.
+         */
+        const val MAX_FIRINGS = 500
     }
 }
 
@@ -175,13 +222,18 @@ interface LedgerFile {
 
     /** Moves a damaged file out of the way (one copy is kept). */
     fun putAside()
+
+    /** When a damaged file was last put aside, as the disk still shows it (so the status check sees it after a restart too). */
+    fun putAsideAtMillis(): Long? = null
 }
 
 class DiskLedgerFile(private val directory: File) : LedgerFile {
     private val file = File(directory, "ledger.json")
+    private val broken = File(directory, "ledger.broken.json")
 
     init {
-        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("발동 장부 폴더를 만들 수 없습니다.")
+        // Nothing here may throw: a folder that cannot be made is found by the first read or write, which the
+        // runtime turns into "held". The write makes the folder (atomicWrite).
         removeStaleTemporaries(directory)
     }
 
@@ -198,8 +250,12 @@ class DiskLedgerFile(private val directory: File) : LedgerFile {
     override fun write(text: String) = atomicWrite(file, text)
 
     override fun putAside() {
-        Files.move(file.toPath(), File(directory, "ledger.broken.json").toPath(), StandardCopyOption.REPLACE_EXISTING)
+        Files.move(file.toPath(), broken.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        // The move keeps the damaged file's own time; the time of putting it aside is what the status check shows.
+        broken.setLastModified(System.currentTimeMillis())
     }
+
+    override fun putAsideAtMillis(): Long? = broken.lastModified().takeIf { it > 0L }
 }
 
 /**
@@ -231,11 +287,15 @@ class FiringLedger(private val file: LedgerFile, private val now: () -> Long = S
     /** The state in memory (the same as on disk), or null while it is unknown. */
     fun current(): LedgerState? = state
 
+    /** When a damaged ledger was last put aside: from the state, or from the file put aside when the state could not say. */
+    fun damagedAtMillis(): Long? = listOfNotNull(state?.damagedAtMillis, runCatching { file.putAsideAtMillis() }.getOrNull()).maxOrNull()
+
     fun load(): Load = synchronized(lock) {
         if (state != null) return Load.KNOWN
         val text = try {
             file.read()
-        } catch (failure: IOException) {
+        } catch (failure: Exception) {
+            // IOException and anything else the disk throws (a SecurityException for a folder): unknown, held.
             LOGGER.warning("발동 장부를 읽지 못했습니다(상태를 알 수 없음): ${failure.message}")
             return Load.UNKNOWN
         }
@@ -255,7 +315,7 @@ class FiringLedger(private val file: LedgerFile, private val now: () -> Long = S
         LOGGER.warning("발동 장부가 망가져 따로 치워 둡니다.")
         try {
             file.putAside()
-        } catch (failure: IOException) {
+        } catch (failure: Exception) {
             // Not moved: the damaged file is still where the ledger is. Starting empty now would overwrite it later.
             LOGGER.warning("망가진 발동 장부를 치우지 못했습니다.")
             return Load.UNKNOWN
@@ -264,7 +324,7 @@ class FiringLedger(private val file: LedgerFile, private val now: () -> Long = S
         state = try {
             file.write(LedgerJson.encode(fresh))
             fresh
-        } catch (failure: IOException) {
+        } catch (failure: Exception) {
             // The file is gone, so an empty state is what the disk says; the damage is not kept beyond this process.
             LedgerState()
         }
@@ -304,6 +364,7 @@ internal object LedgerJson {
         put("bootCount", state.bootCount ?: JSONObject.NULL)
         put("damagedAt", state.damagedAtMillis ?: JSONObject.NULL)
         put("generations", JSONObject().apply { state.generations.toSortedMap().forEach { (id, n) -> put(id, n) } })
+        put("deleting", JSONObject().apply { state.deleting.toSortedMap().forEach { (id, n) -> put(id, n) } })
         put("slots", JSONArray().apply { state.slots.values.sortedBy { it.key }.forEach { put(slot(it)) } })
         put("firings", JSONArray().apply { state.firings.values.sortedBy { it.arrivedAtMillis }.forEach { put(firing(it)) } })
     }.toString()
@@ -336,6 +397,7 @@ internal object LedgerJson {
         put("dueMillis", firing.dueMillis ?: JSONObject.NULL)
         put("yamlHash", firing.yamlHash ?: JSONObject.NULL)
         put("orphaned", firing.orphaned)
+        put("provisional", firing.provisional)
         put("outcome", firing.outcome?.let { outcome ->
             JSONObject().apply {
                 put("kind", outcome.kind.name)
@@ -354,6 +416,9 @@ internal object LedgerJson {
             map.keys().asSequence().associateWith { id -> map.getLong(id).also { check(it >= 0) } }
         }
         generations.keys.forEach { check(LedgerState.MACRO_ID.matches(it)) }
+        val deleting = json.getJSONObject("deleting").let { map ->
+            map.keys().asSequence().associateWith { id -> map.getLong(id).also { check(it >= 0 && LedgerState.MACRO_ID.matches(id)) } }
+        }
         val slots = json.getJSONArray("slots").objects().map(::readSlot)
         check(slots.map { it.key }.toSet().size == slots.size)
         val firings = json.getJSONArray("firings").objects().map(::readFiring)
@@ -364,6 +429,7 @@ internal object LedgerJson {
             json.optNullableLong("bootCount")?.let { Math.toIntExact(it) },
             generations,
             json.optNullableLong("damagedAt"),
+            deleting,
         )
     }
 
@@ -401,11 +467,12 @@ internal object LedgerJson {
             json.getString("id"), json.getString("macroId"), json.getLong("generation"), json.getString("macroVersion"),
             json.getString("typeId"), json.optNullableString("revision"), stage, json.getLong("arrivedAt"),
             json.getString("session"), json.optNullableLong("dueMillis"), json.optNullableString("yamlHash"), outcome,
-            json.getBoolean("orphaned"),
+            json.getBoolean("orphaned"), json.getBoolean("provisional"),
         )
         check(LedgerState.ID.matches(firing.id) && LedgerState.MACRO_ID.matches(firing.macroId) && firing.generation >= 0)
         check((stage == Stage.DONE) == (outcome != null))
         check(!firing.orphaned || stage == Stage.RUNNING)
+        check(!firing.provisional || stage == Stage.ARRIVED)
         return firing
     }
 }

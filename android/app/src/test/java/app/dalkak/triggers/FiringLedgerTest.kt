@@ -59,7 +59,7 @@ class FiringLedgerTest {
             .accept(firing("running"))!!.advance("running", Stage.RUNNING)!!
             .accept(firing("done", stage = Stage.DONE, outcome = missed))!!
             .accept(firing("other", macroId = "n"))!!
-        val forgotten = state.forgetMacro("m")
+        val forgotten = state.forgetMacro("m", "s")
         assertTrue(forgotten.slots.isEmpty())
         assertEquals(setOf("running", "other"), forgotten.firings.keys)
         assertTrue(forgotten.firings.getValue("running").orphaned)
@@ -159,5 +159,64 @@ class FiringLedgerTest {
         } finally {
             onDisk.setReadable(true)
         }
+    }
+
+    @Test
+    fun aDeletionInProgressStopsEverythingOfTheMacroAndCanBeCalledOff() {
+        val state = LedgerState(slots = mapOf(slot.key to slot)).accept(firing("waiting"))!!
+        val deleting = state.beginDeletion("m")
+        // Nothing new is accepted, nothing starts; the firing that waits stays as it is.
+        assertNull(deleting.accept(firing("new")))
+        assertNull(deleting.advance("waiting", Stage.QUEUED))
+        assertEquals(setOf("waiting"), deleting.firings.keys)
+        // Called off (the file could not go): the macro lives on with its firing.
+        val back = deleting.cancelDeletion("m")!!
+        assertNotNull(back.advance("waiting", Stage.QUEUED))
+        assertNull(back.cancelDeletion("m"))
+        // Ended: one transition takes slots and firings, moves the generation on and ends the deletion.
+        val ended = deleting.forgetMacro("m", "s")
+        assertTrue(ended.deleting.isEmpty() && ended.slots.isEmpty() && ended.firings.isEmpty())
+        assertEquals(1L, ended.generation("m"))
+    }
+
+    @Test
+    fun theVersionThatRunsIsWrittenWithRunning() {
+        val running = LedgerState().accept(firing("a"))!!.advance("a", Stage.RUNNING, "h2", "2.0.0")!!
+        assertEquals("2.0.0", running.firings.getValue("a").macroVersion)
+        assertEquals("h2", running.firings.getValue("a").yamlHash)
+    }
+
+    @Test
+    fun aMacroIdTheRecordStoreCannotTakeIsNeverAccepted() {
+        assertThrows(IllegalArgumentException::class.java) { LedgerState().accept(firing("a", macroId = "m".repeat(65))) }
+    }
+
+    @Test
+    fun generationsOfMacrosThatAreGoneAreDroppedAtAStart() {
+        val state = LedgerState(generations = mapOf("gone" to 3L, "kept" to 2L, "busy" to 1L)).accept(firing("f", macroId = "busy", generation = 1L))!!
+        val pruned = state.pruneGenerations(setOf("kept"))!!
+        assertEquals(mapOf("kept" to 2L, "busy" to 1L), pruned.generations)
+        assertNull(pruned.pruneGenerations(setOf("kept")))
+    }
+
+    @Test
+    fun aLedgerFolderThatCannotBeMadeIsFoundByTheReadAndTheDamageIsSeenAfterARestart() {
+        val dir = temporary.newFolder()
+        // A file where the folder should be: making the file object must not throw; the write fails later instead.
+        val blocked = File(dir, "blocked").apply { writeText("x") }
+        val ledger = FiringLedger(DiskLedgerFile(File(blocked, "ledger")))
+        assertTrue(ledger.load() != FiringLedger.Load.KNOWN)
+        assertThrows(IOException::class.java) { ledger.transact({ it.copy(bootCount = 1) to Unit }) }
+        // A damaged file put aside, and the new empty ledger could not be written: the file put aside still tells.
+        val folder = File(dir, "ledger").apply { mkdirs() }
+        File(folder, "ledger.json").writeText("{ broken")
+        val file = object : LedgerFile by DiskLedgerFile(folder) {
+            override fun write(text: String) = throw IOException("full")
+        }
+        assertEquals(FiringLedger.Load.LOADED_AFTER_DAMAGE, FiringLedger(file).load())
+        val restarted = FiringLedger(DiskLedgerFile(folder))
+        assertEquals(FiringLedger.Load.LOADED, restarted.load())
+        assertNull(restarted.current()!!.damagedAtMillis)
+        assertTrue(System.currentTimeMillis() - restarted.damagedAtMillis()!! < 60_000L)
     }
 }

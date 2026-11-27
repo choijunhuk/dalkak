@@ -35,6 +35,9 @@ interface MacroSource {
 
     /** Ids of the macro files there, or null when that cannot be told: never an empty set for "unknown". */
     fun idsOnDisk(): Set<String>?
+
+    /** Deletes the file. False when there was none; throws [IOException] when it could not be deleted. */
+    fun delete(id: String): Boolean
 }
 
 class MacroStore(private val directory: File) : MacroSource {
@@ -42,21 +45,22 @@ class MacroStore(private val directory: File) : MacroSource {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("매크로 저장 폴더를 만들 수 없습니다.")
     }
 
-    fun list(): List<StoredMacro> = directory.listFiles()
-        ?.asSequence()
-        ?.filter { it.isFile && it.extension == "yaml" }
-        ?.mapNotNull { loadFile(it) }
-        ?.sortedBy { it.document.metadata.name }
-        ?.toList()
-        ?: emptyList()
+    fun list(): List<StoredMacro> = files()?.mapNotNull { loadFile(it) }?.sortedBy { it.document.metadata.name } ?: emptyList()
+
+    /**
+     * The `<id>.yaml` files, chosen by name alone: a name whose lookup fails is still a file that may hold a
+     * macro ("unknown"), never "no macro". Null when the folder cannot be listed.
+     */
+    private fun files(): List<File>? =
+        directory.listFiles { file -> file.name.endsWith(".yaml") && ID.matches(file.name.removeSuffix(".yaml")) && file.name.length <= 64 + 5 }
+            ?.toList()
 
     /**
      * Every `<id>.yaml`: the ones that can run and the ones that cannot (with the reason). Throws [IOException]
      * when the folder cannot be listed: an unknown inventory must not look like "no macros".
      */
     fun listAll(): MacroListing {
-        val files = directory.listFiles()?.filter { it.isFile && it.name.endsWith(".yaml") && ID.matches(it.name.removeSuffix(".yaml")) }
-            ?: throw IOException("매크로 폴더를 읽을 수 없습니다.")
+        val files = files() ?: throw IOException("매크로 폴더를 읽을 수 없습니다.")
         val loaded = files.map { inspect(it) }
         return MacroListing(
             loaded.filterIsInstance<LoadResult.Loaded>().map { it.macro }.sortedBy { it.document.metadata.name },
@@ -69,11 +73,9 @@ class MacroStore(private val directory: File) : MacroSource {
      * Callers that delete by absence (orphan run records) must treat null as "unknown",
      * not as "no macros": an I/O error must never look like an empty list.
      */
-    override fun idsOnDisk(): Set<String>? = directory.listFiles()
-        ?.asSequence()
-        ?.filter { it.isFile && it.name.endsWith(".yaml") }
+    override fun idsOnDisk(): Set<String>? = files()
+        ?.filter { !java.nio.file.Files.isDirectory(it.toPath()) }
         ?.map { it.name.removeSuffix(".yaml") }
-        ?.filter { it.length <= 64 && ID.matches(it) }
         ?.toSet()
 
     override fun load(id: String): StoredMacro? = loadFile(file(id))
@@ -96,18 +98,15 @@ class MacroStore(private val directory: File) : MacroSource {
             // A file that cannot run may be saved over with a fixed text, so the file can be repaired in the editor.
             require(file(previousId).isFile) { "기존 매크로를 찾을 수 없습니다." }
         }
-        require(!target.exists() || previousId == id) { "같은 id의 매크로가 이미 있습니다." }
+        // Only a name confirmed free is new: a file that cannot be looked at may be a macro.
+        require(java.nio.file.Files.notExists(target.toPath()) || previousId == id) { "같은 id의 매크로가 이미 있습니다." }
         atomicWrite(target, yaml)
         return StoredMacro(yaml, parsed.document)
     }
 
     @Synchronized
-    fun delete(id: String): Boolean {
-        val target = file(id)
-        if (!target.exists()) return false
-        if (!target.delete()) throw IOException("매크로 파일을 지울 수 없습니다.")
-        return true
-    }
+    /** False when there was no file; throws [IOException] when it could not be deleted (or looked at). */
+    override fun delete(id: String): Boolean = java.nio.file.Files.deleteIfExists(file(id).toPath())
 
     @Synchronized
     fun duplicate(id: String, newId: String, newName: String): StoredMacro {
@@ -145,13 +144,24 @@ class MacroStore(private val directory: File) : MacroSource {
 
     private fun loadFile(file: File): StoredMacro? = (inspect(file) as? LoadResult.Loaded)?.macro
 
+    /**
+     * One file in three kinds: [LoadResult.Missing] only when it is confirmed absent (or is a folder), the macro,
+     * or [LoadResult.Broken] (unreadable is one of its reasons: a lookup or a read that failed is "unknown").
+     */
     private fun inspect(file: File): LoadResult {
-        if (!file.isFile || !file.name.endsWith(".yaml")) return LoadResult.Missing
+        if (!file.name.endsWith(".yaml")) return LoadResult.Missing
         val id = file.name.removeSuffix(".yaml")
         if (!ID.matches(id)) return LoadResult.Missing
+        val path = file.toPath()
+        if (java.nio.file.Files.notExists(path) || java.nio.file.Files.isDirectory(path)) return LoadResult.Missing
         fun broken(yaml: String?, reason: BrokenReason, detail: String? = null) =
             LoadResult.Broken(BrokenMacro(id, yaml, reason, detail))
-        if (file.length() > 256L * 1024L) return broken(null, BrokenReason.TOO_LARGE)
+        val size = try {
+            java.nio.file.Files.size(path)
+        } catch (_: Exception) {
+            return broken(null, BrokenReason.UNREADABLE)
+        }
+        if (size > 256L * 1024L) return broken(null, BrokenReason.TOO_LARGE)
         val yaml = try { file.readText(Charsets.UTF_8) } catch (_: Exception) { return broken(null, BrokenReason.UNREADABLE) }
         val parsed = MacroParser().parse(yaml)
         if (parsed !is ParseResult.Success) {

@@ -52,15 +52,21 @@ class RunPipelineTest {
         dir: File = temporary.root,
         val beforeExecute: () -> Unit = {},
         val ledgerFile: MemoryLedgerFile = MemoryLedgerFile(),
-        val session: String = "this",
         /** Runs when the consumer reads the macro, after the firing is QUEUED and before RUNNING. */
         val onLoad: () -> Unit = {},
+        /** Runs when the macro file is to be deleted (it can hold the deletion there, or fail it). */
+        val onDelete: () -> Unit = {},
     ) {
         val macros = MacroStore(File(dir, "macros"))
         private val source = object : app.dalkak.store.MacroSource by macros {
             override fun loadResult(id: String): app.dalkak.store.LoadResult {
                 onLoad()
                 return macros.loadResult(id)
+            }
+
+            override fun delete(id: String): Boolean {
+                onDelete()
+                return macros.delete(id)
             }
         }
         val store = JsonRunStore(File(dir, "runs"))
@@ -85,7 +91,7 @@ class RunPipelineTest {
         /** What the trigger runtime does before submitting: the firing is accepted (ARRIVED). */
         fun accept(id: String = java.util.UUID.randomUUID().toString(), macroId: String = "deposit", trigger: String = "power.connected"): String {
             val generation = ledger.current()!!.generation(macroId)
-            ledger.transact({ it.accept(Firing(id, macroId, generation, "2.0.0", trigger, null, Stage.ARRIVED, 1_000L, session))!! to Unit })
+            ledger.transact({ it.accept(Firing(id, macroId, generation, "2.0.0", trigger, null, Stage.ARRIVED, 1_000L, pipeline.session))!! to Unit })
             return id
         }
 
@@ -156,7 +162,7 @@ class RunPipelineTest {
     fun aRunThatDiedInTheMiddleIsFinishedAsInterruptedAtTheNextStart() {
         val rig = Rig(ledgerFile = leftBehind(dead("run-1", Stage.RUNNING)))
         rig.macros.save(macroYaml)
-        rig.pipeline.recover("this", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         val record = rig.summaries().single()
         assertEquals(RunKind.INTERRUPTED, record.kind)
         assertEquals(RunStatus.FAILED, record.status)
@@ -167,7 +173,7 @@ class RunPipelineTest {
         assertTrue(rig.firings().isEmpty())
         assertEquals(listOf(record.id), rig.store.listUnreviewedFailures(setOf("deposit"), emptySet()).map { it.id })
         // The next start has nothing left to do.
-        rig.pipeline.recover("next", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         assertEquals(1, rig.summaries().size)
     }
 
@@ -175,7 +181,7 @@ class RunPipelineTest {
     fun aFiringThatOnlyArrivedOrWasQueuedDidNotStartAndSaysSo() {
         val rig = Rig(ledgerFile = MemoryLedgerFile(LedgerJson.encode(LedgerState(firings = listOf(dead("a", Stage.ARRIVED), dead("q", Stage.QUEUED)).associateBy { it.id }))))
         rig.macros.save(macroYaml)
-        rig.pipeline.recover("this", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         val records = rig.summaries().associateBy { it.id }
         assertEquals(RunKind.NOT_STARTED, records.getValue("a").kind)
         assertEquals("arrived only", records.getValue("a").failureReason)
@@ -189,7 +195,7 @@ class RunPipelineTest {
         val rig = Rig(ledgerFile = leftBehind(dead("done-1", Stage.DONE, outcome)))
         rig.runs.saveIfAbsent(RunRecord("done-1", "deposit", "2.0.0", "time.at", Instant.ofEpochMilli(1), Instant.ofEpochMilli(2), RunStatus.SUCCESS, emptyList(), false), null, RunKind.NORMAL)
         rig.macros.save(macroYaml)
-        rig.pipeline.recover("this", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         val after = rig.summaries().single()
         assertEquals(RunKind.NORMAL, after.kind)
         assertEquals(null, after.failureReason)
@@ -201,7 +207,7 @@ class RunPipelineTest {
         val outcome = Outcome(RunKind.NORMAL, RunStatus.FAILED, 1_000L, 2_000L, "server said 500")
         val rig = Rig(ledgerFile = leftBehind(dead("done-2", Stage.DONE, outcome)))
         rig.macros.save(macroYaml)
-        rig.pipeline.recover("this", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         val record = rig.summaries().single()
         assertEquals(RunKind.NORMAL, record.kind)
         assertEquals(RunStatus.FAILED, record.status)
@@ -213,7 +219,7 @@ class RunPipelineTest {
     @Test
     fun aDeletedMacrosFiringLeavesWithoutARecord() {
         val rig = Rig(ledgerFile = leftBehind(dead("run-9", Stage.RUNNING, macroId = "gone")))
-        rig.pipeline.recover("this", setOf("deposit"))
+        rig.pipeline.recover(setOf("deposit"))
         assertTrue(rig.firings().isEmpty())
         assertTrue(rig.summaries("gone").isEmpty())
     }
@@ -222,7 +228,7 @@ class RunPipelineTest {
     fun anUnknownMacroInventorySettlesNothing() {
         val rig = Rig(ledgerFile = leftBehind(dead("run-9", Stage.RUNNING)))
         // With the inventory unknown the trigger runtime does not call recover at all; here it is asked with the macro absent.
-        rig.pipeline.recover("this", emptySet())
+        rig.pipeline.recover(emptySet())
         assertTrue(rig.summaries().isEmpty())
     }
 
@@ -347,7 +353,7 @@ class RunPipelineTest {
         rig.macros.save(macroYaml)
         val now = System.currentTimeMillis()
         rig.ledger.transact({
-            it.accept(Firing("missed-1", "deposit", 0, "2.0.0", "time.at", "rev", Stage.DONE, now, "this",
+            it.accept(Firing("missed-1", "deposit", 0, "2.0.0", "time.at", "rev", Stage.DONE, now, rig.pipeline.session,
                 outcome = Outcome(RunKind.MISSED, RunStatus.FAILED, now, now, "missed")))!! to Unit
         })
         runBlocking { rig.pipeline.settleDone("missed-1").join() }
@@ -370,7 +376,7 @@ class RunPipelineTest {
         val submissions = (1..3).map { rig.pipeline.submit(rig.request()) }
         runBlocking { submissions.forEach { it.recorded.join() }; withTimeout(5_000) { started.await() } }
         assertEquals(3, rig.firings().size)
-        rig.pipeline.deleteMacro("deposit") { rig.macros.delete("deposit") }
+        rig.pipeline.deleteMacro("deposit")
         // The waiting ones are gone; the running one stays (orphaned) until it ends.
         assertEquals(listOf(Stage.RUNNING), rig.firings().values.map { it.stage })
         assertTrue(rig.firings().values.single().orphaned)
@@ -443,7 +449,7 @@ class RunPipelineTest {
         rig.macros.save(macroYaml)
         rig.pipeline.submit(rig.request())
         runBlocking { withTimeout(5_000) { started.await() } }
-        rig.pipeline.deleteMacro("deposit") {}
+        rig.pipeline.deleteMacro("deposit")
         assertEquals(1, rig.pipeline.retiredCount())
         gate.complete(Unit)
         rig.waitIdle()
@@ -457,7 +463,7 @@ class RunPipelineTest {
         repeat(300) {
             val start = java.util.concurrent.CountDownLatch(1)
             val a = Thread { start.await(); rig.pipeline.submit(rig.request()) }.also(Thread::start)
-            val b = Thread { start.await(); rig.pipeline.deleteMacro("deposit") {} }.also(Thread::start)
+            val b = Thread { start.await(); rig.pipeline.deleteMacro("deposit") }.also(Thread::start)
             start.countDown()
             a.join(); b.join()
         }
@@ -475,7 +481,7 @@ class RunPipelineTest {
         // The consumer has the request (QUEUED) and is reading the macro; meanwhile it is deleted and made again under the same id.
         rig.pipeline.submit(rig.request())
         assertTrue(holding.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        rig.pipeline.deleteMacro("deposit") { rig.macros.delete("deposit") }
+        rig.pipeline.deleteMacro("deposit")
         rig.macros.save(macroYaml.replace("version: 2.0.0", "version: 3.0.0"))
         release.countDown()
         rig.waitIdle()
@@ -493,7 +499,7 @@ class RunPipelineTest {
         rig.pipeline.submit(rig.request())
         // The run ended and its outcome is in the ledger; the record keeps failing and is retried.
         rig.waitUntil("outcome in the ledger") { rig.firings().values.singleOrNull()?.stage == Stage.DONE }
-        rig.pipeline.deleteMacro("deposit") { rig.macros.delete("deposit") }
+        rig.pipeline.deleteMacro("deposit")
         rig.runs.failNextSaves.set(0)
         Thread.sleep(200)
         assertTrue(rig.firings().isEmpty())
@@ -512,6 +518,32 @@ class RunPipelineTest {
         rig.pipeline.submit(rig.request())
         rig.awaitRecords(1)
         rig.waitUntil("firing out of the ledger") { rig.firings().isEmpty() }
+        assertEquals(1, ran.get())
+        assertEquals(listOf(RunKind.NORMAL), rig.summaries().map { it.kind })
+    }
+
+    @Test
+    fun aRunThatComesWhileADeletionIsCalledOffWaitsForItAndThenRuns() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val ran = AtomicInteger()
+        val rig = Rig(handler = { _, _ -> ran.incrementAndGet(); emptyMap() }, onDelete = {
+            entered.countDown()
+            release.await()
+            throw java.io.IOException("the file cannot go")
+        })
+        rig.macros.save(macroYaml)
+        val request = rig.request()
+        val deleting = Thread { runCatching { rig.pipeline.deleteMacro("deposit") } }.also(Thread::start)
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // The deletion has begun and is at the file. The run's QUEUED step waits for it instead of seeing it half way.
+        rig.pipeline.submit(request)
+        Thread.sleep(100)
+        assertEquals(Stage.ARRIVED, rig.firings().getValue(request.context.runId).stage)
+        release.countDown()
+        deleting.join()
+        // Called off: the macro lives, and its firing runs once.
+        rig.awaitRecords(1)
         assertEquals(1, ran.get())
         assertEquals(listOf(RunKind.NORMAL), rig.summaries().map { it.kind })
     }

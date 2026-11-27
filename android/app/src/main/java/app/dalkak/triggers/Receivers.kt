@@ -8,16 +8,17 @@ import app.dalkak.DalkakApplication
 
 /**
  * An alarm of `time.at` or `time.every` went off. Not exported: only this app's own alarms reach it.
- * The arrival is committed to the ledger before the broadcast does anything else, and the broadcast is
- * held open until the run is queued in the ledger (or a few seconds pass).
+ * The arrival is committed to the ledger (on an I/O thread) before anything else is done with it, and the
+ * broadcast is held open until the run is queued in the ledger (or a few seconds after receipt pass).
  */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val firing = AndroidAlarmPort.firingOf(intent) ?: return
         val runtime = (context.applicationContext as DalkakApplication).runtime
+        // The time limit of the broadcast is counted from here; the ledger write happens off the main thread.
+        val received = android.os.SystemClock.elapsedRealtime()
         val pending = goAsync()
-        val ticket = runtime.triggers.commitAlarm(firing)
-        if (ticket == null) pending.finish() else runtime.triggers.dispatchAlarm(ticket) { pending.finish() }
+        runtime.triggers.receiveAlarm(firing, received) { pending.finish() }
     }
 }
 

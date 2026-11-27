@@ -2,6 +2,7 @@ package app.dalkak.runtime
 
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.Executor
+import app.dalkak.engine.run.RunContext
 import app.dalkak.engine.run.RunRecord
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.TriggerEvent
@@ -9,6 +10,8 @@ import app.dalkak.engine.spi.ActionHandler
 import app.dalkak.engine.yaml.MacroParser
 import app.dalkak.engine.yaml.ParseResult
 import app.dalkak.service.ServiceSupervisor
+import app.dalkak.store.BrokenMacro
+import app.dalkak.store.BrokenReason
 import app.dalkak.store.LoadResult
 import app.dalkak.store.MacroSource
 import app.dalkak.store.RunKind
@@ -20,6 +23,8 @@ import app.dalkak.store.StoredMacro
 import app.dalkak.store.StoredRun
 import app.dalkak.triggers.FiringLedger
 import app.dalkak.triggers.LedgerJson
+import app.dalkak.triggers.LedgerState
+import app.dalkak.triggers.Stage
 import app.dalkak.triggers.TriggerEvents
 import app.dalkak.triggers.TriggerSpec
 import java.io.IOException
@@ -39,18 +44,23 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.junit.Test
 
 /**
- * Random orders of events on fake devices: alarms (due, repeated, late), broadcasts, boots real and not,
- * process kills, write and read failures of the ledger and of the record store, macros turned off, deleted,
- * made again and edited, screens opened, actions finishing, history pushed past 200 records. After every
- * event, and at the end once storage works again and the process has started twice more, the rules of
- * docs/specs §7 must hold. Everything runs on one thread in a fixed order, so a seed replays exactly.
+ * Random orders of events on fake devices: alarms (due, repeated, late, refused by Android), broadcasts,
+ * boots real and not (the counter going up, down and back), process kills and fresh processes woken by an
+ * alarm, write, read and delete failures of the ledger, the record store and the macro folder (a folder that
+ * cannot be listed, files whose lookup is refused), macros turned off, deleted, made again and edited (also
+ * right before a run), screens opened, actions finishing, history pushed past 200 records, the clock moving
+ * both ways, the same firing submitted or finished twice. After every event the rules of docs/specs §7 that
+ * must hold at all times are checked. At the end storage is made to work again and time passes in the SAME
+ * process (retries and retry alarms must do their work) and everything is checked; then the process starts
+ * twice more and everything is checked again. Everything runs on one thread in a fixed order, so a seed
+ * replays exactly.
  *
- * `-Ddalkak.sim.sequences=N` changes how many sequences run; `-Ddalkak.sim.seed=S` runs one.
+ * `-Ddalkak.sim.sequences=N` (on the test JVM) changes how many sequences run; `-Ddalkak.sim.seed=S` runs one.
  */
 class FiringSimulationTest {
     @Test
     fun randomOrdersOfEventsKeepOneOutcomePerFiring() {
-        val one = System.getProperty("dalkak.sim.seed")?.toLong()
+        val one = (System.getProperty("dalkak.sim.seed") ?: System.getenv("DALKAK_SIM_SEED"))?.toLong()
         val count = System.getProperty("dalkak.sim.sequences")?.toInt() ?: SEQUENCES
         val seeds = if (one != null) listOf(one) else (0 until count).map { 7_000L + it }
         // The runtime logs every write it could not make; thousands of sequences of that are noise here.
@@ -61,9 +71,12 @@ class FiringSimulationTest {
         val seconds = (System.nanoTime() - started) / 1e9
         println("firing simulation: ${seeds.size} sequences, ${seeds.size * EVENTS} events, %.1f s".format(seconds))
         println("  $stats")
+        if (one != null) return
         // The sequences must reach the paths they are for, or passing says nothing.
         check(stats.recordKinds.keys.containsAll(RunKind.entries)) { "some record kinds never happened: $stats" }
-        check(stats.ignoredDeliveries > 0 && stats.pruned > 0 && stats.orphaned > 0 && stats.retried > 0 && stats.held > 0 && stats.recoveredDone > 0) { "a path was never taken: $stats" }
+        check(stats.events.keys.containsAll(Simulation.EVENT_NAMES)) { "some events never happened: ${Simulation.EVENT_NAMES - stats.events.keys}" }
+        check(listOf(stats.ignoredDeliveries, stats.pruned, stats.orphaned, stats.retried, stats.held, stats.calledOff,
+            stats.deletionPending, stats.refusedAlarms, stats.provisional, stats.versionChanged).all { it > 0 }) { "a path was never taken: $stats" }
     }
 
     companion object {
@@ -76,6 +89,7 @@ class FiringSimulationTest {
 /** How often the sequences reached what they are meant to try. */
 class Stats {
     val recordKinds = HashMap<RunKind, Int>()
+    val events = HashMap<String, Int>()
     var accepted = 0
     var actions = 0
     var ignoredDeliveries = 0
@@ -83,12 +97,16 @@ class Stats {
     var orphaned = 0
     var retried = 0
     var held = 0
-    var recoveredDone = 0
-    var deleted = 0
+    var calledOff = 0
+    var deletionPending = 0
+    var refusedAlarms = 0
+    var provisional = 0
+    var versionChanged = 0
 
-    override fun toString() = "accepted $accepted, actions $actions, records $recordKinds, repeated alarm deliveries ignored $ignoredDeliveries, " +
+    override fun toString() = "accepted $accepted, actions $actions, records $recordKinds, repeated deliveries ignored $ignoredDeliveries, " +
         "pruned $pruned, deleted while running $orphaned, write retries $retried, starts with the ledger unreadable $held, " +
-        "done firings finished by a restart $recoveredDone, deletions $deleted"
+        "deletions called off $calledOff, deletions left pending $deletionPending, alarms Android refused $refusedAlarms, " +
+        "provisional boot firings $provisional, runs of another version than accepted $versionChanged, events $events"
 }
 
 /** Runs coroutines only when asked, on the calling thread, in the order they were dispatched. */
@@ -109,7 +127,7 @@ private class StepDispatcher : CoroutineDispatcher() {
     }
 }
 
-/** The record store "on disk": survives process kills, can fail to write or to read. */
+/** The record store "on disk": survives process kills, can fail to write, to read or to delete. */
 private class SimRunStore : RunStore {
     class Saved(val record: RunRecord, val kind: RunKind)
 
@@ -118,6 +136,7 @@ private class SimRunStore : RunStore {
     val pruned = HashSet<String>()
     var failWrite = false
     var failRead = false
+    var failDelete = false
     var protect: () -> (String) -> Boolean = { { false } }
 
     fun records(id: String): List<Saved> = folders.values.flatten().filter { it.record.id == id }
@@ -158,7 +177,7 @@ private class SimRunStore : RunStore {
     }
 
     override fun deleteMacro(macroId: String) {
-        if (failWrite) throw IOException("cannot delete")
+        if (failDelete || failWrite) throw IOException("cannot delete")
         folders.remove(macroId)
     }
 
@@ -169,14 +188,38 @@ private class SimRunStore : RunStore {
     override fun listSystemIssuesSince(macroId: String, since: Instant): List<RunSummary> = emptyList()
 }
 
-/** The macro files "on disk". */
+/** The macro folder "on disk": files, files whose lookup is refused (listed by name only), a folder that cannot be listed. */
 private class SimMacros : MacroSource {
     val files = LinkedHashMap<String, StoredMacro>()
+    val unreadable = HashSet<String>()
 
-    override fun load(id: String): StoredMacro? = files[id]
-    override fun loadResult(id: String): LoadResult = files[id]?.let { LoadResult.Loaded(it) } ?: LoadResult.Missing
-    override fun idsOnDisk(): Set<String> = files.keys.toSet()
-    fun docs(): List<MacroDoc> = files.values.map { it.document }
+    /** How many times each id's file was deleted: a macro made again is another incarnation (the test's own count). */
+    val incarnation = HashMap<String, Int>()
+    var failList = false
+    var failDelete = false
+
+    override fun load(id: String): StoredMacro? = files[id]?.takeIf { id !in unreadable }
+    override fun loadResult(id: String): LoadResult = when {
+        id !in files -> LoadResult.Missing
+        id in unreadable -> LoadResult.Broken(BrokenMacro(id, null, BrokenReason.UNREADABLE, null))
+        else -> LoadResult.Loaded(files.getValue(id))
+    }
+    override fun idsOnDisk(): Set<String>? = if (failList) null else files.keys.toSet()
+
+    override fun delete(id: String): Boolean {
+        // Like Files.deleteIfExists: a name that is not there is not an error.
+        if (id !in files) return false
+        if (failDelete) throw IOException("cannot delete the file")
+        unreadable.remove(id)
+        incarnation.merge(id, 1, Int::plus)
+        return files.remove(id) != null
+    }
+
+    /** MacroStore.listAll: what can run and what cannot. Throws when the folder cannot be listed. */
+    fun listAll(): Pair<List<MacroDoc>, Set<String>> {
+        if (failList) throw IOException("folder unreadable")
+        return files.filterKeys { it !in unreadable }.values.map { it.document } to unreadable.filter { it in files }.toSet()
+    }
 
     companion object {
         private val parsed = HashMap<String, StoredMacro>()
@@ -199,23 +242,52 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
     private var bootCount = 1
     private var autoComplete = false
 
-    /** Action starts per firing id, over every process. */
+    /** Action starts per firing id, over every process, and the macro version each one ran. */
     private val executions = HashMap<String, Int>()
+    private val executedVersion = HashMap<String, String>()
 
-    /** Every firing the ledger ever held (it was accepted): macro and generation. */
-    private val accepted = HashMap<String, Pair<String, Long>>()
+    /** Who owns every record id: an accepted firing, a filler or a dry run, with the macro's incarnation then. */
+    private val owners = HashMap<String, Pair<String, Int>>()
+    private val firingIds = HashSet<String>()
+
+    /** Provisional boot firings: they may leave without a record (they were not firings of a boot macro). */
+    private val provisionalIds = HashSet<String>()
+    private val acceptedVersion = HashMap<String, String>()
     private val delivered = mutableListOf<AlarmFiring>()
-    private val deletionIncomplete = HashSet<String>()
     private val orphanedIds = HashSet<String>()
+    private val stages = HashMap<String, MutableList<String>>()
+    private var bootSeen: Int? = null
+
+    /** A rule broken inside a ledger write (reported by the next check, not thrown inside the write). */
+    private var violation: String? = null
     private var fillers = 0
-    private var variant = HashMap<String, Int>()
+    private val variant = HashMap<String, Int>()
 
     private lateinit var process: Proc
 
     init {
         ledgerFile.afterWrite = { text ->
-            LedgerJson.decode(text).firings.values.forEach {
-                if (accepted.putIfAbsent(it.id, it.macroId to it.generation) == null) stats.accepted++
+            val state = LedgerJson.decode(text)
+            if (::process.isInitialized && bootSeen != null && state.bootCount != bootSeen) {
+                // A boot was handled: a macro whose file could not be read then may be a boot macro, so it waits with a firing.
+                val waiting = state.firings.values.filter { it.typeId == "boot.completed" }.map { it.macroId }.toSet()
+                val missing = process.unreadable - state.deleting.keys - waiting
+                if (missing.isNotEmpty() && violation == null) violation = "a boot passed while $missing could not be read, and no firing waits for it"
+            }
+            bootSeen = state.bootCount
+            state.firings.values.forEach {
+                val seen = stages.getOrPut(it.id) { mutableListOf() }
+                val mark = "${it.stage}${if (it.orphaned) "/orphan" else ""}@${log.size}"
+                if (seen.lastOrNull()?.substringBefore('@') != mark.substringBefore('@')) seen += mark
+                if (owners.putIfAbsent(it.id, it.macroId to (macros.incarnation[it.macroId] ?: 0)) == null) {
+                    stats.accepted++
+                    firingIds += it.id
+                    acceptedVersion[it.id] = it.macroVersion
+                    if (it.provisional) {
+                        provisionalIds += it.id
+                        stats.provisional++
+                    }
+                }
                 if (it.orphaned) orphanedIds += it.id
             }
         }
@@ -234,7 +306,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             else "[{ intent.received: { action: app.sim.GO } }, { boot.completed: {} }]"
         }
         val enabled = if (n >= 100) "\nenabled: false" else ""
-        return "dalkak: 1\nid: $id\nname: $id\nversion: 1.0.$n$enabled\nwhen: $whenClause\ndo:\n  - notify: { title: '{{run.id}}', text: x }\n"
+        return "dalkak: 1\nid: $id\nname: $id\nversion: 1.0.$n$enabled\nwhen: $whenClause\ndo:\n  - notify: { title: '{{run.id}}', text: '{{macro.version}}' }\n"
     }
 
     private fun put(id: String, n: Int) {
@@ -242,18 +314,20 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         macros.files[id] = SimMacros.parse(yaml(id, n))
     }
 
+    /** One process: the runtime, and what MacroRuntime keeps (the snapshot of the macro folder). */
     private inner class Proc {
         val dispatcher = StepDispatcher()
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val parked = mutableListOf<CancellableContinuation<Unit>>()
         val gates = LinkedHashMap<String, CompletableDeferred<Unit>>()
         val ledger = FiringLedger(ledgerFile) { clock.wallMillis }
-
-        /** The screen's snapshot of the macros (what MacroRuntime gives the plan). */
         var docs: List<MacroDoc> = emptyList()
+        var unreadable: Set<String> = emptySet()
+        var listingKnown = false
         val handler = ActionHandler { _, parameters ->
             val id = parameters.getValue("title") as String
             executions.merge(id, 1, Int::plus)
+            executedVersion[id] = parameters.getValue("text") as String
             if (!autoComplete) gates.getOrPut(id) { CompletableDeferred() }.await()
             emptyMap()
         }
@@ -265,21 +339,39 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         )
         val triggers = TriggerRuntime(
             scope, macros, pipeline, ledger, alarms, ServiceSupervisor(FakeService(), FakeNotices(), MutableStateFlow(false)),
-            FakeNotices(), TestMessages, clock, docs = { docs }, bootCount = { bootCount }, zone = { utc }, waitMillis = 3_600_000L,
+            FakeNotices(), TestMessages, clock, docs = { docs }, unreadableIds = { unreadable }, listingKnown = { listingKnown },
+            bootCount = { bootCount }, zone = { utc }, waitMillis = 3_600_000L, io = dispatcher,
+            rearmPause = { suspendCancellableCoroutine { parked += it } },
         )
 
+        /** MacroStore.listAll into the snapshot; false when the folder cannot be listed (the snapshot stays). */
+        fun relist(): Boolean = try {
+            val (readable, broken) = macros.listAll()
+            docs = readable
+            unreadable = broken
+            listingKnown = true
+            true
+        } catch (failure: IOException) {
+            false
+        }
+
+        /** The steps of MacroRuntime.start. */
         fun start() {
-            // The steps of MacroRuntime.start.
-            if (!store.failWrite) {
-                macros.idsOnDisk().let { live -> store.folders.keys.filter { it !in live }.forEach { store.folders.remove(it) } }
-                deletionIncomplete.retainAll(store.folders.keys)
-            }
             if (ledgerFile.failRead) stats.held++
-            ledger.current() ?: ledgerFile.text?.let { runCatching { LedgerJson.decode(it) }.getOrNull() }
-                ?.takeIf { !ledgerFile.failRead }?.let { s -> stats.recoveredDone += s.firings.values.count { it.stage == app.dalkak.triggers.Stage.DONE } }
-            triggers.recoverStale(macros.idsOnDisk())
-            docs = macros.docs()
+            val listed = relist()
+            val onDisk = if (listed) macros.idsOnDisk() else null
+            triggers.recoverStale(onDisk)
+            if (onDisk != null && triggers.ledgerKnown() && !store.failDelete && !store.failWrite) {
+                store.folders.keys.filter { it !in onDisk }.forEach { store.folders.remove(it) }
+            }
+            if (!listed) docs = emptyList()
             launch { triggers.releaseStart() }
+        }
+
+        /** MacroRuntime.syncPlan: read the folder again, then apply the plan. */
+        fun sync() {
+            listingKnown = relist()
+            launch { triggers.applyPlan() }
         }
 
         fun launch(block: suspend () -> Unit) {
@@ -303,7 +395,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         process.start()
     }
 
-    fun run(): Int {
+    fun run() {
         put("m1", 0)
         put("m2", 0)
         put("m3", 0)
@@ -311,6 +403,7 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         repeat(FiringSimulationTest.EVENTS) { step ->
             val event = event()
             log += "$step: $event"
+            stats.events.merge(event.substringBefore(' '), 1, Int::plus)
             try {
                 apply(event)
                 checkAlways()
@@ -319,47 +412,65 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             }
         }
         try {
-            settle()
+            settleWithoutChances()
             checkAlways()
-            checkSettled()
+            checkArmed("in the same process, with no screen opened")
+            settleInProcess()
+            checkAlways()
+            checkSettled("in the same process")
+            log += "restart twice"
+            repeat(2) {
+                restart()
+                process.tick()
+            }
+            checkAlways()
+            checkSettled("after two restarts")
         } catch (failure: Throwable) {
             fail(failure)
         }
-        store.folders.values.flatten().filter { !it.record.id.startsWith("fill-") }.forEach { stats.recordKinds.merge(it.kind, 1, Int::plus) }
+        store.folders.values.flatten().filter { it.record.id in firingIds }.forEach { stats.recordKinds.merge(it.kind, 1, Int::plus) }
         stats.actions += executions.size
-        stats.pruned += store.pruned.count { it in accepted }
+        stats.pruned += store.pruned.count { it in firingIds }
         stats.orphaned += orphanedIds.size
-        return FiringSimulationTest.EVENTS
+        stats.versionChanged += executedVersion.count { (id, version) -> id in acceptedVersion && acceptedVersion[id] != version }
     }
 
     private fun fail(failure: Throwable): Nothing =
         throw AssertionError("seed $seed: ${failure.message}\n" + log.joinToString("\n"), failure)
 
     private fun event(): String {
-        val roll = random.nextInt(100)
+        val roll = random.nextInt(110)
         return when {
-            roll < 14 -> "time ${listOf(2, 5, 12, 30, 75, 150)[random.nextInt(6)]}m"
-            roll < 28 -> "deliver"
-            roll < 33 -> "redeliver"
-            roll < 37 -> "power"
-            roll < 40 -> "battery"
-            roll < 44 -> "intent"
-            roll < 47 -> "reboot"
-            roll < 49 -> "boot broadcast"
-            roll < 53 -> "kill"
-            roll < 55 -> "wake by alarm"
-            roll < 58 -> "ledger write ${if (ledgerFile.failWrite) "back" else "fails"}"
-            roll < 60 -> "ledger read ${if (ledgerFile.failRead) "back" else "fails"}"
-            roll < 63 -> "store write ${if (store.failWrite) "back" else "fails"}"
-            roll < 65 -> "store read ${if (store.failRead) "back" else "fails"}"
-            roll < 69 -> "toggle ${pick()}"
-            roll < 72 -> "delete ${pick()}"
-            roll < 75 -> "recreate ${pick()}"
-            roll < 78 -> "edit ${pick()}"
-            roll < 81 -> "screen"
-            roll < 90 -> "finish action"
-            roll < 92 -> "fill 200"
-            roll < 96 -> "manual ${pick()} ${random.nextBoolean()}"
+            roll < 12 -> "time ${listOf(2, 5, 12, 30, 75, 150)[random.nextInt(6)]}m"
+            roll < 13 -> "clockback ${listOf(5, 40, 120)[random.nextInt(3)]}m"
+            roll < 25 -> "deliver"
+            roll < 29 -> "redeliver"
+            roll < 32 -> "power"
+            roll < 34 -> "battery"
+            roll < 37 -> "intent"
+            roll < 40 -> "reboot ${if (random.nextInt(4) == 0) "down" else "up"}"
+            roll < 42 -> "boot"
+            roll < 46 -> "kill"
+            roll < 48 -> "wake"
+            roll < 50 -> "ledgerwrite"
+            roll < 51 -> "ledgerread"
+            roll < 53 -> "storewrite"
+            roll < 54 -> "storeread"
+            roll < 55 -> "storedelete"
+            roll < 56 -> "macrodelete"
+            roll < 57 -> "macrolist"
+            roll < 59 -> "unreadable ${pick()}"
+            roll < 60 -> "alarmrefuse"
+            roll < 63 -> "toggle ${pick()}"
+            roll < 67 -> "delete ${pick()}"
+            roll < 70 -> "recreate ${pick()}"
+            roll < 74 -> "edit ${pick()}"
+            roll < 77 -> "screen"
+            roll < 87 -> "finish"
+            roll < 89 -> "fill"
+            roll < 93 -> "manual ${pick()} ${random.nextBoolean()}"
+            roll < 96 -> "resubmit"
+            roll < 98 -> "resettle"
             else -> "tick"
         }
     }
@@ -376,10 +487,16 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
                 clock.elapsed += millis
                 p.tick()
             }
+            // The wall clock set back (the elapsed clock does not move back): then the clock-change broadcast.
+            "clockback" -> {
+                clock.wallMillis -= words[1].removeSuffix("m").toLong() * 60_000L
+                p.triggers.afterSystemStart(clockChanged = true) {}
+                p.pump()
+            }
             "deliver" -> {
                 val due = (alarms.pending.values + alarms.pendingRetries.values).filter { it.dueMillis <= clock.wallMillis }
                 val slot = due.randomOrNull(random) ?: (alarms.pending.values.minByOrNull { it.dueMillis }?.also { clock.wallMillis = maxOf(clock.wallMillis, it.dueMillis) }) ?: return
-                if (alarms.pending[slot.key] == slot) alarms.pending.remove(slot.key) else alarms.pendingRetries.remove(slot.key)
+                take(slot)
                 deliver(AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion))
             }
             "redeliver" -> delivered.randomOrNull(random)?.let(::deliver)
@@ -388,16 +505,17 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
                 p.pump()
             }
             "battery" -> {
-                p.triggers.plan.matching { it is TriggerSpec.BatteryLevel }.forEach {
-                    p.triggers.fire(it, TriggerEvents.battery(it.spec as TriggerSpec.BatteryLevel, 20, clock.now()))
-                }
+                p.triggers.fireMany(p.triggers.plan.matching { it is TriggerSpec.BatteryLevel }.map {
+                    it to TriggerEvents.battery(it.spec as TriggerSpec.BatteryLevel, 20, clock.now())
+                })
                 p.pump()
             }
             "intent" -> p.launch { p.triggers.onIntent("app.sim.GO", emptyMap(), senderTrusted = true) }
+            // A boot clears every alarm. The counter usually goes up; a reset or a restore can make it go down and come back.
             "reboot" -> {
                 alarms.pending.clear()
                 alarms.pendingRetries.clear()
-                bootCount++
+                bootCount = if (words[1] == "down") maxOf(1, bootCount - 1) else bootCount + 1
                 restart()
                 process.triggers.afterSystemStart(clockChanged = false) {}
                 process.pump()
@@ -410,38 +528,68 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
             "wake" -> {
                 // The process is gone and an alarm starts a new one: the receiver commits before the start has run.
                 process = Proc()
-                val slot = (alarms.pending.values + alarms.pendingRetries.values).minByOrNull { it.dueMillis }
-                if (slot != null) {
+                (alarms.pending.values + alarms.pendingRetries.values).minByOrNull { it.dueMillis }?.let { slot ->
                     clock.wallMillis = maxOf(clock.wallMillis, slot.dueMillis)
-                    if (alarms.pending[slot.key] == slot) alarms.pending.remove(slot.key) else alarms.pendingRetries.remove(slot.key)
+                    take(slot)
                     val firing = AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion)
                     delivered += firing
                     process.triggers.commitAlarm(firing)?.let { process.triggers.dispatchAlarm(it) {} }
                 }
                 process.start()
             }
-            "ledger" -> if (words[1] == "write") ledgerFile.failWrite = !ledgerFile.failWrite else ledgerFile.failRead = !ledgerFile.failRead
-            "store" -> if (words[1] == "write") store.failWrite = !store.failWrite else store.failRead = !store.failRead
+            "ledgerwrite" -> ledgerFile.failWrite = !ledgerFile.failWrite
+            "ledgerread" -> ledgerFile.failRead = !ledgerFile.failRead
+            "storewrite" -> store.failWrite = !store.failWrite
+            "storeread" -> store.failRead = !store.failRead
+            "storedelete" -> store.failDelete = !store.failDelete
+            "macrodelete" -> macros.failDelete = !macros.failDelete
+            "macrolist" -> macros.failList = !macros.failList
+            "unreadable" -> if (words[1] in macros.files) {
+                if (!macros.unreadable.remove(words[1])) macros.unreadable += words[1]
+            }
+            "alarmrefuse" -> {
+                alarms.refuseSet = !alarms.refuseSet
+                if (alarms.refuseSet) stats.refusedAlarms++
+            }
             "toggle" -> macros.files[words[1]]?.let {
                 val n = variant.getValue(words[1])
-                editAndSync(words[1], if (n >= 100) n - 100 else n + 100)
+                save(words[1], if (n >= 100) n - 100 else n + 100)
             }
             "delete" -> if (words[1] in macros.files) delete(words[1])
-            "recreate" -> if (words[1] !in macros.files && words[1] !in deletionIncomplete) editAndSync(words[1], random.nextInt(4))
-            "edit" -> macros.files[words[1]]?.let { editAndSync(words[1], variant.getValue(words[1]) + 1) }
-            "screen" -> p.launch { p.triggers.applyPlan() }
+            "recreate" -> if (words[1] !in macros.files) save(words[1], random.nextInt(4))
+            "edit" -> macros.files[words[1]]?.let { save(words[1], variant.getValue(words[1]) + 1) }
+            "screen" -> p.sync()
             "finish" -> {
                 p.gates.values.filter { !it.isCompleted }.randomOrNull(random)?.complete(Unit)
                 p.pump()
             }
             "fill" -> fill()
             "manual" -> macros.files[words[1]]?.let { macro ->
-                p.triggers.submitManual(macro, words[2].toBoolean(), TriggerEvent("manual")) { words[1] in macros.files }
+                val dry = words[2].toBoolean()
+                val generation = macros.incarnation[words[1]] ?: 0
+                val before = HashSet(store.saves.keys)
+                p.triggers.submitManual(macro, dry, TriggerEvent("manual")) { words[1] in macros.files && p.docs.any { it.metadata.id == words[1] } }
+                p.pump()
+                // A dry run's record has no firing: its owner is the macro at the moment it was asked for.
+                if (dry) (store.saves.keys - before).forEach { owners.putIfAbsent(it, words[1] to generation) }
+            }
+            // The same firing submitted again (a repeat that slipped through): it must not run twice nor go back a stage.
+            "resubmit" -> p.ledger.current()?.firings?.values?.filter { !it.provisional }?.randomOrNull(random)?.let { firing ->
+                p.pipeline.submit(RunRequest(firing.macroId, RunContext(TriggerEvent(firing.typeId), runId = firing.id), null, firing.macroVersion))
+                p.pump()
+            }
+            // An outcome finished twice: one record.
+            "resettle" -> p.ledger.current()?.firings?.values?.filter { it.stage == Stage.DONE }?.randomOrNull(random)?.let { firing ->
+                p.pipeline.settleDone(firing.id)
                 p.pump()
             }
             "tick" -> p.tick()
             else -> error("unknown event $event")
         }
+    }
+
+    private fun take(slot: app.dalkak.triggers.AlarmSlot) {
+        if (alarms.pending[slot.key] == slot) alarms.pending.remove(slot.key) else alarms.pendingRetries.remove(slot.key)
     }
 
     private fun deliver(firing: AlarmFiring) {
@@ -453,94 +601,166 @@ private class Simulation(private val seed: Long, private val stats: Stats) {
         p.pump()
     }
 
-    /** Saving a macro in the editor: the file, the snapshot (when the folder lists), then the plan. */
-    private fun editAndSync(id: String, n: Int) {
-        put(id, n)
+    /** MacroRuntime.save: refused while a deletion of the id has not ended; then the file, the snapshot, the plan. */
+    private fun save(id: String, n: Int) {
         val p = process
-        p.docs = macros.docs()
+        if (p.triggers.deletionPending(id)) return
+        put(id, n)
+        p.relist()
         p.launch { p.triggers.applyPlan() }
     }
 
-    /** MacroRuntime.delete: off the screen first, then the ledger, the file and the records; the screen reads again on failure. */
+    /** MacroRuntime.delete: off the screen first, then the deletion; the screen reads the folder again when the macro is still there. */
     private fun delete(id: String) {
         val p = process
         p.docs = p.docs.filter { it.metadata.id != id }
         p.launch {
             try {
-                stats.deleted++
-                p.triggers.deleteMacro(id) { macros.files.remove(id) }
+                p.triggers.deleteMacro(id)
+            } catch (pending: RunPipeline.DeletionPending) {
+                stats.deletionPending++
             } catch (failure: IOException) {
-                // The file went but the records could not: the next start removes them.
-                if (id !in macros.files) deletionIncomplete += id
-                p.docs = macros.docs()
+                if (id in macros.files) stats.calledOff++
+                p.relist()
             }
             p.triggers.applyPlan()
         }
     }
 
-    /** History pushed past the limit: 200 newer records of something else. */
+    /** History pushed past the limit: 200 newer records of the macro (not firings). */
     private fun fill() {
         val id = macros.files.keys.randomOrNull(random) ?: return
-        if (store.failWrite || store.failRead) return
+        val generation = macros.incarnation[id] ?: 0
+        if (store.failWrite || store.failRead || id in process.ledger.current()?.deleting.orEmpty()) return
         repeat(200) {
             val at = clock.now().plusMillis(it.toLong())
-            store.saveIfAbsent(RunRecord("fill-${fillers++}", id, "1.0.0", "manual", at, at, RunStatus.SUCCESS, emptyList(), false), null, RunKind.NORMAL)
+            val fillId = "fill-${fillers++}"
+            owners[fillId] = id to generation
+            store.saveIfAbsent(RunRecord(fillId, id, "1.0.0", "manual", at, at, RunStatus.SUCCESS, emptyList(), false), null, RunKind.NORMAL)
         }
     }
 
-    /** Storage works again, every action finishes, and the process starts twice more. */
-    private fun settle() {
-        log += "settle"
+    /**
+     * Storage works again and only time passes in this same process: nothing opens the screen. In-process retries,
+     * retry alarms and the re-arming of refused alarms must leave every slot with an alarm on their own.
+     */
+    private fun settleWithoutChances() {
+        log += "storage works again, time passes"
         ledgerFile.failWrite = false
         ledgerFile.failRead = false
         store.failWrite = false
         store.failRead = false
+        store.failDelete = false
+        macros.failDelete = false
+        alarms.refuseSet = false
+        val p = process
+        repeat(4) {
+            clock.wallMillis += 2 * 60_000L
+            clock.elapsed += 2 * 60_000L
+            p.tick()
+            alarms.pendingRetries.values.filter { it.dueMillis <= clock.wallMillis }.toList().forEach { slot ->
+                take(slot)
+                deliver(AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion))
+            }
+            p.tick()
+        }
+    }
+
+    /** Every slot on disk has an alarm that will bring its firing (when this process knows the ledger at all). */
+    private fun checkArmed(`when`: String) {
+        val state = process.ledger.current() ?: return
+        for (slot in state.slots.values) {
+            val armed = alarms.pending[slot.key]?.firingId == slot.firingId || alarms.pendingRetries[slot.key]?.firingId == slot.firingId
+            check(armed) { "$`when`: slot ${slot.key} waits for ${slot.firingId}, the alarms are ${alarms.pending[slot.key]} / ${alarms.pendingRetries[slot.key]}" }
+        }
+    }
+
+    /**
+     * Storage works again and time passes in this same process: retries, retry alarms and alarms Android refused
+     * must now do their work without a restart. The screen is opened once (a chance to re-list and re-arm),
+     * every action ends, every retry runs, every due retry alarm is delivered.
+     */
+    private fun settleInProcess() {
+        log += "settle in the same process"
+        ledgerFile.failWrite = false
+        ledgerFile.failRead = false
+        store.failWrite = false
+        store.failRead = false
+        store.failDelete = false
+        macros.failDelete = false
+        macros.failList = false
+        macros.unreadable.clear()
+        alarms.refuseSet = false
         autoComplete = true
-        repeat(2) {
-            restart()
-            process.tick()
-            process.tick()
+        val p = process
+        repeat(4) {
+            p.gates.values.forEach { it.complete(Unit) }
+            p.sync()
+            clock.wallMillis += 2 * 60_000L
+            clock.elapsed += 2 * 60_000L
+            p.tick()
+            alarms.pendingRetries.values.filter { it.dueMillis <= clock.wallMillis }.toList().forEach { slot ->
+                take(slot)
+                deliver(AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion))
+            }
+            p.tick()
         }
     }
 
     private fun checkAlways() {
+        violation?.let { error(it) }
         executions.forEach { (id, n) -> check(n <= 1) { "firing $id ran its action $n times" } }
         store.saves.forEach { (id, n) -> check(n <= 1) { "firing $id got $n records" } }
+        val state = process.ledger.current()
         for ((macroId, saved) in store.folders) {
-            if (macroId !in macros.files && macroId !in deletionIncomplete) {
-                check(saved.isEmpty()) { "deleted macro $macroId has records ${saved.map { it.record.id }}" }
+            // Records of a deleted macro stay only while its deletion has not ended (it removes them before it ends).
+            // While the ledger cannot be read, whether a deletion is going on cannot be told: checked once it can.
+            if (macroId !in macros.files && state != null && macroId !in state.deleting) {
+                check(saved.isEmpty()) { "deleted macro $macroId has records ${saved.map { "${it.record.id} ${it.kind} ${it.record.triggerType} owner ${owners[it.record.id]}" }} (deleting ${state?.deleting}, generation ${state?.generation(macroId)})" }
             }
             for (record in saved) {
-                val ran = executions[record.record.id] ?: 0
+                val id = record.record.id
+                val ran = executions[id] ?: 0
                 when (record.kind) {
                     RunKind.NOT_STARTED, RunKind.MISSED, RunKind.DROPPED ->
-                        check(ran == 0) { "${record.record.id} is ${record.kind} but its action ran" }
+                        check(ran == 0) { "$id is ${record.kind} but its action ran" }
                     // A macro that is off is skipped by the engine: a record, and no action.
-                    RunKind.NORMAL -> if (!record.record.id.startsWith("fill-") && !record.record.dryRun) {
-                        check(ran == if (record.record.status == RunStatus.SKIPPED) 0 else 1) { "${record.record.id} has a run record (${record.record.status} ${record.record.errorMessage} ${record.record.triggerType}) but its action ran $ran times" }
+                    RunKind.NORMAL -> if (!id.startsWith("fill-") && !record.record.dryRun) {
+                        check(ran == if (record.record.status == RunStatus.SKIPPED) 0 else 1) { "$id has a run record (${record.record.status}) but its action ran $ran times" }
                     }
                     RunKind.INTERRUPTED -> Unit
                 }
+                // The record says the version that really ran.
+                executedVersion[id]?.let { ran -> check(record.record.macroVersion == ran) { "$id ran $ran but its record says ${record.record.macroVersion}" } }
             }
         }
-        process.ledger.current()?.let { memory ->
-            check(memory == ledgerFile.text?.let(LedgerJson::decode) ?: app.dalkak.triggers.LedgerState()) { "memory and disk differ" }
+        state?.let { memory ->
+            check(memory == ledgerFile.text?.let(LedgerJson::decode) ?: LedgerState()) { "memory and disk differ" }
         }
     }
 
-    private fun checkSettled() {
-        val state = checkNotNull(process.ledger.current()) { "the ledger is still unknown" }
-        check(state.firings.isEmpty()) { "firings left in the ledger: ${state.firings.values}" }
-        for ((id, owner) in accepted) {
+    private fun checkSettled(`when`: String) {
+        val state = checkNotNull(process.ledger.current()) { "$`when`: the ledger is still unknown" }
+        check(state.firings.isEmpty()) { "$`when`: firings left in the ledger (this process ${process.pipeline.session}, parked ${process.parked.size}, store ${store.failWrite}/${store.failRead}): ${state.firings.values.map { "${it.id.take(8)} ${it.macroId} ${it.stage} ${it.session.take(8)} ${stages[it.id]}" }}" }
+        check(state.deleting.isEmpty()) { "$`when`: deletions left: ${state.deleting}" }
+        for ((id, owner) in owners) {
             val (macroId, generation) = owner
-            val live = macroId in macros.files && state.generation(macroId) == generation
+            // A firing of a macro that was deleted (gone, or made again since) has no record; every other one has one.
+            val live = macroId in macros.files && (macros.incarnation[macroId] ?: 0) == generation
             val records = store.records(id).size
-            if (live && id !in store.pruned) check(records == 1) { "accepted firing $id of $macroId has $records records" }
-            if (!live) check(records == 0) { "firing $id of a deleted macro $macroId has a record" }
+            if (live && id in firingIds && id !in store.pruned && id !in provisionalIds) check(records == 1) { "$`when`: accepted firing $id of $macroId has $records records (stages ${stages[id]}, ran ${executions[id]})" }
+            if (!live) check(records == 0) { "$`when`: $id of a deleted macro $macroId (generation $generation) has a record" }
         }
-        for (slot in state.slots.values) {
-            check(alarms.pending[slot.key]?.firingId == slot.firingId) { "slot ${slot.key} waits for ${slot.firingId}, the alarm is ${alarms.pending[slot.key]}" }
-        }
-        check(alarms.pending.keys.all { it in state.slots }) { "alarms without a slot: ${alarms.pending.keys - state.slots.keys}" }
+        // Every slot on disk has an alarm that will bring its firing: its own, or a retry for the same firing.
+        checkArmed(`when`)
+        check(alarms.pending.keys.all { it in state.slots }) { "$`when`: alarms without a slot: ${alarms.pending.keys - state.slots.keys}" }
+    }
+
+    companion object {
+        val EVENT_NAMES = setOf(
+            "time", "clockback", "deliver", "redeliver", "power", "battery", "intent", "reboot", "boot", "kill", "wake",
+            "ledgerwrite", "ledgerread", "storewrite", "storeread", "storedelete", "macrodelete", "macrolist", "unreadable",
+            "alarmrefuse", "toggle", "delete", "recreate", "edit", "screen", "finish", "fill", "manual", "resubmit", "resettle", "tick",
+        )
     }
 }

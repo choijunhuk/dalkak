@@ -48,6 +48,9 @@ interface RunMessages {
 
     /** Added to a record made again from the ledger after a restart: the step records were lost with the process. */
     fun detailLost(): String
+
+    /** A boot firing of a macro whose file could not be read at that boot. */
+    fun notStartedBootUnreadable(): String
 }
 
 /**
@@ -99,6 +102,8 @@ class RunPipeline(
     private val onRecorded: suspend (macroId: String, triggerType: String) -> Unit = { _, _ -> },
     /** Called when a ledger or record write failed (once per step that is then tried again). */
     private val onWriteFailed: () -> Unit = {},
+    /** Called when an outcome cannot be recorded at all: it stays in the ledger (the status check counts it). */
+    private val onUnrecordable: () -> Unit = {},
     private val wake: WakePort = object : WakePort {
         override fun acquire() = Unit
         override fun release() = Unit
@@ -106,6 +111,9 @@ class RunPipeline(
     /** The wait before attempt [attempt] + 1 of a write that failed. */
     private val retryPause: suspend (attempt: Int) -> Unit = { attempt -> delay(minOf(60_000L, 1_000L shl minOf(attempt, 6))) },
 ) {
+    /** This process. A firing in the ledger with another session was left by a process that died. */
+    val session: String = java.util.UUID.randomUUID().toString()
+
     private class Task(val request: RunRequest) {
         val queued = CompletableDeferred<Unit>()
 
@@ -173,7 +181,11 @@ class RunPipeline(
             try {
                 if (!request.dryRun) {
                     try {
-                        if (!ledger.transact({ it.advance(request.context.runId, Stage.QUEUED)?.let { s -> s to true } ?: (it to false) })) {
+                        // Under the macro's record lock: a deletion is either all before or all after this step.
+                        val advanced = synchronized(recordLock(id)) {
+                            ledger.transact({ it.advance(request.context.runId, Stage.QUEUED)?.let { s -> s to true } ?: (it to false) })
+                        }
+                        if (!advanced) {
                             // Not in the ledger (its macro was deleted) or past this stage: it is not ours to run.
                             task.dropped = true
                         }
@@ -243,16 +255,21 @@ class RunPipeline(
         }
         val yamlHash = hashOf(macro.yaml)
         if (!request.dryRun) {
-            // No RUNNING on disk, no effects: a run that cannot be found again after a crash does not start.
+            // No RUNNING on disk, no effects: a run that cannot be found again after a crash does not start. What is
+            // about to run (version, text) goes with it, so a record made again later says what really ran. Under the
+            // record lock: a deletion that begins is never seen half way.
             val running = try {
-                ledger.transact({ it.advance(firingId, Stage.RUNNING, yamlHash)?.let { s -> s to true } ?: (it to false) })
+                synchronized(recordLock(request.macroId)) {
+                    ledger.transact({ it.advance(firingId, Stage.RUNNING, yamlHash, macro.document.metadata.version)?.let { s -> s to true } ?: (it to false) })
+                }
             } catch (failure: IOException) {
                 LOGGER.warning("실행 단계를 장부에 쓰지 못해 실행하지 않습니다: $firingId: ${failure.message}")
                 onWriteFailed()
                 finishWith(firingId, RunKind.NOT_STARTED, messages.notStartedJournal())
                 return
             }
-            // Refused: the macro was deleted (and maybe made again) since this firing was accepted. No run, no record.
+            // Refused: the macro was deleted (and maybe made again) since this firing was accepted, or its deletion is
+            // past the file (it is not coming back). No run, no record.
             if (!running) return
         }
         val executor = executorFor(MacroLookup { macros.load(it)?.document })
@@ -289,7 +306,8 @@ class RunPipeline(
     private suspend fun saveDryRun(record: RunRecord, yamlHash: String, queue: MacroQueue) {
         val saved = try {
             synchronized(recordLock(record.macroId)) {
-                if (synchronized(lock) { queue.forgotten } || macros.idsOnDisk()?.contains(record.macroId) == false) null
+                if (synchronized(lock) { queue.forgotten } || record.macroId in ledger.current()?.deleting.orEmpty() ||
+                    macros.idsOnDisk()?.contains(record.macroId) == false) null
                 else runs.saveIfAbsent(record.withoutHttpRequestPayloads(), yamlHash, RunKind.NORMAL)
             }
         } catch (failure: IOException) {
@@ -306,11 +324,11 @@ class RunPipeline(
      * A firing that ends without a run of its actions ([kind]: not started, dropped, missed, interrupted, or an
      * unexpected failure) gets [message] as its record. Returns the job that finishes it; its first attempts run before this returns.
      */
-    fun finishWith(firingId: String, kind: RunKind, message: String): Job {
+    fun finishWith(firingId: String, kind: RunKind, message: String, version: String? = null): Job {
         val firing = ledger.current()?.firings?.get(firingId) ?: return Job().apply { complete() }
         val now = clock()
         val started = if (kind == RunKind.INTERRUPTED) Instant.ofEpochMilli(firing.arrivedAtMillis) else now
-        val record = RunRecord(firingId, firing.macroId, firing.macroVersion, firing.typeId, started, now, RunStatus.FAILED, emptyList(), false, message)
+        val record = RunRecord(firingId, firing.macroId, version ?: firing.macroVersion, firing.typeId, started, now, RunStatus.FAILED, emptyList(), false, message)
         return complete(firingId, record, firing.yamlHash, kind)
     }
 
@@ -335,23 +353,33 @@ class RunPipeline(
     /** The firing is DONE in the ledger: its record, then it leaves. Also the way a restart finishes a DONE firing it found. */
     private suspend fun settle(firingId: String, record: RunRecord, yamlHash: String?, kind: RunKind) {
         val saved = retrying("기록") { saveRecord(firingId, record, yamlHash, kind) }
+        if (saved == Saved.CANNOT) {
+            // Not removed: an accepted outcome never leaves without its record. The status check counts it.
+            onUnrecordable()
+            return
+        }
         retrying("정리") { ledger.transact({ (it.remove(firingId) ?: it) to Unit }) }
-        if (saved == SaveResult.SAVED) onRecorded(record.macroId, record.triggerType)
+        if (saved == Saved.SAVED) onRecorded(record.macroId, record.triggerType)
     }
+
+    private enum class Saved { SAVED, THERE_ALREADY, NO_RECORD, CANNOT }
 
     /**
      * Saves the record of a firing that is still in the ledger, under the macro's record lock, so a deletion
-     * either comes first (the firing is gone: no record) or after (it removes the record). Null: no record.
+     * either comes first (the firing is gone: no record) or after (it removes the record). No record for a macro
+     * confirmed absent or being deleted; an unknown inventory still saves.
      */
-    private fun saveRecord(firingId: String, record: RunRecord, yamlHash: String?, kind: RunKind): SaveResult? =
+    private fun saveRecord(firingId: String, record: RunRecord, yamlHash: String?, kind: RunKind): Saved =
         synchronized(recordLock(record.macroId)) {
-            val firing = ledger.current()?.firings?.get(firingId)
-            if (firing == null || firing.orphaned || macros.idsOnDisk()?.contains(record.macroId) == false) null
+            val state = ledger.current()
+            val firing = state?.firings?.get(firingId)
+            if (firing == null || firing.orphaned || record.macroId in state.deleting || macros.idsOnDisk()?.contains(record.macroId) == false) Saved.NO_RECORD
             else try {
-                runs.saveIfAbsent(record.withoutHttpRequestPayloads(), yamlHash, kind)
+                if (runs.saveIfAbsent(record.withoutHttpRequestPayloads(), yamlHash, kind) == SaveResult.SAVED) Saved.SAVED else Saved.THERE_ALREADY
             } catch (failure: IllegalArgumentException) {
-                LOGGER.warning("기록할 수 없는 발동입니다: $firingId")
-                null
+                // Not reachable for an accepted firing (its ids are checked on acceptance); never a silent removal.
+                LOGGER.severe("기록할 수 없는 발동입니다: $firingId")
+                Saved.CANNOT
             }
         }
 
@@ -377,8 +405,10 @@ class RunPipeline(
      * started. A firing of a deleted macro, or one deleted while it ran, leaves without a record. [liveMacroIds]
      * must be known: with an unknown inventory nothing is settled.
      */
-    fun recover(session: String, liveMacroIds: Set<String>) {
-        val left = ledger.current()?.firings?.values?.filter { it.session != session }.orEmpty()
+    fun recover(liveMacroIds: Set<String>) {
+        val state = ledger.current() ?: return
+        // A macro whose deletion is going on is finished by the deletion; a provisional boot firing waits for its file.
+        val left = state.firings.values.filter { it.session != session && it.macroId !in state.deleting && !it.provisional }
         for (firing in left.sortedBy { it.arrivedAtMillis }) {
             when {
                 firing.orphaned || firing.macroId !in liveMacroIds -> scope.launch(io, start = CoroutineStart.UNDISPATCHED) {
@@ -412,19 +442,71 @@ class RunPipeline(
     }
 
     /**
-     * A deleted macro, as one step with the saving of its records: the ledger forgets the macro (its slots, the
-     * firings that did not start, a new generation), waiting runs are dropped, then [deleteFile] and the records go.
-     * [slotsGone] runs under the ledger lock right after the write, with the keys of the slots that went (their
-     * alarms are cancelled there). Throws [IOException] when the ledger cannot be written; then nothing was deleted.
+     * Deletes a macro in steps the ledger knows, all under the macro's record lock: (1) the deletion is written
+     * as begun (from then on its firings are neither accepted nor started nor recorded); (2) the file goes; if it
+     * cannot, the deletion is called off and every firing stays as it was (an accepted outcome never goes with a
+     * macro that lives on); (3) its records go; (4) one transition takes its slots and the firings that did not
+     * start, moves its generation on and ends the deletion. A failure after (2) leaves the deletion begun: it is
+     * finished by a retry in this process or at the next start ([resumeDeletions]), and until then the id cannot
+     * be made again. [slotsGone] runs under the ledger lock right after (4) with the keys of the slots that went.
+     * Throws [IOException] when (1) or (2) failed (the macro is still there) and [DeletionPending] after that.
      */
-    fun deleteMacro(macroId: String, slotsGone: (List<String>) -> Unit = {}, deleteFile: () -> Unit) {
+    fun deleteMacro(macroId: String, slotsGone: (List<String>) -> Unit = {}) {
         synchronized(recordLock(macroId)) {
-            ledger.transact({ state -> state.forgetMacro(macroId) to state.slots.values.filter { it.macroId == macroId }.map { it.key } }) { _, keys ->
-                slotsGone(keys)
+            ledger.transact({ it.beginDeletion(macroId) to Unit })
+            try {
+                macros.delete(macroId)
+            } catch (failure: Exception) {
+                // Called off only for a macro that is still there; a file confirmed gone (an earlier attempt took it) goes on.
+                if (macros.idsOnDisk()?.contains(macroId) != false) {
+                    LOGGER.warning("매크로 파일을 지우지 못해 삭제를 취소합니다: $macroId")
+                    callOff(macroId)
+                    throw failure as? IOException ?: IOException("매크로 파일을 지울 수 없습니다.", failure)
+                }
             }
             forget(macroId)
-            deleteFile()
-            runs.deleteMacro(macroId)
+            try {
+                finishDeletion(macroId, slotsGone)
+            } catch (failure: IOException) {
+                LOGGER.warning("삭제를 끝내지 못했습니다. 잠시 뒤 다시 시도합니다: $macroId")
+                onWriteFailed()
+                scope.launch(io) { retrying("삭제") { synchronized(recordLock(macroId)) { finishDeletion(macroId, slotsGone) } } }
+                throw DeletionPending(macroId)
+            }
+        }
+    }
+
+    /** The deletion of [macroId] began and has not ended: its file is gone (or going), so the id is not free yet. */
+    class DeletionPending(macroId: String) : IOException("삭제가 아직 끝나지 않았습니다: $macroId")
+
+    private fun callOff(macroId: String) {
+        try {
+            ledger.transact({ (it.cancelDeletion(macroId) ?: it) to Unit })
+        } catch (failure: IOException) {
+            // The ledger still says "deleting": the next start tries the file again and calls it off if it still cannot go.
+            scope.launch(io) { retrying("삭제 취소") { synchronized(recordLock(macroId)) { ledger.transact({ (it.cancelDeletion(macroId) ?: it) to Unit }) } } }
+        }
+    }
+
+    private fun finishDeletion(macroId: String, slotsGone: (List<String>) -> Unit) {
+        if (macroId !in ledger.current()?.deleting.orEmpty()) return
+        runs.deleteMacro(macroId)
+        ledger.transact({ state -> state.forgetMacro(macroId, session) to state.slots.values.filter { it.macroId == macroId }.map { it.key } }) { _, keys ->
+            slotsGone(keys)
+        }
+    }
+
+    /**
+     * At a start, before anything else is settled: deletions a process left half done. The file is tried again
+     * (gone already is fine); if it still cannot be deleted the deletion is called off.
+     */
+    fun resumeDeletions(slotsGone: (List<String>) -> Unit = {}) {
+        for (macroId in ledger.current()?.deleting?.keys.orEmpty()) {
+            try {
+                deleteMacro(macroId, slotsGone)
+            } catch (failure: IOException) {
+                LOGGER.warning("남은 삭제를 끝내지 못했습니다: $macroId: ${failure.message}")
+            }
         }
     }
 

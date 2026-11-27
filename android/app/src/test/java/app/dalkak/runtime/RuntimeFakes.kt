@@ -22,6 +22,7 @@ object TestMessages : RunMessages {
     override fun notStartedArrived() = "arrived only"
     override fun unexpectedFailure() = "unexpected"
     override fun detailLost() = "(no steps)"
+    override fun notStartedBootUnreadable() = "boot unreadable"
 }
 
 class FakeClock(@Volatile var wallMillis: Long, @Volatile var elapsed: Long = 0L) : Clock {
@@ -42,6 +43,7 @@ class FakeAlarms : AlarmPort {
     @Volatile var exact = true
 
     override fun set(slot: AlarmSlot, retry: Boolean) {
+        if (refuseSet) throw SecurityException("alarm refused")
         if (retry) {
             retries += slot
             pendingRetries[slot.key] = slot
@@ -51,9 +53,13 @@ class FakeAlarms : AlarmPort {
         }
     }
 
+    /** Fails every set while true, as AlarmManager can. */
+    @Volatile var refuseSet = false
+
     override fun cancel(key: String) {
         cancels += key
         pending.remove(key)
+        pendingRetries.remove(key)
     }
 
     override fun canScheduleExact() = exact
