@@ -1,0 +1,10 @@
+dalkak: 1
+id: wifi-ssid-configured
+name: 집 와이파이
+version: 1.0.0
+when:
+  - wifi.connected: {ssid: HomeNet}
+if:
+  - wifi.is_connected: {}
+do:
+  - vibrate: {}

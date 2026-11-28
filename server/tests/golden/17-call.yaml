@@ -1,0 +1,11 @@
+dalkak: 1
+id: call-step
+name: 다른 매크로 호출
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - log: {message: before}
+  - call: {macro: other-macro, args: {x: 1}}
+on_error:
+  - call: {macro: cleanup-macro}

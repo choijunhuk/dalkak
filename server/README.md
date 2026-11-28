@@ -1,0 +1,77 @@
+# 딸깍 마켓 서버 (M4a-1)
+
+Supabase 로컬 스택 위에 만든 마켓 서버. 설계는 `docs/specs/2026-11-28-dalkak-market-design.md`, 결정과 이식 메모는 `docs/DEVLOG.md`의 "M4a-1 마켓 서버".
+
+| 경로 | 내용 |
+|---|---|
+| `supabase/config.toml` | 익명 로그인, 이메일 OTP, 수동 연결, 캡차 자리, 함수별 `verify_jwt` |
+| `supabase/migrations/` | 표·RLS(`..01`), 규칙 함수·트리거(`..02`), `pg_cron` 일정(`..03`) |
+| `supabase/functions/_shared/` | 엔진의 `derive`·`check`·`normalize`·`CredentialRules` TypeScript 이식, `registry.json` 복사본 |
+| `supabase/functions/{publish,install,heartbeat,report,delete_account}` | 서버 함수 |
+| `supabase/tests/*.sql` | pgTAP (`supabase test db`) |
+| `tests/` | 함수 테스트 (Python 표준 라이브러리만), 골든 말뭉치 복사본 `tests/golden/` |
+| `scripts/sync-market-data.sh` | 엔진 내보내기를 이 폴더로 복사 |
+
+## 실행 (로컬, Docker 필요)
+
+```sh
+cd server
+supabase start                       # 데이터베이스, 인증, API, 메일함(mailpit :54324). 끝에 키가 나온다
+supabase functions serve             # 다른 터미널에서. 함수 5개를 http://127.0.0.1:54321/functions/v1/ 에 띄운다
+
+supabase test db                     # pgTAP (6개 파일)
+cd tests && python3 -m unittest discover -v    # 함수 테스트: 골든 50건 + 흐름 + 레지스트리 복사본 확인
+
+supabase stop --no-backup            # 끝낼 때 (로컬 데이터를 버린다)
+```
+
+`supabase test db`는 처음 한 번 `pg_prove` 이미지를 내려받는다. 테스트는 로컬 데이터를 지우지 않고 자기 행만 본다. 처음 상태로 돌리려면 `supabase db reset`.
+
+함수 비밀 값은 `supabase/functions/.env`(로컬 전용 소금 값이라 비밀이 아니다)에서 읽는다. `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`는 Supabase가 넣어 준다.
+
+## 엔진이 바뀌면
+
+레지스트리나 골든 말뭉치를 고친 뒤:
+
+```sh
+server/scripts/sync-market-data.sh   # Gradle로 :engine:exportMarketData를 돌리고 registry.json과 골든을 복사한다
+```
+
+`tests/test_registry_sync.py`가 복사본의 `contentHash`를 엔진의 `MarketRegistry.CONTENT_HASH`와 비교하고, 내보내기 결과가 있으면 바이트까지 비교한다. 복사본이 낡았으면 실패한다.
+
+## API 요약
+
+모든 함수는 `POST`, JSON 본문, `Authorization: Bearer <사용자 토큰>`(익명 로그인 토큰 포함). 실패는 `{"error": "<고정 코드>"}`뿐이다(내부 메시지 없음).
+
+- `publish` `{slug, version, yaml, title?, summary?, changelog?, forked_from?, dry_run?}`: 이메일 연결 계정만, 시간당 10회. `dry_run`은 쓰지 않고 `{facts, issues}`만 돌려주며 시간당 300회. 검사에 걸리면 422 `CHECK_FAILED`와 `issues`.
+- `install` `{macro_id, version, device_hash}`: 익명 가능. 분당 10·하루 50회(계정), 하루 300회(IP 접두). 공개된 현재 버전만.
+- `heartbeat` `{installs: [{install_id, enabled, runs, removed}]}`: 설치당 하루 2회. 각 설치의 `published_version`, `macro_status`, 차단이면 `block_reason`을 돌려준다. 검수 대기 버전은 나오지 않는다. 모두 한도에 걸리면 429.
+- `report` `{macro_id, reason}`: 이메일 연결 계정이고 그 매크로를 설치한 적이 있어야 한다. 5건이면 `hidden`.
+- `delete_account` `{}`: 계정과 올린 매크로를 지운다. 설치 기록은 `user_id`만 비워진다.
+- 관리자 승인: `select approve_version('<macro id>', '<version>');` (`profiles.is_admin` 계정, 서비스 역할, 또는 Studio SQL 편집기 같은 직접 연결).
+
+둘러보기는 PostgREST를 그대로 쓴다(anon 키 또는 익명 로그인 토큰):
+
+```
+GET /rest/v1/macros?select=id,slug,title,summary,published_version,variant,retained_installs,macro_versions(version,facts)
+                    &order=retained_installs.desc&variant=eq.any     # Play 빌드는 variant=eq.any
+                    &or=(title.ilike.*검색어*,summary.ilike.*검색어*)  # 검색어는 URL 인코딩, 와일드카드 *와 쉼표·괄호는 앱이 걸러서 보낸다
+GET /rest/v1/macro_versions?macro_id=eq.<id>&version=eq.<published_version>&select=yaml,yaml_sha256,facts,min_app_version
+```
+
+## 호스팅 배포 전 체크리스트 (M4a-4)
+
+로컬 설정은 호스팅에 자동으로 옮겨지지 않는다. 대시보드에서 직접 맞춘다.
+
+1. **익명 로그인**: Authentication > Sign In / Providers > Allow anonymous sign-ins 켜기.
+2. **수동 연결**: 같은 곳의 "Allow manual linking" 켜기(익명 계정에 이메일을 붙이는 데 필요).
+3. **이메일 확인**: "Confirm email" 켜기. 꺼져 있으면 코드 없이 이메일이 연결된 것으로 처리되어 `publish`·`report`의 계정 검사가 무의미해진다.
+4. **이메일 OTP 서식**: Authentication > Emails에서 "Change email address"와 "Magic link" 서식에 `{{ .Token }}`(6자리 코드)을 넣는다. `supabase/templates/`의 두 파일을 그대로 붙여 넣으면 된다.
+5. **SMTP**: 사용자 지정 SMTP(기본 메일은 팀원에게만, 시간당 2통). 발송 한도(`email_sent`)도 맞춘다.
+6. **캡차**: Authentication > Attack Protection > Cloudflare Turnstile 켜기. 앱은 익명 로그인과 OTP 요청에 토큰을 실어야 한다(`gotrue_meta_security.captcha_token`). 로컬 `config.toml`의 `[auth.captcha]`가 같은 자리다.
+7. **함수 비밀 값**: `supabase secrets set IP_HASH_SALT=<긴 무작위 값>`. 서비스 역할 키는 Supabase가 함수 환경에 넣어 주며 앱에 넣지 않는다.
+8. **함수 배포**: `supabase functions deploy`(사용자가 직접). `config.toml`의 `verify_jwt = true`가 함께 적용된다.
+9. **마이그레이션**: `supabase db push`(사용자가 직접). 먼저 로컬에서 `supabase db reset`과 두 가지 테스트가 통과해야 한다.
+10. **pg_cron**: `..03` 마이그레이션이 확장을 켜고 일정 두 개를 만든다. 호스팅에서는 Integrations > Cron에서 `market-retained-installs`, `market-cleanup-anonymous`가 보이고 실행 기록이 쌓이는지 확인한다. 무료 플랜 가능 여부는 이 확인으로 정한다.
+11. **관리자**: 본인 계정으로 한 번 올리거나 로그인한 뒤 `update public.profiles set is_admin = true where id = '<본인 uid>';`.
+12. **플랜**: 실사용자 전에 Pro로(무료는 7일 활동이 없으면 정지, 백업 없음).

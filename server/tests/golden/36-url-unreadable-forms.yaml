@@ -1,0 +1,13 @@
+dalkak: 1
+id: url-unreadable-forms
+name: 읽을 수 없는 주소 모양
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: " https://evil.com/x"}
+  - http.request: {url: "https://evil.com/x "}
+  - http.request: {url: "url:https://evil.com/x"}
+  - http.request: {url: "https:evil.com/x"}
+  - http.request: {url: "https:/evil.com/x"}
+  - http.request: {url: "https://evil%2ecom/x"}

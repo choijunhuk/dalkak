@@ -1,0 +1,10 @@
+dalkak: 1
+id: url-edge-cases
+name: 주소 경계 사례
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "HTTP://UPPER.example.com/ok"}
+  - http.request: {url: "http://example.com:notaport/"}
+  - url.open: {url: "https://a.com@b.com@c.com/"}

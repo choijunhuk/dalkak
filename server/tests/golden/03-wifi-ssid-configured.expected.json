@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_WIFI_STATE", "android.permission.VIBRATE"],
+    "risk": "low",
+    "typeIds": ["vibrate", "wifi.connected", "wifi.is_connected"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

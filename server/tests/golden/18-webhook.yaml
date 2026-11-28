@@ -1,0 +1,8 @@
+dalkak: 1
+id: webhook-trigger
+name: 웹훅
+version: 1.0.0
+when:
+  - webhook: {}
+do:
+  - log: {message: received}

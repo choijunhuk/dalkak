@@ -1,0 +1,8 @@
+dalkak: 1
+id: macro-enable
+name: 매크로 켜기
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - macro.enable: {macro: some-other}

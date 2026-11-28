@@ -1,0 +1,9 @@
+dalkak: 1
+id: step-options
+name: 단계 옵션
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://retry.example.com/", retry: {max: 2, backoff: 500ms}, timeout: 5s, continue_on_error: true, save_as: reply}
+  - log: {message: "{{reply.status}}"}

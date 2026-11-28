@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "high",
+    "typeIds": ["manual", "url.open", "var.set"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [{"path": "do[1]", "typeId": "url.open"}],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

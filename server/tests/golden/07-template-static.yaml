@@ -1,0 +1,10 @@
+dalkak: 1
+id: template-static
+name: 정적 템플릿 주소
+version: 1.0.0
+vars:
+  base: {type: string, default: "https://api.Static.Example.com"}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "{{vars.base}}/v1/items?x=1"}

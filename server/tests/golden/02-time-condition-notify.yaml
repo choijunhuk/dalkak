@@ -1,0 +1,10 @@
+dalkak: 1
+id: time-condition-notify
+name: 시각과 알림
+version: 1.0.0
+when:
+  - time.at: {at: "08:00"}
+if:
+  - battery.above: {percent: 30}
+do:
+  - notify: {title: 좋은 아침, text: 일어날 시간}

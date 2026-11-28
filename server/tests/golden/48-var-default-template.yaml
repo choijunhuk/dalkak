@@ -1,0 +1,10 @@
+dalkak: 1
+id: var-default-template
+name: 기본값이 템플릿인 변수
+version: 1.0.0
+vars:
+  u: {type: string, default: "https://{{trigger.h}}/"}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "{{vars.u}}"}

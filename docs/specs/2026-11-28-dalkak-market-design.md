@@ -69,7 +69,7 @@
 |---|---|---|
 | `profiles` | `id`(=auth uid), `handle`(고유), `is_admin`, `created_at` | `handle` 공개 |
 | `macros` | `id`, `owner`, `slug`(고유), `title`, `summary`, `published_version`, `pending_version`, `status`(`published`·`pending_review`·`hidden`·`blocked`), `block_reason`, `forked_from`, `variant`(`any`·`full`), `retained_installs`(집계 캐시), `created_at`, `updated_at` | `published_version`이 있고 `hidden`·`blocked`가 아닌 것은 공개, 그 외는 소유자·관리자 |
-| `macro_versions` | `macro_id`, `version`, `yaml`, `yaml_sha256`, `facts`(jsonb: 권한·위험도·도메인·유형·변형), `registry_version`, `min_app_version`, `changelog`, `review`(`auto`·`pending`·`approved`·`rejected`), `created_at` — **UPDATE·DELETE 금지 트리거**(불변) | 공개 버전이거나 소유자·관리자 |
+| `macro_versions` | `macro_id`, `version`, `yaml`, `yaml_sha256`, `facts`(jsonb: 권한·위험도·도메인·유형·변형), `registry_version`, `min_app_version`, `changelog`, `review`(`auto`·`pending`·`approved`·`rejected`), `created_at` — **UPDATE·DELETE 금지 트리거**(불변. 예외 둘: `review`가 `pending`에서 `approved`·`rejected`로 바뀌는 것(승인이 곧 그 변경이다, 다른 열은 그대로여야 함), 매크로가 이미 지워진 뒤 계정 삭제로 함께 지워지는 것) | 공개 버전이거나 소유자·관리자 |
 | `installs` | `id`, `macro_id`, `user_id`(`on delete set null`), `device_hash`, `version`, `installed_at`, `last_enabled_at`, `enabled_days`, `removed_at`, 원자료(`was_anonymous`, `account_created_at`, `ip_prefix_hash`) | 본인 |
 | `reports` | `macro_id`, `reporter`, `reason`, `created_at` (매크로당 사람당 1건, 그 매크로를 설치한 적 있는 이메일 연결 계정만) | 관리자 |
 

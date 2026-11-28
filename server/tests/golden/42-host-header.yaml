@@ -1,0 +1,10 @@
+dalkak: 1
+id: host-header
+name: Host 헤더
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://a.example.com/", headers: {Host: evil.example, X-Other: "1"}}
+  - http.request: {url: "https://a.example.com/", headers: {" hOsT ": evil.example}}
+  - http.request: {url: "https://a.example.com/", headers: {Hosting: fine}}

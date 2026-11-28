@@ -1,0 +1,16 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "high",
+    "typeIds": ["macro.disable", "macro.enable", "manual"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "USES_MACRO_CONTROL", "path": "do[0]"},
+    {"code": "USES_MACRO_CONTROL", "path": "do[1].then[0]"}
+  ]
+}
