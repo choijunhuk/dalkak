@@ -15,7 +15,7 @@ class MarketClientTest {
     private val directory = Files.createTempDirectory("market-client").toFile()
     private val sessions = SessionStore(java.io.File(directory, "session.json"))
     private var now = 1_000L
-    private val config = MarketConfig(FakeTransport.BASE + "/", "anon-key")
+    private val config = MarketConfig(FakeTransport.BASE + "/", "anon-key", allowCleartext = true)
 
     @After
     fun cleanUp() {
@@ -175,6 +175,125 @@ class MarketClientTest {
         assertEquals(MarketSession("a", "r", 5L, "u"), store.read())
         file.writeText("{not json")
         assertNull(store.read())
+    }
+
+    // ---- the session is replaced only when the server says the refresh token is dead -------------------
+
+    private fun expiredSession() = sessions.write(MarketSession("stale", "refresh", now + 10, "u-old"))
+
+    @Test
+    fun aNetworkFailureOrAServerErrorOnRefreshKeepsTheSessionAndMakesNoNewAccount() {
+        for (answer in listOf<(MarketRequest) -> MarketResponse>(
+            { throw java.io.IOException("down") },
+            { MarketResponse(503, "") },
+            { MarketResponse(500, """{"error":"invalid_grant"}""") },
+            { MarketResponse(429, "") },
+            { MarketResponse(400, """{"error":"bad_request"}""") },
+            { MarketResponse(400, "<html>") },
+        )) {
+            expiredSession()
+            val transport = FakeTransport { request ->
+                if (request.url.contains("grant_type=refresh_token")) answer(request) else MarketResponse(200, "[]")
+            }
+            val failure = code { client(transport).get("/rest/v1/macros") }
+            assertTrue(failure, failure.isNotEmpty())
+            assertTrue(transport.paths().none { it.endsWith("/auth/v1/signup") })
+            assertEquals("refresh", sessions.read()?.refreshToken)
+            assertEquals("u-old", sessions.read()?.userId)
+        }
+    }
+
+    @Test
+    fun aRefreshTokenTheServerCallsGoneStartsANewAccountAndTheUserIdChanges() {
+        for (body in listOf(
+            """{"error":"invalid_grant","error_description":"Invalid Refresh Token"}""",
+            """{"code":400,"error_code":"refresh_token_not_found","msg":"x"}""",
+        )) {
+            expiredSession()
+            val transport = FakeTransport { request ->
+                when {
+                    request.url.contains("grant_type=refresh_token") -> MarketResponse(400, body)
+                    request.url.endsWith("/auth/v1/signup") -> tokens("fresh", "r2", now + 3600)
+                    else -> MarketResponse(200, "[]")
+                }
+            }
+            val client = client(transport)
+            client.get("/rest/v1/macros")
+            assertEquals("u1", client.userId())
+            assertEquals("u1", sessions.read()?.userId)
+        }
+    }
+
+    @Test
+    fun aSignUpAnswerWithoutAUserIdIsNotKept() {
+        val transport = FakeTransport { MarketResponse(200, """{"access_token":"a","refresh_token":"r","expires_at":99999}""") }
+        assertEquals("BAD_RESPONSE", code { client(transport).get("/rest/v1/macros") })
+        assertNull(sessions.read())
+    }
+
+    @Test
+    fun aSessionFileWithAKeyMissingIsABrokenFile() {
+        val file = java.io.File(directory, "s2.json")
+        for (text in listOf(
+            """{"access_token":"a","refresh_token":"r","expires_at":5}""",
+            """{"access_token":"a","refresh_token":"r","expires_at":5,"user_id":""}""",
+            """{"access_token":"a","expires_at":5,"user_id":"u"}""",
+        )) {
+            file.writeText(text)
+            assertNull(text, SessionStore(file).read())
+        }
+    }
+
+    @Test
+    fun anAnswerNestedDeeperThanSixtyFourLevelsIsRefusedBeforeParsing() {
+        sessions.write(MarketSession("t", "r", now + 3600, "u"))
+        val deep = "[".repeat(65) + "]".repeat(65)
+        val shallow = "[".repeat(63) + "]".repeat(63)
+        assertEquals("BAD_RESPONSE", code { client(FakeTransport { MarketResponse(200, """{"a":$deep}""") }).post("/f", JSONObject()) })
+        assertEquals("BAD_RESPONSE", code { RestMarketServer(client(FakeTransport { MarketResponse(200, deep) })).list("", true, 0) })
+        // Only structure counts: brackets in a string do not.
+        client(FakeTransport { MarketResponse(200, """{"a":"${"[".repeat(500)}","b":$shallow}""") }).post("/f", JSONObject())
+        // A huge nesting does not overflow the stack.
+        assertEquals("BAD_RESPONSE", code { client(FakeTransport { MarketResponse(200, "[".repeat(200_000)) }).post("/f", JSONObject()) })
+    }
+
+    @Test
+    fun aReleaseBuildConnectsOverHttpsOnly() {
+        assertTrue(MarketConfig("https://x.example", "k").configured)
+        assertFalse(MarketConfig("http://x.example", "k").configured)
+        assertTrue(MarketConfig("http://10.0.2.2:54321", "k", allowCleartext = true).configured)
+    }
+
+    @Test
+    fun anAnswerThatDripsInTooSlowlyIsGivenUpOnForTheWholeRead() {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/slow") { exchange ->
+            exchange.sendResponseHeaders(200, 0)
+            try {
+                exchange.responseBody.use { out ->
+                    repeat(100) {
+                        out.write('x'.code)
+                        out.flush()
+                        Thread.sleep(50)
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                // The client went away: expected.
+            }
+        }
+        server.start()
+        try {
+            val transport = HttpMarketTransport(timeoutMillis = 5_000, totalMillis = 400)
+            val started = System.nanoTime()
+            try {
+                transport.send(MarketRequest("GET", "http://127.0.0.1:${server.address.port}/slow", emptyMap()))
+                fail("expected an IOException")
+            } catch (_: java.io.IOException) {
+                assertTrue((System.nanoTime() - started) / 1_000_000 < 3_000)
+            }
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

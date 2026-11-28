@@ -54,6 +54,9 @@ class FakeSyncServer : SyncServer {
     var installAnswer: () -> String = { "install-1" }
     val heartbeats = mutableListOf<List<HeartbeatItem>>()
     val installs = mutableListOf<Triple<String, String, String>>()
+    var user = "u1"
+
+    override fun userId(): String = user
 
     override fun heartbeat(items: List<HeartbeatItem>): List<HeartbeatAnswer> {
         heartbeats += items
@@ -73,6 +76,8 @@ class FakeHost : MarketHost {
     val disabled = mutableListOf<String>()
     val saved = mutableMapOf<String, String>()
     val deleted = mutableListOf<String>()
+    val dropped = mutableListOf<String>()
+    var disableWorks = true
     var taken: Set<String>? = emptySet()
     var saveWorks = true
 
@@ -81,8 +86,12 @@ class FakeHost : MarketHost {
     override fun nameOf(macroId: String) = "이름-$macroId"
     override suspend fun disable(macroId: String): Boolean {
         disabled += macroId
+        if (!disableWorks) return false
         enabled[macroId] = false
         return true
+    }
+    override fun dropQueued(macroId: String) {
+        dropped += macroId
     }
     override fun runsBetween(macroId: String, fromMs: Long, toMs: Long) = runs(macroId, fromMs, toMs)
     override suspend fun takenIds() = taken

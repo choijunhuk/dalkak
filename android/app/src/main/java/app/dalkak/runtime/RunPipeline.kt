@@ -56,6 +56,9 @@ interface RunMessages {
 
     /** A boot firing of a macro whose file could not be read at that boot. */
     fun notStartedBootUnreadable(): String
+
+    /** A run of a macro the market blocked (or does not know) that was about to start. */
+    fun notStartedMarketDenied(): String = notStarted(null, null)
 }
 
 /**
@@ -120,6 +123,8 @@ class RunPipeline(
      * delivery that ends later cannot write next to a record that is gone. Throws [IOException] to be tried again.
      */
     private val deleteQueued: (macroId: String) -> Unit = {},
+    /** The market blocked the macro or does not know its install: a real run of it does not start (a dry run does). */
+    private val marketDenied: (macroId: String) -> Boolean = { false },
     /** Called when a ledger or record write failed (once per step that is then tried again). */
     private val onWriteFailed: () -> Unit = {},
     /** Called when an outcome cannot be recorded at all: it stays in the ledger (the status check counts it). */
@@ -272,6 +277,11 @@ class RunPipeline(
                 if (!request.dryRun) finishWith(firingId, RunKind.NOT_STARTED, messages.notStarted(null, null))
                 return
             }
+        }
+        // Checked here, where every real run (screen, trigger, widget, tile, queued) passes just before it starts.
+        if (!request.dryRun && marketDenied(request.macroId)) {
+            finishWith(firingId, RunKind.NOT_STARTED, messages.notStartedMarketDenied())
+            return
         }
         val yamlHash = hashOf(macro.yaml)
         if (!request.dryRun) {

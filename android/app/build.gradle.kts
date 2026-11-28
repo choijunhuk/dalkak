@@ -52,6 +52,20 @@ android {
     }
 }
 
+// A release build talks to the market over https only (the app also treats another address as "not connected" there).
+val releaseMarketUrl = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
+}.getProperty("dalkak.marketUrl")?.trim().orEmpty()
+tasks.configureEach {
+    if (name.startsWith("generate") && name.endsWith("ReleaseBuildConfig")) {
+        doFirst {
+            check(releaseMarketUrl.isEmpty() || releaseMarketUrl.startsWith("https://")) {
+                "dalkak.marketUrl must start with https:// in a release build"
+            }
+        }
+    }
+}
+
 dependencies {
     implementation(project(":engine"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")

@@ -14,10 +14,14 @@ data class MarketSession(val accessToken: String, val refreshToken: String, val 
 }
 
 class SessionStore(private val file: File) {
-    /** Null when there is no session, or the file cannot be read as one (the client then signs in again). */
+    /** Null when there is no session, or the file cannot be read as one (the client then signs in again, once: it keeps the new session in memory even when the file cannot be written). */
     fun read(): MarketSession? = try {
         val json = JSONObject(file.readText(Charsets.UTF_8))
-        MarketSession(json.getString("access_token"), json.getString("refresh_token"), json.getLong("expires_at"), json.optString("user_id"))
+        // Every key is needed (the user id too: installs are tied to it). A file without one is a broken file.
+        MarketSession(
+            json.getString("access_token"), json.getString("refresh_token"), json.getLong("expires_at"),
+            json.getString("user_id").also { if (it.isEmpty()) throw JSONException("no user id") },
+        )
     } catch (_: IOException) {
         null
     } catch (_: JSONException) {

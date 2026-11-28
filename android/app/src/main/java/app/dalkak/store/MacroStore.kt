@@ -118,9 +118,10 @@ class MacroStore(private val directory: File, private val blocked: (String) -> B
     override fun delete(id: String): Boolean = java.nio.file.Files.deleteIfExists(file(id).toPath())
 
     @Synchronized
-    fun duplicate(id: String, newId: String, newName: String): StoredMacro {
+    fun duplicate(id: String, newId: String, newName: String, off: Boolean = false): StoredMacro {
         val source = requireNotNull(load(id)) { "매크로를 찾을 수 없습니다." }
-        val copy = source.document.copy(metadata = source.document.metadata.copy(id = newId, name = newName))
+        val metadata = source.document.metadata.copy(id = newId, name = newName)
+        val copy = source.document.copy(metadata = if (off) metadata.copy(enabled = false) else metadata)
         return save(MacroWriter().write(copy))
     }
 

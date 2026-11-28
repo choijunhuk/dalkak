@@ -1026,3 +1026,42 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 업데이트 적용, 신고, 이메일 연결, 올리기, 계정 삭제는 M4a-3. 설정 화면의 마켓 계정 표시도 없다.
 - 이미 7일 규칙으로 꺼진 매크로를 사용자가 다시 켜면 다음 응답 전까지 켜진 채 남는다("한 번 알림" 해석).
 - 에뮬레이터·로컬 스택(Docker) 확인은 메인 스레드 몫이라 하지 않았다. 화면 모양(Compose)은 컴파일과 린트만 확인했다.
+
+### 리뷰 1회차 반영 (2026-11-28)
+
+민감 경로(`actions/**`, 설치 경계)를 건드렸다. 위 "남긴 것" 중 "갱신 토큰이 거부되면 새 계정", "7일 규칙을 다시 켠 매크로"는 아래로 처리했다.
+
+**A 차단이 끝까지 유지된다.**
+- 차단은 기기에서 끝 상태다. 하트비트가 `ok`로 `published`·`withdrawn`·`hidden`을 돌려줄 때만 풀린다. `not_found`, 상태 없음, `pending_review`는 풀지 않는다(`MarketSync.apply`). 차단된 매크로가 계정을 잃고 `not_found`를 받아도 `blocked`로 남고 다시 등록하지 않는다.
+- 실행 시점 확인: `MarketLinks.isDenied`(차단, `not_found`, 읽지 못한 연결 정보). `HttpRequestHandler.execute` 맨 앞에서 고정 문구로 거부한다(큐에 넣기 전이라 새 대기 요청도 안 생긴다). 전달 대기열은 `HandlerTransport`가 같은 `execute`를 부르므로 같은 확인을 거치고, 거부된 항목은 "거부됨"으로 끝난다. `RunPipeline.runOne`은 실제 실행(드라이런 제외)을 `NOT_STARTED` 기록으로 끝낸다(화면·트리거·위젯·타일 모두 여기를 지난다). 켜는 길(`MacroStore.save` 검사, 화면, `macro.enable`)과 위젯·타일 로더도 `isDenied`를 쓴다.
+- 차단·`not_found`를 반영할 때 `SyncHost.dropQueued`(= `outbox.deleteMacro`)로 쌓인 요청을 지운다.
+- 실행 중인 실행의 취소: 런타임에는 한 매크로의 실행을 중간에 취소하는 수단이 없다(`RunPipeline`은 삭제 때만 큐를 비운다). 그래서 HTTP 단계 확인으로 충분하다고 봤다. 이미 도는 실행이 HTTP 바깥 단계(알림, 문자 등)를 더 할 수는 있다. 실행 취소 수단은 만들지 않았다.
+- `host.disable` 실패: 연결 정보에 `disable_pending`을 두고, 다음 동기화와 다음 앱 시작(`MarketHub.reapplyDenied`)이 다시 끈다. 그 사이는 위 확인이 막는다.
+
+**B 세션을 잃어도 전부 꺼지지 않는다.**
+- 갱신 실패 처리: 서버가 `invalid_grant`나 `refresh_token_not_found`·`refresh_token_already_used`·`session_not_found`·`session_expired`로 명시적으로 거부할 때만 새 익명 계정을 만든다. 네트워크, 5xx, 429, 그 밖의 4xx는 세션을 그대로 둔다.
+- 연결 정보에 등록한 사용자 id(`user_id`)를 기록한다(설치 화면과 동기화의 등록 모두, 등록 호출 뒤 현재 세션의 id). 사용자 id가 없는 옛 연결 정보는 바뀐 것으로 보지 않는다(기존처럼 끄고 알림).
+- 사용자 id가 바뀐 뒤 `not_found`는 `reregister`로 표시하고 끄지 않는다. 같은 동기화의 등록 단계가 `install`로 다시 등록해 새 `install_id`와 사용자 id로 바꾼다. 한 번에 5개까지(서버 한도 분당 10·하루 50), 45초 안에서만. 남은 것은 실패로 세어 6시간 뒤에 이어 간다. 표시된 매크로는 하트비트에서 뺀다(서버가 모르는 id).
+- 다시 등록이 `NOT_INSTALLABLE`·`NOT_FOUND`·`VERSION_NOT_CURRENT` 같은 명시적 거부면 끄고, `not_found`로 표시하고, 한 번 알린다. 서버의 `install`은 차단과 비공개를 구분해 주지 않으므로(`NOT_INSTALLABLE`) 거부는 `not_found`로 기록하고, 이미 `blocked`로 기록된 것은 `blocked`로 남는다. 네트워크·5xx·한도는 표시를 두고 다음에 다시 한다.
+
+**C 보안.**
+- C1: `generate*ReleaseBuildConfig` 작업이 `dalkak.marketUrl`이 `http://`면 실패한다(게이트는 debug만 빌드). 앱은 `MarketConfig.allowCleartext = BuildConfig.DEBUG`이고 아니면 `https://`만 "연결됨"이다.
+- C2: 마켓 매크로는 실행 때 호스트가 사설·루프백 리터럴(`MarketDomains.isPrivate`)이면 거부한다("화면에 사설로 보인 호스트는 허용" 예외를 없앴다). DNS로 풀어 사설로 풀리는 이름은 전처럼 거부한다. 설계서 3절을 "사설·루프백 주소는 공유 거부(`PRIVATE_ADDRESS`)"로 맞췄다.
+- C3: 대기 중이던 등록을 서버가 거부하면 끄고 `not_found`로 표시하고 알린다(예전에는 "대기"로 남아 켜진 채 있었다). 표시된 연결 정보는 다시 등록하지 않는다.
+- C4: 차단·`not_found` 매크로의 복제는 거부한다(`MacroRuntime.duplicate`, 새 문구). 그 밖의 마켓 매크로 복제본은 꺼진 상태의 **사용자 본인 매크로**다(연결 정보 없음, 엄격 검사 없음). 복제본은 사용자 소유라 엄격 검사를 받지 않는다는 결정이다.
+- C5: 응답 JSON 중첩 깊이를 파싱 전에 세어 64를 넘으면 `BAD_RESPONSE`(`parseJsonObject`·`parseJsonArray`, `StackOverflowError`도 잡음). 응답 읽기 전체에 30초 마감(`HttpMarketTransport`). `block_reason`은 200자로 잘라 저장.
+
+**D 정리.**
+- D1: 스위치가 켜져 있으면 차단됐어도 끌 수 있다(`MacrosScreen`).
+- D2: `markRemoved`는 삭제가 확정된 뒤(삭제 성공 또는 삭제 대기 확정)에만 쓴다. 삭제가 시작되지 않았으면 연결 정보는 그대로다(되돌릴 것이 없다).
+- D3: 설치 id가 같은 `removed` 연결 정보는 새 등록 때 지우고(`MarketLinks.registered`), 하트비트는 설치 id로 합쳐 `removed=false`를 우선한다. 응답은 그 id의 모든 연결 정보에 적용된다.
+- D4: `staleHandled`는 실제로 끈 경우에만 설정한다. 이미 꺼진 매크로를 나중에 켜면 다음 실패한 동기화가 끄고 알린다. 끄기에 실패하면 표시하지 않는다.
+- D5: 읽지 못한 연결 정보 파일의 매크로는 마켓 출처이자 차단이다(`MarketLinks.unreadableIds`). 그 id는 새 설치가 쓰지 못하고, 그 매크로를 지우면 파일도 지운다.
+- D6: `InstallPlan.yamlFor`가 받은 문서와 저장할 문서를 각각 파싱해 `id`·`enabled`를 중립화하고 비교한다(모델의 `equals`는 위치를 보지 않는다). 연결 정보에 `saved_sha256`(저장한 텍스트의 해시)를 둔다. M4a-3의 "고친 내용이 사라진다" 경고는 이 값을 현재 파일의 해시와 비교하면 된다.
+- D7: 동기화 순서는 하트비트 → 7일 규칙 → 등록. 새로 등록된 설치는 다음 동기화부터 보고한다(전에는 같은 동기화에서 보고했다. `anInstallThatWasWaitingIsRegisteredByTheNextSync`의 기대를 이 순서에 맞춰 고쳤다).
+- D8: 항목별 `IOException`은 항목 단위로 잡는다. 다른 매크로 처리는 계속되고 동기화는 실패로 세어 6시간 뒤에 다시 한다.
+- D9: 세션 파일에 키(사용자 id 포함)가 하나라도 없거나 비어 있으면 손상으로 본다. 가입 응답에 사용자 id가 없으면 `BAD_RESPONSE`로 거부해 저장하지 않는다(다음 시작마다 새 계정이 만들어지는 길을 막음). 프로세스 안에서는 새 세션을 메모리에 두므로 파일을 못 써도 가입은 한 번이다.
+
+**테스트.** 새·고친 단위 테스트(play 635, full 642, 엔진 194, 건너뜀 0, `tools/gate.sh` 통과): `MarketReviewFixTest` 신규 17(차단 끝 상태 두 가지, 대기열 비움·`isDenied`, 끄기 실패 뒤 재적용, 사유 200자, 사용자 바뀐 `not_found` → 다시 등록 → 새 id, 같은 사용자 `not_found`, 거부 → 끔·알림, 네트워크 → 유지, 회당 5개 나눔, 45초 마감, 대기 등록 거부, 순서, 설치 id 중복, 항목별 쓰기 실패, 읽지 못한 파일, 새 필드 저장), `MarketClientTest` +7(세션 유지 6가지 응답, 명시 거부 두 가지 → 새 계정, 사용자 id 없는 가입 응답, 키 빠진 세션 파일, 깊이 64, https만, 느린 응답 마감), `MarketHttpPolicyTest`(사설 리터럴 거부로 바꿈, 차단 매크로 요청 없음), `MarketSyncTest`(7일 규칙 두 가지), `MarketInstallTest`(사용자 id·`saved_sha256`), `RunPipelineTest`(차단 실행 안 함·드라이런 허용), `MacroStoreBlockedTest`(복제본은 꺼짐). 구현을 잠시 되돌려 확인한 것: A1(차단 유지 두 곳) → `MarketReviewFixTest` 2건 실패, A2(HTTP 확인, 실행 시작 확인) → `MarketHttpPolicyTest`·`RunPipelineTest` 실패, B(사용자 바뀜 판정) → 다시 등록 테스트 4건 실패, C2(사설 리터럴 거부) → `MarketHttpPolicyTest` 2건 실패. 모두 원복했다.
+
+**후속 과제.** UI(D1 스위치, 복제 거부 문구)와 `MacroRuntime`의 삭제·복제·시작 때 재적용은 단위 테스트가 없다(Android 의존). 실행 중 실행의 중간 취소 수단 없음(위). 다시 등록 중 표시 문구 `market_state_reregister` 추가.

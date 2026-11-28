@@ -217,6 +217,10 @@ class MarketSyncTest {
         server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "ok", "published", "1.0.0", null) } }
         assertEquals(SyncResult.OK, sync.sync())
         assertEquals("i-late", links.get("m1")!!.installId)
+        assertEquals("u1", links.get("m1")!!.userId)
+        // Registering comes after the heartbeat (the block news goes first); the new install is reported by the next sync.
+        assertTrue(server.heartbeats.isEmpty())
+        sync.sync()
         assertEquals("i-late", server.heartbeats.single().single().installId)
     }
 
@@ -287,13 +291,30 @@ class MarketSyncTest {
     }
 
     @Test
-    fun aMacroThatIsAlreadyOffIsMarkedWithoutATellingNotice() = runBlocking {
+    fun aMacroThatIsAlreadyOffIsNotMarkedSoALaterTurnOnIsCaughtByTheNextFailedSync() = runBlocking {
         link(risk = "high", installedAt = now - TimeUnit.DAYS.toMillis(8), enabled = false)
         offline()
         sync.sync()
         assertTrue(host.disabled.isEmpty())
         assertTrue(notifier.events.isEmpty())
+        assertFalse(links.get("m1")!!.staleHandled)
+        // The user turns it on after that: the next failed sync turns it off and tells.
+        host.enabled["m1"] = true
+        now += TimeUnit.HOURS.toMillis(6)
+        sync.sync()
+        assertEquals(listOf("m1"), host.disabled)
+        assertEquals(listOf("stale:m1"), notifier.events)
         assertTrue(links.get("m1")!!.staleHandled)
+    }
+
+    @Test
+    fun aMacroThatCannotBeTurnedOffByTheRuleIsNotMarkedAndNotTold() = runBlocking {
+        link(risk = "high", installedAt = now - TimeUnit.DAYS.toMillis(8))
+        host.disableWorks = false
+        offline()
+        sync.sync()
+        assertFalse(links.get("m1")!!.staleHandled)
+        assertTrue(notifier.events.isEmpty())
     }
 
     // ---- the schedule ---------------------------------------------------------------------------------
@@ -327,5 +348,6 @@ open class SyncHostByDelegate(private val inner: FakeHost) : SyncHost {
     override fun isEnabled(macroId: String) = inner.isEnabled(macroId)
     override fun nameOf(macroId: String) = inner.nameOf(macroId)
     override suspend fun disable(macroId: String) = inner.disable(macroId)
+    override fun dropQueued(macroId: String) = inner.dropQueued(macroId)
     override fun runsBetween(macroId: String, fromMs: Long, toMs: Long) = inner.runsBetween(macroId, fromMs, toMs)
 }

@@ -49,6 +49,17 @@ class MacroStoreBlockedTest {
     }
 
     @Test
+    fun aCopyOfAMarketMacroStartsOffAndIsNotBlocked() {
+        store.save(yaml("src", enabled = true))
+        val copy = store.duplicate("src", "copy", "복사", off = true)
+        assertFalse(copy.document.metadata.enabled)
+        // An ordinary copy keeps the switch as it was.
+        assertTrue(store.duplicate("src", "copy2", "복사2").document.metadata.enabled)
+        blockedIds += "src"
+        assertTrue(store.setEnabled("copy", true).document.metadata.enabled)
+    }
+
+    @Test
     fun otherMacrosAreNotAffected() {
         blockedIds += "bad"
         store.save(yaml("fine", enabled = true))

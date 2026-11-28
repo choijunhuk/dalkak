@@ -49,8 +49,13 @@ class InstallPlan internal constructor(
         val text = MacroWriter().write(document.copy(metadata = document.metadata.copy(id = localId, enabled = false)))
         val again = (MacroParser().parse(text) as? ParseResult.Success)?.document ?: return null
         if (MarketCheck.check(again).isNotEmpty()) return null
+        // The structure too, not the facts alone: what was received (parsed again) against what is saved, without id and enabled (positions are not compared by the model).
+        val received = (MacroParser().parse(yaml) as? ParseResult.Success)?.document ?: return null
+        if (neutral(received) != neutral(again)) return null
         return text.takeIf { sameMeaning(MarketFacts.derive(again).toJsonValue(), facts.toJsonValue()) }
     }
+
+    private fun neutral(doc: MacroDoc) = doc.copy(metadata = doc.metadata.copy(id = "", enabled = false))
 }
 
 object InstallVerifier {
@@ -117,7 +122,7 @@ class MarketInstaller(
 ) {
     suspend fun install(listing: MarketListing, plan: InstallPlan): InstallOutcome {
         val taken = host.takenIds() ?: return InstallOutcome.Failed(FAILED_SAVE)
-        val localId = chooseLocalId(plan.wantedId, taken + links.all().keys)
+        val localId = chooseLocalId(plan.wantedId, taken + links.all().keys + links.unreadableIds)
         val yaml = plan.yamlFor(localId) ?: return InstallOutcome.Failed(RefusalReason.REWRITE_MISMATCH.name)
         if (!host.saveNew(localId, yaml)) return InstallOutcome.Failed(FAILED_SAVE)
         val now = clock()
@@ -125,6 +130,7 @@ class MarketInstaller(
             macroId = listing.id, slug = listing.slug, title = listing.title, version = plan.version, installId = null,
             yamlSha256 = plan.yamlSha256, installedAtMs = now, risk = plan.facts.risk.name.lowercase(), reportedUntilMs = now,
             serverStatus = ServerStatus.PUBLISHED, publishedVersion = plan.version, lastSyncedAtMs = now,
+            savedSha256 = sha256Hex(yaml),
         )
         try {
             links.put(localId, link)
@@ -136,7 +142,7 @@ class MarketInstaller(
         // If the server cannot be told now, the macro stays (off) and the link says "waiting"; the next sync tries again.
         val registered = try {
             val installId = server.install(listing.id, plan.version, deviceHash())
-            links.update(localId) { it.copy(installId = installId) }
+            links.registered(localId, installId, userIdOrNull())
             true
         } catch (_: MarketException) {
             false
@@ -144,6 +150,12 @@ class MarketInstaller(
             false
         }
         return InstallOutcome.Done(localId, plan.document.metadata.name, plan.secretNames, registered)
+    }
+
+    private fun userIdOrNull(): String? = try {
+        server.userId()
+    } catch (_: MarketException) {
+        null
     }
 
     companion object {

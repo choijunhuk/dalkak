@@ -116,14 +116,37 @@ class MarketHttpPolicyTest {
     }
 
     @Test
-    fun aHostTheInstallScreenShowedAsPrivateIsAllowedAndIsNotLookedUp() {
-        val result = call("from-market", "http://127.0.0.1:${server.address.port}/ok")
-        assertTrue(result.exceptionOrNull()?.toString() ?: "", result.isSuccess)
+    fun aMarketMacroIsRefusedAPrivateOrLoopbackHostWithoutALookup() {
+        for (url in listOf(
+            "http://127.0.0.1:${server.address.port}/ok", "http://localhost:1/ok", "http://192.168.0.1/ok",
+            "http://10.1.2.3/ok", "http://printer.local/ok", "http://[fd00::1]:1/ok", "http://[::1]:1/ok",
+        )) {
+            assertEquals(url, "사설 주소", message(call("from-market", url)))
+        }
+        assertEquals(0, hits.get())
+        assertTrue(lookups.isEmpty())
+        // The user's own macro is not held to it.
+        assertTrue(call("my-own", "http://127.0.0.1:${server.address.port}/ok").isSuccess)
         assertEquals(1, hits.get())
-        assertTrue(lookups.isEmpty())
-        // `localhost` is shown as private too: no lookup (the connection then fails on its own, nothing listens on port 1).
-        call("from-market", "http://localhost:1/ok")
-        assertTrue(lookups.isEmpty())
+    }
+
+    @Test
+    fun aDeniedMacroSendsNothingNotEvenToAPublicHost() {
+        val denying = HttpRequestHandler(
+            "주소 오류", "요청 실패", "본문 불가", market = MarketHttpPolicy({ true }, { _ -> emptyList() }, isDenied = { it == "blocked" }),
+            marketDeniedMessage = "차단됨",
+        )
+        val answer = { macro: String ->
+            runBlocking {
+                runCatching {
+                    withContext(RunningMacro(macro)) {
+                        denying.execute("http.request", mapOf("method" to "GET", "url" to "http://127.0.0.1:${server.address.port}/ok"))
+                    }
+                }
+            }
+        }
+        assertEquals("차단됨", message(answer("blocked")))
+        assertEquals(0, hits.get())
     }
 
     @Test

@@ -61,7 +61,8 @@ internal fun marketLinkLine(resources: Resources, link: MarketLink): String {
     val state = when {
         link.blocked -> link.blockReason?.let { resources.getString(R.string.market_state_blocked_reason, it) } ?: resources.getString(R.string.market_state_blocked)
         link.serverStatus == "not_found" -> resources.getString(R.string.market_state_not_found)
-        link.withdrawn -> resources.getString(R.string.market_state_withdrawn)
+        link.reregister -> resources.getString(R.string.market_state_reregister)
+        link.withdrawn ->resources.getString(R.string.market_state_withdrawn)
         link.updateAvailable -> resources.getString(R.string.market_state_update, link.publishedVersion)
         link.registrationPending -> resources.getString(R.string.market_state_pending)
         else -> null

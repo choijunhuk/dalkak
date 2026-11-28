@@ -219,8 +219,8 @@ private fun MacroCard(
                 Switch(
                     checked = macro.metadata.enabled,
                     onCheckedChange = onEnabled,
-                    // A macro the market blocked cannot be turned on again.
-                    enabled = link?.blocked != true,
+                    // A macro the market blocked cannot be turned on again; one that is on can always be turned off.
+                    enabled = link?.denied != true || macro.metadata.enabled,
                     modifier = Modifier.padding(start = 12.dp).semantics { contentDescription = label },
                 )
             }

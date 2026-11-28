@@ -6,6 +6,7 @@
     <!-- 차단 -->
     <string name="market_blocked_cannot_enable">마켓에서 차단된 매크로는 다시 켤 수 없어요. 지우는 것은 할 수 있어요.</string>
     <string name="market_blocked_cannot_run">마켓에서 차단된 매크로는 실행할 수 없어요.</string>
+    <string name="market_blocked_cannot_duplicate">마켓에서 차단됐거나 마켓이 알아보지 못하는 매크로는 복제할 수 없어요.</string>
 
     <!-- 알림 -->
     <string name="market_notice_channel">마켓</string>
@@ -71,6 +72,7 @@
     <string name="market_state_blocked">차단됨</string>
     <string name="market_state_blocked_reason">차단됨: %1$s</string>
     <string name="market_state_not_found">마켓이 이 설치를 알아보지 못해 껐어요</string>
+    <string name="market_state_reregister">마켓에 다시 등록해야 해요</string>
     <string name="market_state_withdrawn">작성자가 내림, 업데이트 없음</string>
     <string name="market_state_update">업데이트 있음 (v%1$s)</string>
     <string name="market_state_pending">서버 등록 대기</string>

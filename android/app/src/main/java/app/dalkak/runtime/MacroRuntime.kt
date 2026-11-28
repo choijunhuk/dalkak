@@ -117,7 +117,7 @@ class MacroRuntime(private val app: Application) {
     )
 
     // A macro the market blocked cannot be turned on again, by any path: the store is where they all end.
-    private val macros by lazy { MacroStore(File(app.filesDir, "macros"), blocked = { market.links.isBlocked(it) }) }
+    private val macros by lazy { MacroStore(File(app.filesDir, "macros"), blocked = { market.links.isDenied(it) }) }
     private val runs by lazy { JsonRunStore(File(app.filesDir, "runs"), protect = ::inLedger) }
     private val ledger by lazy { FiringLedger(DiskLedgerFile(File(app.filesDir, "firing-ledger"))) }
     private val uiPreferences = app.getSharedPreferences("run_ui", Application.MODE_PRIVATE)
@@ -197,7 +197,9 @@ class MacroRuntime(private val app: Application) {
     // ---- market -------------------------------------------------------------------------------
 
     /** Macros that came from the market follow the stricter HTTP rules (their link file is what says so). */
-    private val marketHttpPolicy by lazy { MarketHttpPolicy(isMarketMacro = { market.links.isMarketMacro(it) }) }
+    private val marketHttpPolicy by lazy {
+        MarketHttpPolicy(isMarketMacro = { market.links.isMarketMacro(it) }, isDenied = { market.links.isDenied(it) })
+    }
 
     /** What the market asks of the macro files. Reads go to the disk, not the snapshot: the sync may run before the screen's list is read. */
     private val marketHost = object : MarketHost {
@@ -212,13 +214,22 @@ class MacroRuntime(private val app: Application) {
             return writeMacro(ids = listOf(macroId)) { macros.setEnabled(macroId, false) } != null
         }
 
+        override fun dropQueued(macroId: String) {
+            try {
+                outbox.deleteMacro(macroId)
+            } catch (_: IOException) {
+                // The requests stay on disk, but the HTTP step refuses a denied macro, so none of them is sent.
+                java.util.logging.Logger.getLogger("MacroRuntime").warning("차단된 매크로의 대기열을 비우지 못했습니다.")
+            }
+        }
+
         override fun runsBetween(macroId: String, fromMs: Long, toMs: Long): Int =
             runs.countStartedBetween(macroId, Instant.ofEpochMilli(fromMs), Instant.ofEpochMilli(toMs))
 
         override suspend fun takenIds(): Set<String>? {
             triggers.awaitReady()
             val onDisk = withContext(Dispatchers.IO) { macros.idsOnDisk() } ?: return null
-            return onDisk + market.links.all().keys + ledger.current()?.deleting?.keys.orEmpty()
+            return onDisk + market.links.all().keys + market.links.unreadableIds + ledger.current()?.deleting?.keys.orEmpty()
         }
 
         override suspend fun saveNew(localId: String, yaml: String): Boolean =
@@ -230,7 +241,8 @@ class MacroRuntime(private val app: Application) {
     val market: MarketHub by lazy {
         MarketHub(
             filesDirectory = app.filesDir,
-            config = MarketConfig(BuildConfig.MARKET_URL, BuildConfig.MARKET_ANON_KEY),
+            // A release build connects over https only.
+            config = MarketConfig(BuildConfig.MARKET_URL, BuildConfig.MARKET_ANON_KEY, allowCleartext = BuildConfig.DEBUG),
             transport = HttpMarketTransport(),
             isFullBuild = BuildConfig.IS_FULL,
             host = marketHost,
@@ -278,6 +290,7 @@ class MacroRuntime(private val app: Application) {
                 if (launcherRuns.finish(record.id) != null) LauncherSurfaces.refresh(app)
             },
             deleteQueued = { outbox.deleteMacro(it) },
+            marketDenied = { market.links.isDenied(it) },
             forgetLaunchers = {
                 launcherBindings.forgetMacro(it)
                 LauncherSurfaces.refresh(app)
@@ -357,6 +370,8 @@ class MacroRuntime(private val app: Application) {
             LauncherSurfaces.refresh(app)
             // The daily market sync: set again at every start (alarms are lost with the process' updates and reboots).
             market.scheduleNext()
+            // A block whose macro could not be turned off before the process ended is applied now.
+            market.reapplyDenied()
         }
     }
 
@@ -380,18 +395,28 @@ class MacroRuntime(private val app: Application) {
         scope.async {
             val parsed = (MacroParser().parse(yaml) as? ParseResult.Success)?.document
             val id = parsed?.metadata?.id
-            if (id != null && parsed.metadata.enabled && market.links.isBlocked(id)) {
+            if (id != null && parsed.metadata.enabled && market.links.isDenied(id)) {
                 messages.trySend(R.string.market_blocked_cannot_enable)
                 return@async null
             }
             writeMacro(editorId, listOfNotNull(id)) { macros.save(yaml, previousId ?: mutableSnapshot.value.savedEditorIds[editorId]) }
         }.await()
 
-    suspend fun duplicate(id: String, newId: String, newName: String): StoredMacro? =
-        writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName) }
+    /**
+     * A copy of a market macro is the user's own macro (no link, no strict checks) and starts off. A blocked macro, or
+     * one the server does not know, is not copied: that would hand out what the market took away.
+     */
+    suspend fun duplicate(id: String, newId: String, newName: String): StoredMacro? {
+        if (market.links.isDenied(id)) {
+            messages.trySend(R.string.market_blocked_cannot_duplicate)
+            return null
+        }
+        val fromMarket = market.links.isMarketMacro(id)
+        return writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName, off = fromMarket) }
+    }
 
     fun setEnabled(id: String, enabled: Boolean) {
-        if (enabled && market.links.isBlocked(id)) {
+        if (enabled && market.links.isDenied(id)) {
             messages.trySend(R.string.market_blocked_cannot_enable)
             return
         }
@@ -435,15 +460,6 @@ class MacroRuntime(private val app: Application) {
      */
     fun delete(id: String) {
         scope.launch {
-            // A macro from the market leaves a link marked "removed" that the next sync reports. If the mark cannot be
-            // written the link stays as it is, and the sync finds the macro gone from the disk.
-            withContext(Dispatchers.IO) {
-                try {
-                    market.links.markRemoved(id)
-                } catch (_: IOException) {
-                    java.util.logging.Logger.getLogger("MacroRuntime").warning("마켓 연결 정보를 지움 표시하지 못했습니다.")
-                }
-            }
             disk.withLock {
                 mutableSnapshot.update { state ->
                         state.copy(
@@ -456,12 +472,24 @@ class MacroRuntime(private val app: Application) {
                             savedEditorIds = state.savedEditorIds.filterValues { it != id },
                         )
                     }
+                var confirmed = false
                 val deleted = try {
-                    guarded(R.string.storage_delete_failed) { withContext(Dispatchers.IO) { triggers.deleteMacro(id) } }
+                    guarded(R.string.storage_delete_failed) { withContext(Dispatchers.IO) { triggers.deleteMacro(id) } }.also { confirmed = it != null }
                 } catch (pending: RunPipeline.DeletionPending) {
                     // The macro is deleted; its file or records could not go yet. It ends by itself, and the id is not free until then.
                     messages.trySend(R.string.storage_delete_pending)
+                    confirmed = true
                     null
+                }
+                // A macro from the market leaves a link marked "removed" that the next sync reports. Only a deletion that
+                // is certain marks it (a deletion that did not begin leaves the macro and its link as they were). If the
+                // mark cannot be written, the sync finds the macro gone from the disk.
+                if (confirmed) withContext(Dispatchers.IO) {
+                    try {
+                        market.links.markRemoved(id)
+                    } catch (_: IOException) {
+                        java.util.logging.Logger.getLogger("MacroRuntime").warning("마켓 연결 정보를 지움 표시하지 못했습니다.")
+                    }
                 }
                 if (deleted == null) guarded(R.string.storage_read_failed) {
                     val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }
@@ -608,7 +636,7 @@ class MacroRuntime(private val app: Application) {
         // Off the main thread: accepting the run writes the ledger.
         val id = macro.document.metadata.id
         // A dry run sends and changes nothing; a real run of a blocked macro is what the block is for.
-        if (!dryRun && market.links.isBlocked(id)) {
+        if (!dryRun && market.links.isDenied(id)) {
             messages.trySend(R.string.market_blocked_cannot_run)
             return@launch
         }
@@ -630,7 +658,7 @@ class MacroRuntime(private val app: Application) {
         LauncherTapper(
             // The one macro file that was chosen: the list of macros and the run history (slow on a first start) are not waited for.
             // A blocked macro is not found by a press on the widget or the tile.
-            load = { id -> if (market.links.isBlocked(id)) null else macros.load(id) },
+            load = { id -> if (market.links.isDenied(id)) null else macros.load(id) },
             deleting = triggers::deletionPending,
             runs = launcherRuns,
             ledgerReady = {
@@ -864,6 +892,7 @@ internal class AndroidRunMessages(private val app: Application) : RunMessages {
     override fun unexpectedFailure() = app.getString(R.string.run_failed_unexpected)
     override fun detailLost() = app.getString(R.string.run_detail_lost)
     override fun notStartedBootUnreadable() = app.getString(R.string.run_not_started_boot_unreadable)
+    override fun notStartedMarketDenied() = app.getString(R.string.market_blocked_cannot_run)
 }
 
 /**

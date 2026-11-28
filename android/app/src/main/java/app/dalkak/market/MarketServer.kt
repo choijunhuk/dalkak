@@ -85,6 +85,8 @@ class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncSe
         }
     }
 
+    override fun userId(): String = client.userId()
+
     override fun install(macroId: String, version: String, deviceHash: String): String {
         val answer = client.post("/functions/v1/install", JSONObject().put("macro_id", macroId).put("version", version).put("device_hash", deviceHash))
         return answer.optString("install_id").takeIf { it.isNotEmpty() } ?: throw MarketException(MarketException.BAD_RESPONSE)
@@ -113,11 +115,7 @@ class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncSe
         }
     }
 
-    private fun parseArray(text: String): JSONArray = try {
-        JSONArray(text)
-    } catch (_: JSONException) {
-        throw MarketException(MarketException.BAD_RESPONSE)
-    }
+    private fun parseArray(text: String): JSONArray = parseJsonArray(text)
 
     private fun listings(text: String): List<MarketListing> {
         val rows = parseArray(text)

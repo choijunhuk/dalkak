@@ -50,6 +50,9 @@ class MarketHub(
         }
     }
 
+    /** At a start of the app: blocks that could not be applied yet (the macro could not be turned off) are applied now. */
+    suspend fun reapplyDenied() = withContext(Dispatchers.IO) { sync.reapplyDenied() }
+
     /** Sets the alarm for the next sync; none when no macro came from the market. */
     fun scheduleNext() {
         if (!client.configured || links.all().isEmpty()) return

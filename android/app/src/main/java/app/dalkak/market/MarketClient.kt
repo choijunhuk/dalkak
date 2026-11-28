@@ -20,8 +20,10 @@ class MarketException(val code: String) : Exception(code) {
 }
 
 /** What the build was given in `local.properties` (`dalkak.marketUrl`, `dalkak.marketAnonKey`). Empty means the market is not connected. */
-data class MarketConfig(val url: String, val anonKey: String) {
-    val configured: Boolean = anonKey.isNotBlank() && (url.startsWith("http://") || url.startsWith("https://")) && url.length > 8
+data class MarketConfig(val url: String, val anonKey: String, val allowCleartext: Boolean = false) {
+    /** A release build talks `https://` only: any other address counts as "not connected". */
+    val configured: Boolean = anonKey.isNotBlank() && url.length > 8 &&
+        (url.startsWith("https://") || (allowCleartext && url.startsWith("http://")))
     val base: String = url.trim().trimEnd('/')
 }
 
@@ -38,8 +40,10 @@ fun interface MarketTransport {
 }
 
 /** Plain `HttpURLConnection`, like the HTTP action. No redirects; the answer is read up to [MAX_BYTES]. */
-class HttpMarketTransport(private val timeoutMillis: Int = 15_000) : MarketTransport {
+class HttpMarketTransport(private val timeoutMillis: Int = 15_000, private val totalMillis: Long = TOTAL_MILLIS) : MarketTransport {
     override fun send(request: MarketRequest): MarketResponse {
+        // One limit for the whole answer: a server that sends a byte now and then does not hold the sync for long.
+        val deadline = System.nanoTime() + totalMillis * 1_000_000L
         val connection = URL(request.url).openConnection() as HttpURLConnection
         try {
             connection.instanceFollowRedirects = false
@@ -61,6 +65,7 @@ class HttpMarketTransport(private val timeoutMillis: Int = 15_000) : MarketTrans
                     if (read < 0) break
                     buffer.write(chunk, 0, read)
                     if (buffer.size() > MAX_BYTES) throw IOException("response too large")
+                    if (System.nanoTime() - deadline > 0) throw IOException("response too slow")
                 }
                 buffer.toString(Charsets.UTF_8.name())
             } ?: ""
@@ -72,6 +77,7 @@ class HttpMarketTransport(private val timeoutMillis: Int = 15_000) : MarketTrans
 
     companion object {
         const val MAX_BYTES = 2 * 1024 * 1024
+        const val TOTAL_MILLIS = 30_000L
     }
 }
 
@@ -96,12 +102,11 @@ class MarketClient(
     fun post(path: String, body: JSONObject): JSONObject {
         val text = call("POST", path, body.toString()).body
         if (text.isBlank()) return JSONObject()
-        return try {
-            JSONObject(text)
-        } catch (_: JSONException) {
-            throw MarketException(MarketException.BAD_RESPONSE)
-        }
+        return parseJsonObject(text)
     }
+
+    /** The id of the account the calls are made as (signs up when there is none yet). Throws [MarketException]. */
+    fun userId(): String = session().userId
 
     private fun call(method: String, path: String, body: String?): MarketResponse {
         if (!config.configured) throw MarketException(MarketException.NOT_CONFIGURED)
@@ -140,10 +145,21 @@ class MarketClient(
         val response = send("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", old.refreshToken).toString(), null)
         return when {
             response.status in 200..299 -> readSession(response)
-            // The refresh token is refused (the server forgot it): start again as a new anonymous account.
-            response.status in 400..499 -> signUp()
+            // Only a refusal the server says out loud (the token is unknown or used up) starts a new anonymous account,
+            // and with it a new user: every install of the old one is then unknown to the server. A network failure,
+            // a 5xx, a rate limit or any other answer keeps the session.
+            response.status in 400..499 && refreshRefused(response) -> signUp()
             else -> throw MarketException(errorCode(response))
         }
+    }
+
+    private fun refreshRefused(response: MarketResponse): Boolean {
+        val json = try {
+            parseJsonObject(response.body)
+        } catch (_: MarketException) {
+            return false
+        }
+        return json.optString("error") == "invalid_grant" || json.optString("error_code") in REFUSED_CODES
     }
 
     private fun signUp(): MarketSession {
@@ -156,9 +172,11 @@ class MarketClient(
 
     private fun readSession(response: MarketResponse): MarketSession {
         val session = try {
-            val json = JSONObject(response.body)
+            val json = parseJsonObject(response.body)
             val expiresAt = if (json.has("expires_at")) json.getLong("expires_at") else nowSeconds() + json.getLong("expires_in")
-            MarketSession(json.getString("access_token"), json.getString("refresh_token"), expiresAt, json.optJSONObject("user")?.optString("id").orEmpty())
+            // Without a user id the session would be taken for a broken file at the next start, and another account made.
+            val userId = json.getJSONObject("user").getString("id").also { if (it.isEmpty()) throw JSONException("no user id") }
+            MarketSession(json.getString("access_token"), json.getString("refresh_token"), expiresAt, userId)
         } catch (_: JSONException) {
             throw MarketException(MarketException.BAD_RESPONSE)
         }
@@ -173,8 +191,8 @@ class MarketClient(
 
     internal fun errorCode(response: MarketResponse): String {
         val coded = try {
-            JSONObject(response.body).optString("error")
-        } catch (_: JSONException) {
+            parseJsonObject(response.body).optString("error")
+        } catch (_: MarketException) {
             ""
         }
         if (CODE.matches(coded)) return coded
@@ -191,5 +209,6 @@ class MarketClient(
     private companion object {
         const val EXPIRY_MARGIN_SECONDS = 60L
         val CODE = Regex("[A-Z][A-Z_]{1,39}")
+        val REFUSED_CODES = setOf("refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired")
     }
 }

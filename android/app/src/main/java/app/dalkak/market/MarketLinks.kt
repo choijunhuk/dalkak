@@ -48,8 +48,19 @@ data class MarketLink(
     val staleHandled: Boolean = false,
     /** What the user was told already ([ServerStatus.BLOCKED] or [ServerStatus.NOT_FOUND]), so it is told once. */
     val notified: String? = null,
+    /** The anonymous account that registered the install. Null for a link made before it was recorded. */
+    val userId: String? = null,
+    /** The account changed and the server does not know the install: it is registered again, a few at a time. */
+    val reregister: Boolean = false,
+    /** Blocked or not found, and turning the macro off did not work yet: the next start and the next sync try again. */
+    val disablePending: Boolean = false,
+    /** SHA-256 of the YAML text that was saved (the received one is [yamlSha256]); a later "your edits are lost" warning compares with it. */
+    val savedSha256: String? = null,
 ) {
     val blocked: Boolean get() = serverStatus == ServerStatus.BLOCKED
+
+    /** Blocked, or the server does not know the install: the macro does not run and cannot be turned on. */
+    val denied: Boolean get() = blocked || serverStatus == ServerStatus.NOT_FOUND
     val withdrawn: Boolean get() = serverStatus == ServerStatus.WITHDRAWN
     val registrationPending: Boolean get() = installId == null
 
@@ -64,6 +75,8 @@ data class MarketLink(
         .put("server_status", serverStatus ?: JSONObject.NULL).put("published_version", publishedVersion ?: JSONObject.NULL)
         .put("block_reason", blockReason ?: JSONObject.NULL).put("removed", removed).put("last_synced_at", lastSyncedAtMs)
         .put("stale_handled", staleHandled).put("notified", notified ?: JSONObject.NULL)
+        .put("user_id", userId ?: JSONObject.NULL).put("reregister", reregister).put("disable_pending", disablePending)
+        .put("saved_sha256", savedSha256 ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(json: JSONObject): MarketLink = MarketLink(
@@ -74,6 +87,8 @@ data class MarketLink(
             publishedVersion = json.optStringOrNull("published_version"), blockReason = json.optStringOrNull("block_reason"),
             removed = json.optBoolean("removed", false), lastSyncedAtMs = json.getLong("last_synced_at"),
             staleHandled = json.optBoolean("stale_handled", false), notified = json.optStringOrNull("notified"),
+            userId = json.optStringOrNull("user_id"), reregister = json.optBoolean("reregister", false),
+            disablePending = json.optBoolean("disable_pending", false), savedSha256 = json.optStringOrNull("saved_sha256"),
         )
 
         private fun JSONObject.optStringOrNull(key: String): String? = if (isNull(key)) null else getString(key)
@@ -93,28 +108,47 @@ internal fun compareVersions(a: String, b: String): Int {
 
 /**
  * The link files, with the current set kept in memory ([state]) so screens and the HTTP handler read them without
- * touching the disk. A file that cannot be read is skipped (its macro is then an ordinary one).
+ * touching the disk. A file that cannot be read is remembered in [unreadableIds]: its macro is a blocked market macro.
  */
 class MarketLinks(private val directory: File) {
+    /** Link files that could not be read: their macros are taken for market macros that are blocked (fail closed). */
+    private val unreadable = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val mutable = MutableStateFlow(load())
     val state: StateFlow<Map<String, MarketLink>> = mutable
+
+    val unreadableIds: Set<String> get() = unreadable.toSet()
 
     fun all(): Map<String, MarketLink> = mutable.value
 
     fun get(localId: String): MarketLink? = mutable.value[localId]
 
     /** A macro that came from the market and is still on the device: its HTTP requests follow the stricter rules. */
-    fun isMarketMacro(localId: String): Boolean = mutable.value[localId]?.removed == false
+    fun isMarketMacro(localId: String): Boolean = localId in unreadable || mutable.value[localId]?.removed == false
 
-    /** A blocked macro cannot be turned on again. */
-    fun isBlocked(localId: String): Boolean = mutable.value[localId]?.let { !it.removed && it.blocked } == true
+    /** A blocked macro cannot be turned on again. A link file that cannot be read counts as blocked. */
+    fun isBlocked(localId: String): Boolean = localId in unreadable || mutable.value[localId]?.let { !it.removed && it.blocked } == true
+
+    /** Blocked, or the server does not know the install: the macro does not run, its requests do not go out, it cannot be turned on. */
+    fun isDenied(localId: String): Boolean = isBlocked(localId) || mutable.value[localId]?.let { !it.removed && it.denied } == true
 
     /** Writes the file first; the memory follows only when the write worked. Throws [IOException] when it did not. */
     @Synchronized
     fun put(localId: String, link: MarketLink) {
         require(ID.matches(localId)) { "올바른 매크로 id가 아닙니다." }
         atomicWrite(File(directory, "$localId.json"), link.toJson().toString())
+        unreadable.remove(localId)
         mutable.value = mutable.value + (localId to link)
+    }
+
+    /**
+     * The install of [localId] is registered as [installId] by [userId]. A link of a deleted macro that still holds the
+     * same install id (the macro was installed again before the sync reported the deletion) is dropped: its report
+     * would tell the server that this new install was removed.
+     */
+    @Synchronized
+    fun registered(localId: String, installId: String, userId: String?) {
+        update(localId) { it.copy(installId = installId, userId = userId, reregister = false) }
+        mutable.value.filter { (id, link) -> id != localId && link.removed && link.installId == installId }.keys.forEach { delete(it) }
     }
 
     @Synchronized
@@ -126,6 +160,8 @@ class MarketLinks(private val directory: File) {
     /** The macro was deleted: the link stays, marked, until the next sync has told the server. A link the server never knew goes at once. */
     @Synchronized
     fun markRemoved(localId: String) {
+        // A link file that cannot be read cannot be reported (its install id is unknown): it goes with the macro.
+        if (localId in unreadable) return delete(localId)
         val link = mutable.value[localId] ?: return
         if (link.removed) return
         if (link.installId == null) delete(localId) else put(localId, link.copy(removed = true))
@@ -135,6 +171,7 @@ class MarketLinks(private val directory: File) {
     fun delete(localId: String) {
         if (!ID.matches(localId)) return
         java.nio.file.Files.deleteIfExists(File(directory, "$localId.json").toPath())
+        unreadable.remove(localId)
         mutable.value = mutable.value - localId
     }
 
@@ -146,8 +183,10 @@ class MarketLinks(private val directory: File) {
             try {
                 id to MarketLink.fromJson(JSONObject(file.readText(Charsets.UTF_8)))
             } catch (_: IOException) {
+                unreadable += id
                 null
             } catch (_: JSONException) {
+                unreadable += id
                 null
             }
         }.toMap()

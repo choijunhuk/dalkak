@@ -61,6 +61,7 @@ class RunPipelineTest {
         val onRecordSaved: (RunRecord, RunKind, String?) -> Unit = { _, _, _ -> },
         /** Removes what the widget and the tile hold about the macro. */
         val forgetLaunchers: (String) -> Unit = {},
+        val marketDenied: (String) -> Boolean = { false },
     ) {
         val macros = MacroStore(File(dir, "macros"))
         private val source = object : app.dalkak.store.MacroSource by macros {
@@ -86,7 +87,7 @@ class RunPipelineTest {
             executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
-            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued, forgetLaunchers = forgetLaunchers,
+            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued, forgetLaunchers = forgetLaunchers, marketDenied = marketDenied,
             wake = object : WakePort {
                 override fun acquire() { acquired.incrementAndGet() }
                 override fun release() { released.incrementAndGet() }
@@ -141,6 +142,22 @@ class RunPipelineTest {
         assertTrue(rig.pipeline.submit(rig.request()).accepted)
         rig.awaitRecords(1)
         assertEquals("deposit", seen.get())
+    }
+
+    @Test
+    fun aRealRunOfADeniedMarketMacroDoesNotStartButADryRunDoes() {
+        val ran = AtomicInteger()
+        val rig = Rig(handler = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }, marketDenied = { it == "deposit" })
+        rig.macros.save(macroYaml)
+        assertTrue(rig.pipeline.submit(rig.request()).accepted)
+        rig.awaitRecords(1)
+        assertEquals(0, ran.get())
+        assertEquals(listOf(RunKind.NOT_STARTED), rig.summaries().map { it.kind })
+        assertTrue(rig.firings().isEmpty())
+        // A dry run changes nothing and is allowed.
+        val dry = RunRequest("deposit", RunContext(TriggerEvent("manual"), dryRun = true), null, "2.0.0")
+        assertTrue(rig.pipeline.submit(dry).accepted)
+        rig.awaitRecords(2)
     }
 
     @Test

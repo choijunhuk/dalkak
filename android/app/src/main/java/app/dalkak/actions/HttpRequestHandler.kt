@@ -65,6 +65,7 @@ class HttpRequestHandler(
     /** Stricter rules for macros that came from the market; null (or any other macro) keeps the plain rules. */
     private val market: MarketHttpPolicy? = null,
     private val privateAddressMessage: String = "HTTP address is not allowed",
+    private val marketDeniedMessage: String = "the market blocked this macro",
 ) : ActionHandler {
     /**
      * A step with `when_offline: queue` (the executor says so in [QueueParams]) goes to the queue when the device is
@@ -73,6 +74,8 @@ class HttpRequestHandler(
      */
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
+        // First of all, before anything is queued or sent: a blocked macro (or one the server does not know) sends nothing, a queued request of it included.
+        if (market?.denies(currentCoroutineContext()[RunningMacro]?.id) == true) throw ActionFailure(marketDeniedMessage)
         // A macro that came from the market is held to what its install screen showed; the user's own macros are not.
         val strictHost = if (market?.appliesTo(currentCoroutineContext()[RunningMacro]?.id) == true) {
             (parameters["url"] as? String)?.let(MarketDomains::normalize) ?: throw ActionFailure(invalidUrlMessage)
@@ -101,8 +104,9 @@ class HttpRequestHandler(
         if (queueing && (connectivity!!.isOffline() || (macroId != null && outbox!!.hasPending(macroId)))) {
             return enqueue(url.toString(), method, sent, timeoutMs.toLong(), deliveryId)
         }
-        // The install screen showed this host as an ordinary one: it must not lead to the installer's own network.
-        if (strictHost != null && !MarketDomains.isPrivate(strictHost)) {
+        // A market macro never goes to a private or loopback host (publishing refuses those); another host must not resolve to the installer's own network.
+        if (strictHost != null) {
+            if (MarketDomains.isPrivate(strictHost)) throw ActionFailure(privateAddressMessage)
             val blocked = try {
                 runInterruptible(Dispatchers.IO) { market!!.resolvesToPrivate(strictHost) }
             } catch (_: UnknownHostException) {

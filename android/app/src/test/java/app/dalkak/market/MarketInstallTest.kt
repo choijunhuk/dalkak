@@ -138,6 +138,9 @@ class MarketInstallTest {
         assertEquals("low", link.risk)
         assertEquals(sha256Hex(MINIMAL), link.yamlSha256)
         assertEquals(5_000L, link.installedAtMs)
+        // The account that registered it, and the hash of the text that was saved (not the received one).
+        assertEquals("u1", link.userId)
+        assertEquals(sha256Hex(host.saved.getValue("minimal-2")), link.savedSha256)
         assertEquals(listOf(Triple("11111111-1111-1111-1111-111111111111", "1.0.0", "device-hash")), server.installs)
         // A link of another macro holds its id too.
         val again = installer(server, FakeHost(), links).install(listing(), plan()) as InstallOutcome.Done
