@@ -38,11 +38,12 @@ private val groups = listOf(
     Group(DalkakIcons.User, R.string.settings_account, R.string.settings_account_sub),
 )
 
-/** 묶음 5개 목록 (docs/DESIGN.md 6.8). 지금은 "개발자"만 하위 화면이 있다. */
+/** 묶음 5개 목록 (docs/DESIGN.md 6.8). 지금은 "개발자"와 "계정"만 하위 화면이 있다. */
 @Composable
 fun SettingsScreen(
     modifier: Modifier = Modifier,
     onOpenDeveloper: () -> Unit = {},
+    onOpenAccount: () -> Unit = {},
     failureAlerts: Boolean = true,
     onFailureAlerts: (Boolean) -> Unit = {},
 ) {
@@ -70,7 +71,13 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = if (g.title == R.string.settings_dev) onOpenDeveloper else ({})) // 나머지 묶음의 하위 화면은 다음 작업
+                    .clickable(
+                        onClick = when (g.title) {
+                            R.string.settings_dev -> onOpenDeveloper
+                            R.string.settings_account -> onOpenAccount
+                            else -> ({}) // 나머지 묶음의 하위 화면은 다음 작업
+                        },
+                    )
                     .heightIn(min = 72.dp)
                     .padding(horizontal = 4.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,

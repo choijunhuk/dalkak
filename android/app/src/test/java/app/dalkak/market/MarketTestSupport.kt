@@ -67,6 +67,20 @@ class FakeSyncServer : SyncServer {
         installs += Triple(macroId, version, deviceHash)
         return installAnswer()
     }
+
+    /** The `previous_install_id` of every registration that went through [reinstall]. */
+    val previous = mutableListOf<String?>()
+
+    /** When set, answers a registration that carries a previous install id (the server moved it, or not). */
+    var reinstallAnswer: ((String?) -> InstallAnswer?)? = null
+
+    override fun reinstall(macroId: String, version: String, deviceHash: String, previousInstallId: String?): InstallAnswer {
+        previous += previousInstallId
+        val answer = reinstallAnswer?.invoke(previousInstallId)
+        if (answer == null) return InstallAnswer(install(macroId, version, deviceHash))
+        installs += Triple(macroId, version, deviceHash)
+        return answer
+    }
 }
 
 class FakeHost : MarketHost {
@@ -101,6 +115,57 @@ class FakeHost : MarketHost {
     }
     override suspend fun delete(localId: String) {
         deleted += localId
+    }
+
+    /** The files as the update flow sees them: [yamlOf] reads them and [replace] writes one only while it still has the expected text. */
+    val files = mutableMapOf<String, String>()
+    var replaceWorks = true
+
+    /** Runs once, at the first [replace] (something that happens between the file and the link being written). */
+    var onReplace: (() -> Unit)? = null
+    val replaced = mutableListOf<String>()
+    override suspend fun yamlOf(localId: String): String? = files[localId]
+    override suspend fun replace(localId: String, expected: String, yaml: String): Boolean {
+        replaced += localId
+        onReplace?.also { onReplace = null }?.invoke()
+        if (!replaceWorks || files[localId] != expected) return false
+        files[localId] = yaml
+        return true
+    }
+}
+
+/** A market browser that answers from what the test sets. */
+class FakeBrowser : MarketBrowser {
+    var listing: MarketListing? = null
+    var version: ServerVersion? = null
+    override fun list(search: String, isFullBuild: Boolean, offset: Int): List<MarketListing> = emptyList()
+    override fun macro(id: String): MarketListing? = listing
+    override fun version(macroId: String, version: String): ServerVersion? = this.version
+}
+
+class FakePublishServer : PublishServer {
+    var mine: List<MyMacro> = emptyList()
+    var publishAnswer: (PublishRequest) -> PublishResult = { PublishResult(it.version, "auto", "published", true) }
+    var reportFailure: MarketException? = null
+    var calls = 0
+    val published = mutableListOf<PublishRequest>()
+    val reports = mutableListOf<Pair<String, String>>()
+
+    override fun myMacros(): List<MyMacro> {
+        calls++
+        return mine
+    }
+
+    override fun publish(request: PublishRequest): PublishResult {
+        calls++
+        published += request
+        return publishAnswer(request)
+    }
+
+    override fun report(macroId: String, reason: String) {
+        calls++
+        reportFailure?.let { throw it }
+        reports += macroId to reason
     }
 }
 

@@ -56,6 +56,13 @@ data class MarketLink(
     val disablePending: Boolean = false,
     /** SHA-256 of the YAML text that was saved (the received one is [yamlSha256]); a later "your edits are lost" warning compares with it. */
     val savedSha256: String? = null,
+    /**
+     * SHA-256 of the saved macro without its id, its switch and its secret values ([coreSha256]). The switch and the
+     * secret values change the file's text without being the user's edits, so "your edits are lost" compares this.
+     */
+    val coreSha256: String? = null,
+    /** The server refused to register this install again because its version is not the current one: it runs again after an update. */
+    val updateRequired: Boolean = false,
 ) {
     val blocked: Boolean get() = serverStatus == ServerStatus.BLOCKED
 
@@ -68,6 +75,9 @@ data class MarketLink(
     val updateAvailable: Boolean
         get() = serverStatus == ServerStatus.PUBLISHED && publishedVersion != null && compareVersions(publishedVersion, version) > 0
 
+    /** The update screen is offered: an update is out, or the install cannot be registered again without one. */
+    val canUpdate: Boolean get() = !removed && !denied && (updateAvailable || updateRequired)
+
     fun toJson(): JSONObject = JSONObject()
         .put("macro_id", macroId).put("slug", slug).put("title", title).put("version", version)
         .put("install_id", installId ?: JSONObject.NULL).put("yaml_sha256", yamlSha256).put("installed_at", installedAtMs)
@@ -76,7 +86,8 @@ data class MarketLink(
         .put("block_reason", blockReason ?: JSONObject.NULL).put("removed", removed).put("last_synced_at", lastSyncedAtMs)
         .put("stale_handled", staleHandled).put("notified", notified ?: JSONObject.NULL)
         .put("user_id", userId ?: JSONObject.NULL).put("reregister", reregister).put("disable_pending", disablePending)
-        .put("saved_sha256", savedSha256 ?: JSONObject.NULL)
+        .put("saved_sha256", savedSha256 ?: JSONObject.NULL).put("core_sha256", coreSha256 ?: JSONObject.NULL)
+        .put("update_required", updateRequired)
 
     companion object {
         fun fromJson(json: JSONObject): MarketLink = MarketLink(
@@ -89,6 +100,7 @@ data class MarketLink(
             staleHandled = json.optBoolean("stale_handled", false), notified = json.optStringOrNull("notified"),
             userId = json.optStringOrNull("user_id"), reregister = json.optBoolean("reregister", false),
             disablePending = json.optBoolean("disable_pending", false), savedSha256 = json.optStringOrNull("saved_sha256"),
+            coreSha256 = json.optStringOrNull("core_sha256"), updateRequired = json.optBoolean("update_required", false),
         )
 
         private fun JSONObject.optStringOrNull(key: String): String? = if (isNull(key)) null else getString(key)
@@ -137,7 +149,7 @@ class MarketLinks(private val directory: File) {
      * go out until it is registered. Turning it on and off is left alone (a wait is not a block).
      */
     fun mayNotRun(localId: String): Boolean =
-        isDenied(localId) || mutable.value[localId]?.let { !it.removed && (it.installId == null || it.reregister) } == true
+        isDenied(localId) || mutable.value[localId]?.let { !it.removed && (it.installId == null || it.reregister || it.updateRequired) } == true
 
     /** Writes the file first; the memory follows only when the write worked. Throws [IOException] when it did not. */
     @Synchronized
@@ -155,7 +167,7 @@ class MarketLinks(private val directory: File) {
      */
     @Synchronized
     fun registered(localId: String, installId: String, userId: String?) {
-        update(localId) { it.copy(installId = installId, userId = userId, reregister = false) }
+        update(localId) { it.copy(installId = installId, userId = userId, reregister = false, updateRequired = false) }
         mutable.value.filter { (id, link) -> id != localId && link.removed && link.installId == installId }.keys.forEach { delete(it) }
     }
 

@@ -160,6 +160,7 @@ const DB_ERRORS: Record<string, number> = {
   IMMUTABLE_VERSION: 409,
   FORKED_FROM_NOT_INSTALLED: 422,
   FORKED_FROM_IMMUTABLE: 422,
+  FORKED_FROM_BLOCKED: 422,
 };
 
 export async function rpc(name: string, args: Record<string, unknown>): Promise<any> {

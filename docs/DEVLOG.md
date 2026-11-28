@@ -1097,3 +1097,97 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 사설 주소 매크로는 공유 자체를 거부한다(`PRIVATE_ADDRESS` 이슈). 설계서 3절도 이에 맞췄다.
 - DNS 리바인딩, 즉 확인과 연결 사이에 답이 바뀌는 경우는 막지 못한다.
 - 에뮬레이터 `Small_Phone`의 저장 공간이 부족하다(95%, 다른 프로젝트 앱이 차지). 확인할 때만 기준값을 낮췄다.
+
+## 2026-11-28 M4a-3 마켓 앱(연결·올리기·업데이트·신고·계정 삭제)
+
+지시 원문은 "계속 진행해줘". 서버·엔진 동작은 바꾸지 않았다(엔진 공개 함수 추가도 없음). 새 의존성 없음, 매니페스트 변경 없음.
+
+**결정과 이유.**
+- **이메일 OTP**(`MarketAccount`): `PUT /auth/v1/user {email}` → 메일의 6자리 → `POST /auth/v1/verify {type: email_change, email, token}`. 검증 요청에는 계정 토큰을 싣지 않는다(코드가 자격이다). 응답 세션이 저장된 세션을 바꾼다. 세션 파일에 `email`을 더했다(없어도 읽는다). 이메일은 응답의 `user.email`이고 `is_anonymous`가 아닐 때만 연결로 본다. 사용자 id가 그대로이므로 연결 정보와 설치 id는 건드리지 않고, 다음 동기화도 같은 설치 id로 보고한다(테스트). 캡차는 요청 본문 `gotrue_meta_security.captcha_token`의 자리만 있고 값이 없으면 키를 넣지 않는다(M4a-4). 인증 서버 오류는 `error_code`를 고정 코드로 바꾼다(`otp_expired`→`OTP_INVALID`, `email_exists`→`EMAIL_IN_USE`, `validation_failed`→`EMAIL_INVALID`, `captcha_failed`, 발송 한도→`RATE_LIMITED`). **틀린 코드와 만료된 코드는 인증 서버가 둘 다 `otp_expired`라 구분할 수 없다**(지시와 설계서가 둘을 따로 적었다). 한 문구로 안내한다. 로컬 스택에서 실제 응답 확인이 필요하다.
+- **올리기 순서를 지시와 바꿨다**: 지시는 "검증 → `MarketCheck.check` → `writeForShare` → `derive`"인데 `check`는 비밀 변수 기본값이 남으면 `SECRET_DEFAULT`를 낸다(4절 3번). 그래서 `writeForShare` → 그 텍스트를 다시 파싱 → 검증 → `check` → `derive`로 했다. 화면에 보이는 값과 서버로 가는 텍스트가 같은 글자에서 나온다. 기기 단계에서 막히면 서버를 한 번도 부르지 않는다(그 뒤에야 `my_macros()`). `slug`는 매크로 id, `version`은 매크로의 `version`. 서버의 최고 버전(공개·검수 대기 중 큰 쪽)보다 커야 하고 아니면 안내만 한다(앱이 올리지 않음). `forked_from`은 새 매크로일 때만 보낸다(기존 매크로는 서버가 `FORKED_FROM_IMMUTABLE`로 거절한다). 이슈는 코드별 문장으로 보인다. "본문의 긴 무작위 문자열"은 `http.request`의 `body`에서 `[A-Za-z0-9+/=_-]{32,}` 토큰(숫자와 글자가 다 있는 것, `{{...}}` 제외)을 경고로만 보인다. 서버 `CHECK_FAILED`의 `issues`는 코드와 경로(고정 모양)만 받아 기기 결과와 함께 보인다. 내 매크로 상태(공개·검수 대기·숨김·차단·내려감)는 `my_macros()`로 매크로의 마켓 화면에 보인다.
+- **업데이트**(`MarketUpdater`): 설치와 같은 `InstallVerifier`(해시, 최소 버전, 파서·검증기, `MarketCheck`, facts 비교) 뒤에, 텍스트가 연결 정보의 slug·목록의 버전과 같은지, 저장할 텍스트가 받은 것과 구조가 같은지(`InstallPlan.yamlForUpdate`: 사용자가 넣은 비밀 값을 빼고 `MarketCheck`·구조·facts 비교)를 본다. 차이는 현재 파일을 이 기기가 읽은 facts와 새 facts의 차이다(권한·주소 목록, 위험도, 동적 주소는 개수: 단계가 끼면 경로가 밀리므로). 늘어난 것은 오류색으로 강조하고 "늘어난 것이 있어요"를 적는다. **"고친 내용이 사라져요" 경고**: `saved_sha256`만 쓰면 켜짐 스위치(`setEnabled`가 파일 글자를 바꾼다)와 사용자가 넣은 비밀 값만으로도 항상 경고가 뜬다. 그래서 id·스위치·비밀 값을 뺀 `core_sha256`을 연결 정보에 더하고, 둘 다 다를 때만 경고한다(`core_sha256`이 없는 옛 연결 정보는 경고하는 쪽).
+- **업데이트 원자성**: 파일 교체는 `MarketHost.replace(id, expected, yaml)` 한 번이다. 실제 구현은 쓰기 잠금 안에서 파일이 화면이 비교한 글자 그대로일 때만 `MacroStore.save`(임시 파일 후 교체)로 쓴다. 그사이 고쳤다면 `CHANGED`로 거절하고 파일을 건드리지 않는다. 교체 뒤 연결 정보 쓰기가 실패하면 옛 글자로 되돌린다. 그다음 `install(새 버전)`을 부르며, 서버는 같은 (매크로, 기기, 사용자) 행을 새 버전으로 갱신하고 같은 설치 id를 돌려준다(`market_install`의 `on conflict ... do update`). 서버 호출이 실패해도 적용은 유지하고 "아직 알리지 못했어요"를 보인다(등록 대기였던 연결 정보는 다음 동기화가 등록한다). 로컬 id·켜짐 상태·같은 이름과 같은 유형의 비밀 변수 값은 유지하고, 새 비밀 변수는 "값을 넣어 주세요"로 알린다.
+- **신고**: 사유 고르기(네 가지)와 자유 입력을 합쳐 500자로 자른다. 서버 코드(`REPORT_NOT_ALLOWED`, `ALREADY_REPORTED`, `ANONYMOUS_NOT_ALLOWED` 등)는 문구로 바꾼다. 이메일을 연결하지 않았으면 버튼이 비활성이고 이유를 적는다.
+- **계정 삭제**: 설정 → 계정에서 결과를 설명하는 확인 두 번 뒤 `delete_account`. 성공하면 세션 파일을 지우고(연결 정보는 그대로) 다음 호출이 새 익명 계정을 만든다. 다음 동기화가 `not_found`를 받으면 M4a-2 경로로 새 설치 id에 다시 등록한다(테스트로 확인). 서버가 실패하면 세션을 지우지 않는다.
+- **M4a-2 후속 과제**: ① `RunPipeline`의 `MacroLookup`이 `marketDenied`(= `mayNotRun`)인 id에 null을 돌려준다. ② 작성자가 내린(`withdrawn`) 링크는 계정이 바뀐 뒤에도 다시 등록하지 않고 하트비트로 보고하지도 않으며, 응답 시각만 옮겨 7일 규칙이 끄지 않게 했다. ③ `VERSION_NOT_CURRENT`는 `MarketSync.REFUSED`에서 빼고 연결 정보의 `update_required`로 둔다: 끄지 않고 실행만 막고(`mayNotRun`), 같은 거절을 되풀이해 부르지 않으며, 업데이트 적용이 새 버전으로 등록하면 풀린다. 매크로 카드와 편집기에 "업데이트해야 다시 등록돼요"를 보인다.
+- 화면: 설정 → 계정(`AccountScreen`), 편집기 더보기 → 마켓(`MarketManageScreen`: 내 올리기 상태, 업데이트, 신고) → 올리기(`MarketPublishScreen`)·업데이트(`MarketUpdateScreen`). 하는 일·권한·주소 구역은 설치 화면의 것을 `FactsSections`로 뽑아 같이 쓴다. 올리기는 편집기에 저장된 파일을 읽는다(저장하지 않은 편집은 올라가지 않는다).
+
+**테스트.** 새 단위 테스트 44개(가짜 전송·시계·호스트): `MarketAccountTest` 9(연결 순서와 요청 모양, 사용자 id·연결 정보·다음 동기화 유지, 캡차 자리, 로컬 거절, 오류 코드 다섯 가지와 문구, 삭제와 세션, 삭제 실패, 삭제 뒤 다시 등록), `MarketPublishTest` 13(기기 이슈면 서버 호출 0, 공유 텍스트에 비밀 값 없음, 버전 안내와 `1.10.0 > 1.9.0`, 차단·내려감, `forked_from`, `CHECK_FAILED`의 issues 읽기, `high` 검수 응답, 긴 무작위 경고, 신고 한도와 코드, `my_macros` 읽기), `MarketUpdateTest` 16(검사 실패마다 적용 안 함, 차이 계산과 강조, 줄어든 것, 비밀 값 유지·버림, 스위치와 비밀 값은 수정이 아님, 수정 경고, 적용 후 파일·서버·연결 정보, 적용 실패·그사이 수정·연결 정보 쓰기 실패 시 원본 유지, 서버 실패, 등록 대기 해소), `MarketAccountSyncTest` 5(내려간 매크로, `VERSION_NOT_CURRENT` 두 경우, 다른 거절은 그대로 끔), `RunPipelineTest` 1(`call`). `MarketQueriesTest`는 `changelog` 열이 더해진 쿼리에 맞춰 기대 문자열을 고쳤다. `tools/gate.sh` 통과: 엔진 194, play 682, full 689, 건너뜀 0. 구현을 잠시 되돌려 확인한 것: ① 업데이트의 facts 비교를 빼면 `factsThatDifferFromWhatThisDeviceReadsRefuseTheUpdate` 실패, ② 비밀 값 유지를 빼면 `aSecretValueTheUserTypedStaysAndANewSecretVariableAsksForAValue` 실패, ③ `MacroLookup`의 거부를 빼면 `aCallDoesNotFindAMarketMacroThatMayNotRun` 실패. 모두 원복했다. 게이트 첫 실행은 엔진의 `AndroidRegexCompatibilityTest`가 `Regex("\\{\\{.*?}}")`의 닫는 중괄호를 잡아 실패해서 이스케이프했다.
+
+**남긴 것(후속 과제).**
+- 화면(Compose)은 컴파일과 린트만 확인했다. 에뮬레이터와 로컬 스택(메일함 `http://127.0.0.1:54324`) 확인은 메인 스레드 몫이다. 특히 `otp_expired`가 틀린 코드에도 같은 값으로 오는지, `verify` 응답의 `user.email`·`is_anonymous` 모양.
+- 캡차 토큰은 자리만 있다. 호스팅에서 캡차를 켜면 OTP 요청이 `CAPTCHA_FAILED`가 된다(M4a-4).
+- 올리기의 "마켓에서 설치한 매크로" 판정은 연결 정보가 있는 매크로를 새 slug로 올릴 때만 의미가 있다. 원본 slug를 그대로 쓰면 서버가 `FORBIDDEN`으로 거절한다(문구 있음).
+- 업데이트가 켜진 매크로에 새 권한(문자·알림)을 더해도 켜는 길의 안내(`SmsRisk`)를 거치지 않는다. 사용자가 적용 전에 차이를 본 것으로 갈음했다.
+- 계정 삭제 뒤 작성자로서의 매크로 화면(내 올리기 상태)은 새 익명 계정이라 비어 보인다(올린 매크로는 서버에서 내려간 상태).
+
+### 리뷰 1회차 반영
+
+지시 원문은 "계속 진행해줘"(리뷰 1회차 지적 수정). 서버(`server/**`, 민감 경로)를 바꿨다: 새 마이그레이션 `20261128000004_market_adopt_install.sql`(이미 병합된 `..02`는 건드리지 않음), `install` 함수, README. 엔진 동작은 바꾸지 않았다.
+
+- **A 업데이트가 비밀 값을 다른 곳으로 보냄(병합 차단).** `SecretRoutes`(`MarketUpdate.kt`)가 비밀 변수마다 보내는 곳의 집합을 옛 문서·새 문서에서 각각 구한다: `vars.<이름>`을 쓰는 단계가 `url`이 있으면 그 주소의 도메인(`MarketDomains.normalize`; `{{` 앞에 호스트가 끝까지 있을 때만 도메인, 아니면 "동적"), `url`이 없으면 그 동작의 type id, `var.set`·`call`로 읽으면 "어디든". 새 집합이 옛 집합의 부분집합일 때만 값을 남긴다. 변수 기본값으로 주소를 풀지 않는 보수적 읽기다(엔진의 `StaticUrls`는 풀지만 그 클래스는 비공개이고 엔진을 건드리지 않기로 했다). 남기는 값은 화면에 "token → api.example.com"으로 한 줄씩 보인다.
+- **B 계정이 바뀌어도 설치를 잇기.** 서버 `market_adopt_install`(서비스 역할만 실행): 행이 있고 `user_id` null·같은 `device_hash`·같은 `macro_id`일 때만 `user_id`를 호출자로 바꾸고 같은 id와 매크로 상태를 돌려준다. 차단·숨김·내려감도 옮긴다. 호출자에게 같은 매크로·기기의 행이 이미 있으면(유니크 인덱스) 옮기지 않고 새로 등록한다. `install`은 `previous_install_id`가 있으면 먼저 이 함수를 부른다(같은 한도 적용). 앱은 다시 등록할 때 옛 `install_id`를 보내고(`SyncServer.reinstall`, `InstallAnswer`) 응답 상태를 하트비트와 같은 경로(`takeStatus`)로 반영한다(차단이면 끄고 알림). `orphanedWithdrawn`(작성자 내림 링크를 버려 두고 시각만 옮기던 특별 처리)을 없앴다. **남는 한계**: 세션 교체(`invalid_grant`)로 옛 사용자가 아직 있으면 그 행은 `user_id`가 있어 옮겨지지 않는다(남의 행과 구분할 수 없다). 그때는 예전처럼 새로 등록하고, `install`이 거부하는 `hidden`·`withdrawn`·차단은 `not_found`로 꺼진다. 계정 삭제는 `user_id`가 null이 되므로 이어진다.
+- **C `call`로 마켓 매크로 부르기.** `RunPipeline`의 `MacroLookup`이 `marketMacro`(= `isMarketMacro`, 살아 있는 연결 정보가 있는 매크로)에 null을 돌려준다. 실행 중·드라이런 모두 같은 조회를 쓴다. **마켓 매크로는 `call` 대상이 될 수 없다**(마켓 매크로가 마켓 매크로를 부르는 것도). 마켓 매크로 자신의 실행은 그대로다.
+- **D 마켓에서 받은 매크로 올리기.** 연결 정보가 있는 매크로의 올리기 화면은 `PublishPrep.Linked`로 "새 id로 복사해서 올리기"를 준다(차단·`not_found`·`mayNotRun`인 원본은 버튼이 꺼지고 이유를 적는다). 복사는 기존 `duplicate`이고(꺼진 본인 매크로) 원본이 마켓 매크로면 `files/market/forks/<새 id>.json`(`MarketForks`)에 원본 `macro_id`를 남긴다. 기존 "복제"도 같다. 매크로를 지우면 기록도 지운다. 올리기는 `forkInputOf`로 판단한다: 원본 연결 정보가 살아 있고 `installId != null && !reregister && userId == 현재 사용자`일 때만 `forked_from`, 판단할 수 없으면 빼고 올리며 이유를 안내, 원본이 차단·`not_found`면 올리기를 막는다. 서버 `market_publish`는 원본이 `blocked`이면 `FORKED_FROM_BLOCKED`(422).
+- **E 🟡.** ① 업데이트의 연결 정보 쓰기가 `links.update { cur -> }`이고 `cur`가 지워졌거나 거부 상태면 파일을 되돌리고 `NOT_UPDATABLE`로 끝낸다. 업데이트와 동기화는 `MarketHub`의 같은 `Mutex`를 쓴다. ② 위 D·서버. ③ 다시 등록을 하루 한 번 시도하고(`updateRequired` 포함) 서버가 답하면(`VERSION_NOT_CURRENT` 포함) `lastSyncedAtMs = now`, `staleHandled = false`로 둔다. 업데이트를 적용해도 켜짐 상태는 그대로다(늘어난 것이 있으면 F5). ④ `forked_from` 조건은 D에 적은 대로. ⑤ `linkedEmail()`은 `@Volatile`인 세션을 잠금 없이 읽고, `postForSession`은 `@Synchronized`이며 새 세션의 사용자 id가 이전 것과 같을 때만 교체한다(다르면 `UNAUTHENTICATED`, 세션은 그대로).
+- **F Sonnet.** ① `FactsDiff`에 `addedTypeIds`·`removedTypeIds`; 늘어난 것은 강조하고 `increased`에 든다. ② 변경 내용은 기기에서 2000자로 자른다. ③ 올리기 경고에 URL 경로(호스트 뒤)와 비밀이 아닌 변수 기본값의 긴 무작위 문자열을 더했다(`do[0].url`, `variables.<이름>`). ④ 계정 삭제는 `postWithExistingAccount`로 기존 세션만 쓴다(계정이 없거나 갱신이 거부되면 새 익명 계정을 만들지 않고 `UNAUTHENTICATED`로 실패). ⑤ 업데이트가 권한·위험도·도메인·동작을 늘리면 꺼진 상태로 저장하고 "확인한 뒤 켜 주세요"를 보인다(`UpdatePlan.savedOff`).
+- **고친 테스트(동작이 바뀐 지시에 맞춤, 기대값을 결과에 맞춘 것이 아님).** `MarketAccountSyncTest`의 "내려간 매크로는 다시 등록하지 않는다"는 지시 B로 뒤집혔고(이제 옛 설치 id를 보내 옮긴다), "`VERSION_NOT_CURRENT`는 다음 동기화에서 다시 묻지 않는다"는 지시 E3으로 뒤집혔다(하루 한 번 묻는다). `MarketPublishTest`의 "연결 정보가 `forked_from`이 된다"는 D의 복사본 기록으로 바뀌었다.
+- **테스트.** 앱 단위 테스트 play 703·full 710(엔진 194), 건너뜀 0. 새 테스트: SecretRoutes·키 유지 4, 동작 목록·변경 내용 길이·꺼진 저장·경합·잠금 5, 계정 연결 4(다른 사용자 세션, 잠금 없는 이메일 읽기, 삭제의 새 계정 금지 2), 재등록 요청 1, 동기화 3(이전, 차단 이전, 하루 한 번), 올리기 3(포크 입력, 포크 기록, 경고), `call` 1. pgTAP `80_adopt.test.sql` 13개(전체 174), 함수 테스트 3개 추가(전체 36).
+- **되돌려 확인한 것.** A: `keptSecrets`의 `covers` 검사를 빼면 `aSecretValueIsNotKeptWhen…` 3개 실패. C: `MacroLookup`의 `marketMacro`를 빼면 `aCallDoesNotFindAMarketMacroEvenWhenItMayRun…` 실패. B 서버: `user_id is not null` 검사를 빼면 pgTAP 1·2 실패, 차단 매크로를 옮기지 않게 하면 9·10·11 실패. 모두 원복했다.
+- **후속 과제.** 화면(Compose)은 컴파일·린트만 확인했다(복사해 올리기 흐름, 업데이트 화면의 보내는 곳 줄과 꺼진 저장 안내). 세션 교체로 옛 사용자가 남은 경우 숨김·내려간 매크로가 이어지지 않는 한계(위). 업데이트의 서버 등록(`install`)은 `previous_install_id`를 보내지 않는다(다음 동기화가 옮긴다).
+
+### 리뷰 2회차 뒤 수정과 에뮬레이터 확인 (2026-11-28)
+
+**2회차 결과.**
+- Sonnet(보안): 1회차 지적이 모두 닫혔고 새 차단은 없다.
+- Opus: 🟡1~4·6은 닫혔고 🟡5는 한계로 기록했다. 새 차단 1건과 고칠 것 2건을 냈다.
+- 2회차 규칙에 따라 재현되는 두 가지만 메인 스레드가 고쳤고, 둘 다 단위 테스트로 재현했다(`dd220cc`).
+
+수정 1. **비밀 값 경로 검사의 빈틈(차단).** 고친 점은 셋이다.
+- 주소가 없는 동작은 이제 동작 종류와 그 단계의 매개변수 전체를 경로로 본다. 전에는 동작 종류만 봐서, `sms.send`가 받는 번호만 바꿔도 같은 경로로 보였다.
+- 새 버전에 실행 때 정해지는 주소(`DYNAMIC`)나 "어디든"(`ANYWHERE`)이 있으면 값을 넘기지 않는다. 둘 다 같은 곳이라는 보장이 없다.
+- 옛 버전의 `ANYWHERE`가 무엇이든 통과시키던 지름길을 없앴다.
+
+그래서 동적 주소를 쓰는 매크로는 업데이트마다 비밀 값을 다시 넣어야 한다(fail-closed). 기존 테스트 하나의 기대값(`covers(ANYWHERE…)`가 참)을 이 변경에 맞춰 뒤집었다.
+
+수정 2. **등록 대기열에서 새 설치가 밀림(🟡).** 업데이트가 필요한 링크는 매일 다시 거절된다. 이 링크들이 목록 앞에서 한 번의 동기화 등록 수(5개)를 다 써 버려, 새 설치와 다시 등록이 영영 등록되지 않았다. 이제 그런 링크는 목록 맨 뒤로 보낸다.
+- 처음 고친 정렬 조건(`updateRequired && installId != null && !reregister`)은 코드가 실제로 만들지 않는 상태만 골랐고, 테스트도 그 상태를 직접 세워 통과했다. Opus의 닫힘 확인에서 드러나 `updateRequired` 하나로 고쳤고, 테스트는 실제 상태(`reregister = true`)로 다시 세웠다.
+
+**자동 보안 검토 2건**(수정 1 커밋에 대해) — 메인 스레드가 고쳤다.
+- 주소 없는 동작의 매개변수가 비밀 말고 다른 것을 참조하면(`to: "{{vars.number}}"`) 단계 글자는 그대로인데 대상만 바뀔 수 있다. 이런 경로는 `DYNAMIC`으로 본다.
+- 경로 문자열은 `toString()` 대신 키를 정렬하고 문자열을 이스케이프한 정규 형식으로 만든다. 서로 다른 두 단계가 같은 경로 글자가 되지 않는다.
+- 변수 참조 검사를 잠시 끄자 `MarketUpdateTest`가 실패했고, 원복했다.
+
+게이트: 엔진 194, play 706, full 713, 건너뜀 0.
+
+**에뮬레이터 확인** (메인 스레드가 직접, Small_Phone + 로컬 스택, 1회차 수정 전 빌드). 확인한 흐름:
+- 이메일 연결: 로컬 메일함의 6자리 코드로 연결했고 사용자 id는 그대로였다.
+- 업데이트 화면: 변경 내용과, 빨간 글씨의 "보내는 주소 늘어남"을 보여 줬다. 적용하자 서버 `installs.version`이 1.1.0이 되었고 설치 id는 같았다.
+- 신고: 서버 `reports`에 기록됐다.
+- 복제본 올리기: 공개 상태로 올라갔고, 서버 원문에 비밀 값이 없었다.
+- 계정 삭제: 두 번 확인한 뒤 지워졌다.
+  - 세션 파일이 지워졌다.
+  - 올린 매크로는 `withdrawn`이 되었고 버전 행이 지워졌다.
+  - 설치의 IP 해시와 계정 생성 시각이 비워졌다.
+  - 다음 동기화에서 새 익명 계정으로 다시 등록되어 새 설치 id를 받았다.
+
+이 확인에서 찾은 막다른 길("마켓 매크로는 id가 같아 올릴 수 없음")은 1회차 반영 D로 고쳤다.
+
+**서버 테스트 메모.** 길이 표시 없이 보낸 큰 본문을 끊는 테스트(`test_body_without_content_length_is_cut_at_the_limit`)가 로컬에서 세 번에 한 번꼴로 60초 시간 초과가 난다.
+- 묶음 전체를 돌릴 때만 실패하고, 이 테스트만 따로 돌리면 통과한다.
+- 본문 읽기 코드(`http.ts`)는 `main`과 같다. `main` 코드로 함수 서버를 띄웠을 때도 로그에 같은 오류("error writing a body to connection")가 남았다. 다만 `main`에서는 묶음을 한 번만 돌렸고 그때는 통과해서, `main`에서 시간 초과를 직접 재현하지는 못했다.
+- 그래서 로컬 edge runtime이 본문을 일찍 끊은 뒤 응답하지 않는 경우로 본다. 호스팅에서도 그런지는 M4a-4에서 확인한다.
+
+### M4a-3 병합 (2026-11-28)
+
+**리뷰.** Codex는 사용 한도라 서로 다른 두 모델을 Claude Opus와 Claude Sonnet(보안)으로 채웠다.
+- 1회차: Sonnet이 차단 1건(업데이트의 비밀 값 경로)을 냈다. 자동 보안 검토 2건과 에뮬레이터 막다른 길 1건을 합쳐 한 번에 고쳤다. 이때 서버에 설치를 새 계정으로 옮기는 길(`market_adopt_install`)을 더하는 설계 변경이 있었다.
+- 2회차와 그 뒤 수정은 위에 적었다.
+
+**후속 과제로 넘긴 지적.**
+- 기존 사용자 매크로가 설치한 마켓 매크로를 `call`하던 것이 이제 실패한다. 오류는 엔진의 영어 "not found"다. 전용 문구와 편집기 경고가 필요하다.
+- 세션 교체로 옛 익명 계정이 남아 있으면 설치 행에 `user_id`가 있어 옮겨지지 않는다. 그러면 숨김·작성자 내림 매크로가 꺼진다.
+- 앞의 막다른 길 대응으로, 업데이트는 서버 등록 때 `previous_install_id`를 보내지 않는다(다음 동기화가 옮긴다).
+- 큰 본문 테스트의 로컬 시간 초과(위). 호스팅에서 M4a-4에 확인한다.
+- `core_sha256`은 코드 보기에서 주석이나 서식만 고친 것을 놓친다.
+- 익명 계정에는 계정 삭제 버튼이 없다.

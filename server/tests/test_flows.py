@@ -276,6 +276,54 @@ class InstallAndSync(unittest.TestCase):
         status, data = install(anonymous_session(), str(uuid.uuid4()))
         self.assertEqual((404, "NOT_FOUND"), (status, data["error"]))
 
+    def test_previous_install_moves_to_the_new_account_only_when_it_is_that_devices_and_has_no_account(self):
+        owner, old, new = linked_session(), anonymous_session(), anonymous_session()
+        macro_id = publish_ok(owner, unique_slug())["macro_id"]
+        other_id = publish_ok(owner, unique_slug())["macro_id"]
+        device = device_hash()
+        status, first = fn("install", old, {"macro_id": macro_id, "version": "1.0.0", "device_hash": device})
+        self.assertEqual(200, status, first)
+        body = {"macro_id": macro_id, "version": "1.0.0", "device_hash": device, "previous_install_id": first["install_id"]}
+        # The row still has its account: it is not moved, a new install is made.
+        status, same = fn("install", new, body)
+        self.assertEqual(200, status, same)
+        self.assertNotEqual(first["install_id"], same["install_id"])
+        # Account gone: another device, another macro and the right call.
+        service("/installs?id=eq." + first["install_id"], method="PATCH", body={"user_id": None})
+        third = anonymous_session()
+        status, moved = fn("install", third, dict(body, device_hash=device_hash()))
+        self.assertNotEqual(first["install_id"], moved["install_id"])
+        status, moved = fn("install", third, dict(body, macro_id=other_id))
+        self.assertNotEqual(first["install_id"], moved["install_id"])
+        self.assertIsNone(service("/installs?id=eq.%s&select=user_id" % first["install_id"])[1][0]["user_id"])
+        fourth = anonymous_session()
+        status, moved = fn("install", fourth, body)
+        self.assertEqual(200, status, moved)
+        self.assertEqual((first["install_id"], True, "published"), (moved["install_id"], moved["adopted"], moved["macro_status"]))
+        self.assertEqual(fourth["user"]["id"], service("/installs?id=eq.%s&select=user_id" % first["install_id"])[1][0]["user_id"])
+
+    def test_a_blocked_macros_install_moves_and_the_block_reaches_the_new_account(self):
+        owner, old, new = linked_session(), anonymous_session(), anonymous_session()
+        macro_id = publish_ok(owner, unique_slug())["macro_id"]
+        device = device_hash()
+        status, first = fn("install", old, {"macro_id": macro_id, "version": "1.0.0", "device_hash": device})
+        service("/macros?id=eq." + macro_id, method="PATCH", body={"status": "blocked", "block_reason": "steals data"})
+        service("/installs?id=eq." + first["install_id"], method="PATCH", body={"user_id": None})
+        status, moved = fn("install", new, {"macro_id": macro_id, "version": "1.0.0", "device_hash": device, "previous_install_id": first["install_id"]})
+        self.assertEqual(200, status, moved)
+        self.assertEqual((first["install_id"], "blocked"), (moved["install_id"], moved["macro_status"]))
+        status, beat = fn("heartbeat", new, {"installs": [{"install_id": moved["install_id"], "enabled": True}]})
+        self.assertEqual(("ok", "blocked"), (beat["results"][0]["result"], beat["results"][0]["macro_status"]))
+
+    def test_a_macro_cannot_be_made_from_a_blocked_original(self):
+        author, forker = linked_session(), linked_session()
+        original = publish_ok(author, unique_slug())["macro_id"]
+        self.assertEqual(200, install(forker, original)[0])
+        service("/macros?id=eq." + original, method="PATCH", body={"status": "blocked", "block_reason": "bad"})
+        slug = unique_slug()
+        status, data = publish(forker, slug, "1.0.0", macro_yaml(slug), forked_from=original)
+        self.assertEqual((422, "FORKED_FROM_BLOCKED"), (status, data["error"]))
+
     def test_install_limits(self):
         macro_id = publish_ok(linked_session(), unique_slug())["macro_id"]
         visitor = anonymous_session()

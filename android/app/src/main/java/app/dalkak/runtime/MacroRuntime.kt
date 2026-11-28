@@ -236,6 +236,15 @@ class MacroRuntime(private val app: Application) {
             writeMacro(ids = listOf(localId)) { macros.save(yaml) } != null
 
         override suspend fun delete(localId: String) = this@MacroRuntime.delete(localId)
+
+        override suspend fun yamlOf(localId: String): String? = withContext(Dispatchers.IO) { macros.load(localId)?.yaml }
+
+        override suspend fun replace(localId: String, expected: String, yaml: String): Boolean =
+            writeMacro(ids = listOf(localId)) {
+                // Under the disk lock: an edit made since the update screen read the file is not overwritten.
+                require(macros.load(localId)?.yaml == expected) { "매크로가 그사이 바뀌었습니다." }
+                macros.save(yaml, localId)
+            } != null
     }
 
     val market: MarketHub by lazy {
@@ -291,6 +300,7 @@ class MacroRuntime(private val app: Application) {
             },
             deleteQueued = { outbox.deleteMacro(it) },
             marketDenied = { market.links.mayNotRun(it) },
+            marketMacro = { market.links.isMarketMacro(it) },
             forgetLaunchers = {
                 launcherBindings.forgetMacro(it)
                 LauncherSurfaces.refresh(app)
@@ -412,7 +422,10 @@ class MacroRuntime(private val app: Application) {
             return null
         }
         val fromMarket = market.links.isMarketMacro(id)
-        return writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName, off = fromMarket) }
+        val copy = writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName, off = fromMarket) }
+        // The copy remembers which market macro it came from, so its upload can say `forked_from` (when it may).
+        if (copy != null && fromMarket) withContext(Dispatchers.IO) { market.recordFork(newId, id) }
+        return copy
     }
 
     fun setEnabled(id: String, enabled: Boolean) {
@@ -490,6 +503,7 @@ class MacroRuntime(private val app: Application) {
                     } catch (_: IOException) {
                         java.util.logging.Logger.getLogger("MacroRuntime").warning("마켓 연결 정보를 지움 표시하지 못했습니다.")
                     }
+                    market.forgetFork(id)
                 }
                 if (deleted == null) guarded(R.string.storage_read_failed) {
                     val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }
@@ -637,7 +651,13 @@ class MacroRuntime(private val app: Application) {
         val id = macro.document.metadata.id
         // A dry run sends and changes nothing; a real run of a blocked macro is what the block is for.
         if (!dryRun && market.links.mayNotRun(id)) {
-            messages.trySend(if (market.links.isDenied(id)) R.string.market_blocked_cannot_run else R.string.market_waiting_cannot_run)
+            messages.trySend(
+                when {
+                    market.links.isDenied(id) -> R.string.market_blocked_cannot_run
+                    market.links.get(id)?.updateRequired == true -> R.string.market_waiting_update_cannot_run
+                    else -> R.string.market_waiting_cannot_run
+                },
+            )
             return@launch
         }
         val accepted = triggers.submitManual(macro, dryRun, trigger) {

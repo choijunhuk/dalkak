@@ -39,6 +39,18 @@ data class HeartbeatItem(val installId: String, val enabled: Boolean, val runs: 
 /** `result` is `ok`, `not_found` or `rate_limited`; the rest only for `ok`. */
 data class HeartbeatAnswer(val installId: String, val result: String, val macroStatus: String?, val publishedVersion: String?, val blockReason: String?)
 
+/**
+ * What `install` answers. [adopted] is true when the server moved the install named in `previous_install_id` to this
+ * account (same id); the macro's state at that time ([macroStatus], blocked included) comes with it.
+ */
+data class InstallAnswer(
+    val installId: String,
+    val adopted: Boolean = false,
+    val macroStatus: String? = null,
+    val publishedVersion: String? = null,
+    val blockReason: String? = null,
+)
+
 /** What the sync needs from the server. [MarketServer] is the REST one. */
 interface SyncServer {
     /** Throws [MarketException]. */
@@ -46,6 +58,10 @@ interface SyncServer {
 
     /** Registers the install. Returns the install id. Throws [MarketException]. */
     fun install(macroId: String, version: String, deviceHash: String): String
+
+    /** Registers the install again after the account changed: [previousInstallId] is asked to move to this account. Throws [MarketException]. */
+    fun reinstall(macroId: String, version: String, deviceHash: String, previousInstallId: String?): InstallAnswer =
+        InstallAnswer(install(macroId, version, deviceHash))
 
     /** The id of the account the calls are made as now. Throws [MarketException]. */
     fun userId(): String
@@ -83,10 +99,10 @@ class MarketSync(
     private val host: SyncHost,
     private val notifier: MarketNotifier,
     private val state: SyncStateStore,
+    /** Held for a whole run; [MarketUpdater.apply] takes the same one. */
+    private val lock: Mutex = Mutex(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    private val lock = Mutex()
-
     /** A link file or the like could not be written in this run: the sync counts as failed and is tried again sooner. */
     private var localFailure = false
 
@@ -104,7 +120,7 @@ class MarketSync(
         var failed = reportAll(now)
         // After the attempt, answered or not: a device that cannot reach the server is the case this rule is for.
         applyStaleRule(now)
-        failed = registerAll(deadline) || failed
+        failed = registerAll(deadline, now) || failed
 
         failed = failed || localFailure
         if (!failed) state.write(SyncStateStore.State(now, now))
@@ -140,18 +156,33 @@ class MarketSync(
      * the server lost them. A few per run (the server allows 10 a minute and 50 a day per user) and only in the time
      * left. Returns true when the server could not be reached or some are left for the next run.
      */
-    private suspend fun registerAll(deadline: Long): Boolean {
-        val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && (link.installId == null || link.reregister) }
+    private suspend fun registerAll(deadline: Long, now: Long): Boolean {
+        // A link that waits for an update is tried once a day too (one run a day): an answer, "not current" included,
+        // is the server speaking, which the 7 day rule counts.
+        // Links that wait for an update go last: they are usually refused again (VERSION_NOT_CURRENT) and must not use up
+        // the few registrations a sync makes before new installs and re-registrations get theirs.
+        val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && (link.installId == null || link.reregister || link.updateRequired) }
+            .toList().sortedBy { (_, link) -> link.updateRequired }
         var done = 0
         var left = false
         for ((id, link) in todo) {
             if (done >= MAX_REGISTRATIONS || clock() > deadline) return true
             done++
             try {
-                val installId = server.install(link.macroId, link.version, deviceHash())
-                links.registered(id, installId, userIdOrNull())
+                // The old install id goes along: when the account of the install is gone, the server moves it to this account.
+                val answer = server.reinstall(link.macroId, link.version, deviceHash(), link.installId)
+                links.registered(id, answer.installId, userIdOrNull())
+                links.update(id) { it.copy(lastSyncedAtMs = now, staleHandled = false) }
+                if (answer.adopted) {
+                    answer.macroStatus?.let { guarded { takeStatus(id, links.get(id) ?: return@guarded, it, answer.publishedVersion, answer.blockReason, now) } }
+                }
             } catch (failure: MarketException) {
                 if (failure.code in UNREACHABLE) return true
+                if (failure.code == VERSION_NOT_CURRENT) {
+                    // An old version: the macro waits (it does not run, MarketLinks.mayNotRun) until an update registers the new one.
+                    guarded { links.update(id) { it.copy(updateRequired = true, lastSyncedAtMs = now, staleHandled = false) } }
+                    continue
+                }
                 // Only an answer about this macro switches it off; anything else (a proxy's 4xx, a code this app does not
                 // know) is tried again next time. Meanwhile the macro does not run (MarketLinks.mayNotRun).
                 if (failure.code !in REFUSED) {
@@ -161,7 +192,7 @@ class MarketSync(
                 // The server answered and refused (the macro is not installable, the version is old): fail closed.
                 // A blocked macro is told the same way (the server does not say "blocked" here), and stays blocked on the device.
                 guarded {
-                    links.update(id) { it.copy(serverStatus = ServerStatus.NOT_FOUND, reregister = false, staleHandled = false) }
+                    links.update(id) { it.copy(serverStatus = ServerStatus.NOT_FOUND, reregister = false, staleHandled = false, lastSyncedAtMs = now) }
                     enforce(id, ServerStatus.NOT_FOUND)
                 }
             } catch (_: IOException) {
@@ -180,6 +211,7 @@ class MarketSync(
     /** One heartbeat for every registered install. Returns true when the server could not be reached. */
     private suspend fun reportAll(now: Long): Boolean {
         // A link that waits to be registered again has an install id the server does not know: it is not reported (unless its macro is deleted).
+        val currentUser by lazy { userIdOrNull() }
         val entries = links.all().filter { (_, link) -> link.installId != null && (!link.reregister || link.removed) }
         if (entries.isEmpty()) return false
         // One entry per install id (a deleted macro and its new install can share one): the live link speaks for it.
@@ -190,7 +222,6 @@ class MarketSync(
             val id = (live ?: group.first()).first
             HeartbeatItem(installId, live != null && host.isEnabled(id), runs.getValue(id), live == null)
         }
-        val currentUser by lazy { userIdOrNull() }
         var unreachable = false
         for (chunk in items.chunked(MAX_ITEMS)) {
             val answers = try {
@@ -213,22 +244,7 @@ class MarketSync(
                     links.delete(localId)
                     return
                 }
-                val status = answer.macroStatus
-                // A block stays until the server says out loud that it is lifted.
-                val keepBlocked = link.blocked && status != ServerStatus.BLOCKED && status !in LIFTS
-                links.update(localId) {
-                    if (keepBlocked) {
-                        it.copy(reportedUntilMs = now, lastSyncedAtMs = now, staleHandled = false)
-                    } else {
-                        it.copy(
-                            serverStatus = status, publishedVersion = answer.publishedVersion, blockReason = answer.blockReason?.take(MAX_REASON),
-                            reportedUntilMs = now, lastSyncedAtMs = now, staleHandled = false,
-                            notified = if (status == ServerStatus.BLOCKED) it.notified else null,
-                            disablePending = if (status == ServerStatus.BLOCKED) it.disablePending else false,
-                        )
-                    }
-                }
-                if (links.get(localId)?.blocked == true) enforce(localId, ServerStatus.BLOCKED)
+                takeStatus(localId, link, answer.macroStatus, answer.publishedVersion, answer.blockReason, now, reported = true)
             }
             "not_found" -> {
                 if (link.removed) {
@@ -243,6 +259,7 @@ class MarketSync(
                 }
                 if (link.userId != null && currentUser()?.let { it != link.userId } == true) {
                     // The account is another one than the one that registered this install: the server lost it, not refused it. Register it again.
+                    // A macro the author withdrew or the market hid is registered again too: the server moves the install along (`previous_install_id`).
                     links.update(localId) { it.copy(reregister = true, lastSyncedAtMs = now) }
                     return
                 }
@@ -252,6 +269,28 @@ class MarketSync(
             }
             // "rate_limited": nothing changes; the runs stay unreported and go with the next call.
         }
+    }
+
+    /** What the server said about the macro (a heartbeat, or an install that moved): kept on the link; a block is applied. */
+    private suspend fun takeStatus(
+        localId: String, link: MarketLink, status: String?, published: String?, reason: String?, now: Long, reported: Boolean = false,
+    ) {
+        // A block stays until the server says out loud that it is lifted.
+        val keepBlocked = link.blocked && status != ServerStatus.BLOCKED && status !in LIFTS
+        links.update(localId) {
+            val moved = if (reported) it.copy(reportedUntilMs = now) else it
+            if (keepBlocked) {
+                moved.copy(lastSyncedAtMs = now, staleHandled = false)
+            } else {
+                moved.copy(
+                    serverStatus = status, publishedVersion = published, blockReason = reason?.take(MAX_REASON),
+                    lastSyncedAtMs = now, staleHandled = false,
+                    notified = if (status == ServerStatus.BLOCKED) it.notified else null,
+                    disablePending = if (status == ServerStatus.BLOCKED) it.disablePending else false,
+                )
+            }
+        }
+        if (links.get(localId)?.blocked == true) enforce(localId, ServerStatus.BLOCKED)
     }
 
     /**
@@ -307,7 +346,10 @@ class MarketSync(
         )
 
         /** What `install` answers about the macro itself (server `market_install`, request checks): these switch it off. */
-        private val REFUSED = setOf("NOT_FOUND", "NOT_INSTALLABLE", "VERSION_NOT_CURRENT", "BAD_REQUEST")
+        private val REFUSED = setOf("NOT_FOUND", "NOT_INSTALLABLE", "BAD_REQUEST")
+
+        /** `install` answers this when the version is not the public one: the macro waits for an update (it does not run, it is not turned off). */
+        private const val VERSION_NOT_CURRENT = "VERSION_NOT_CURRENT"
 
         /** When the next sync is due: a day after the last one that worked, a few hours after one that failed. */
         fun nextDueMs(state: SyncStateStore.State, nowMs: Long): Long {

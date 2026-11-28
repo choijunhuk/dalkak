@@ -155,6 +155,8 @@ fun MacroEditorScreen(
     startOnCode: Boolean = false,
     /** Where the macro came from and what the market said about it ("마켓에서 설치 · 차단됨: ..."); null for a macro of the user's own. */
     marketNote: String? = null,
+    /** The macro's market screen (upload, update, report); the id of the saved macro. */
+    onMarket: (String) -> Unit = {},
 ) {
     val saveFailedText = stringResource(R.string.editor_save_failed)
     val resources = LocalResources.current
@@ -375,6 +377,14 @@ fun MacroEditorScreen(
                         onClick = {
                             showMoreMenu = false
                         savedId?.let(onHistory)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.editor_market)) },
+                        enabled = !saving && savedId != null,
+                        onClick = {
+                            showMoreMenu = false
+                            savedId?.let(onMarket)
                         },
                     )
                     DropdownMenuItem(

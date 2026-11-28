@@ -9,7 +9,14 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /** The anonymous account's tokens. Kept only in `files/market/session.json` (app private, `allowBackup=false`); never logged. */
-data class MarketSession(val accessToken: String, val refreshToken: String, val expiresAtSeconds: Long, val userId: String) {
+data class MarketSession(
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresAtSeconds: Long,
+    val userId: String,
+    /** The confirmed email of a linked account; null while the account is anonymous. */
+    val email: String? = null,
+) {
     override fun toString() = "MarketSession"
 }
 
@@ -21,6 +28,7 @@ class SessionStore(private val file: File) {
         MarketSession(
             json.getString("access_token"), json.getString("refresh_token"), json.getLong("expires_at"),
             json.getString("user_id").also { if (it.isEmpty()) throw JSONException("no user id") },
+            if (json.isNull("email")) null else json.getString("email"),
         )
     } catch (_: IOException) {
         null
@@ -33,8 +41,14 @@ class SessionStore(private val file: File) {
         atomicWrite(
             file,
             JSONObject().put("access_token", session.accessToken).put("refresh_token", session.refreshToken)
-                .put("expires_at", session.expiresAtSeconds).put("user_id", session.userId).toString(),
+                .put("expires_at", session.expiresAtSeconds).put("user_id", session.userId)
+                .put("email", session.email ?: JSONObject.NULL).toString(),
         )
+    }
+
+    /** Removes the session (the account is gone). A file that is not there is fine. */
+    fun clear() {
+        java.nio.file.Files.deleteIfExists(file.toPath())
     }
 }
 
@@ -78,4 +92,5 @@ class MarketFiles(val root: File) {
     val device = DeviceStore(File(root, "device.json"))
     val syncState = SyncStateStore(File(root, "sync.json"))
     val linksDirectory = File(root, "links")
+    val forksDirectory = File(root, "forks")
 }

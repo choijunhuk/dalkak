@@ -42,6 +42,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
 import app.dalkak.engine.market.MarketDomains
+import app.dalkak.engine.market.MarketFacts
+import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.registry.Kind
 import app.dalkak.market.InstallCheck
 import app.dalkak.market.InstallOutcome
@@ -203,10 +205,15 @@ private fun Refusal(check: InstallCheck.Refused) {
 /** 이 기기가 도출한 값: 하는 일(언제·조건·실행), 권한과 위험도, 외부로 보내는 주소, 설치 뒤 입력할 것. */
 @Composable
 private fun Confirmation(plan: InstallPlan) {
+    FactsSections(plan.document, plan.facts, plan.secretNames)
+    Text(stringResource(R.string.market_installs_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** The sections of what a macro does, as this device read it. The install, upload and update screens all show these. */
+@Composable
+internal fun FactsSections(document: MacroDoc, facts: MarketFacts, secretNames: List<String>) {
     val context = LocalContext.current
     val resources = LocalResources.current
-    val facts = plan.facts
-    val document = plan.document
     Section(R.string.market_section_does) {
         document.triggers.forEach { RoleLine(Role.When, describeMacroPart(Kind.TRIGGER, it.typeId, it.parameters)) }
         document.conditions.forEach { RoleLine(Role.If, describeMacroPart(Kind.CONDITION, it.typeId, it.parameters)) }
@@ -230,17 +237,16 @@ private fun Confirmation(plan: InstallPlan) {
             Text(stringResource(R.string.market_dynamic_address_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    if (plan.secretNames.isNotEmpty()) {
+    if (secretNames.isNotEmpty()) {
         Section(R.string.market_section_inputs) {
-            Text(plan.secretNames.joinToString(" · "))
+            Text(secretNames.joinToString(" · "))
             Text(stringResource(R.string.market_inputs_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    Text(stringResource(R.string.market_installs_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun Section(title: Int, content: @Composable () -> Unit) {
+internal fun Section(title: Int, content: @Composable () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
