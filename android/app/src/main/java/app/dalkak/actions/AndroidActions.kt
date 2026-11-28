@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import app.dalkak.BuildConfig
 import app.dalkak.R
 import app.dalkak.engine.spi.ActionFailure
 import app.dalkak.engine.spi.ActionHandler
@@ -33,7 +34,11 @@ private val ACTIONS: Map<String, AndroidAction> = mapOf(
     "tts.speak" to action { device.ttsSpeak(it) },
     "macro.enable" to action { device.macroSwitch(it, enabled = true) },
     "macro.disable" to action { device.macroSwitch(it, enabled = false) },
-)
+    "vibrate" to action { vibration.vibrate(it) },
+) + if (BuildConfig.IS_FULL) {
+    // The `play` build has no `sms.send`: it is not in this map, so a step that names it fails with "unavailable".
+    mapOf("sms.send" to action { sms!!.send(it) })
+} else emptyMap()
 
 /** Actions [AndroidActions] runs. The editor marks every other action "아직 실행되지 않아요". */
 val ANDROID_ACTION_IDS: Set<String> = ACTIONS.keys
@@ -50,6 +55,11 @@ class AndroidActions(
         AndroidFailureText(context), AndroidScreenPort(context), AndroidClipboardPort(context), AndroidTorchPort(context),
         AndroidVolumePort(context), AndroidRingerPort(context), AndroidSpeechPort(context), macros,
     )
+
+    internal val vibration = VibrateActions(AndroidFailureText(context), AndroidVibratorPort(context))
+
+    /** Null in the `play` build. */
+    internal val sms: SmsActions? = SmsPlatform.port(context)?.let { SmsActions(AndroidFailureText(context), it) }
 
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> =
         ACTIONS[typeId]?.invoke(this, parameters) ?: throw ActionFailure(context.getString(R.string.action_unavailable, typeId))

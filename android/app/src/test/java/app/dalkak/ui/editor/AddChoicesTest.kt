@@ -1,5 +1,6 @@
 package app.dalkak.ui.editor
 
+import app.dalkak.BuildConfig
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.model.MacroMetadata
 import app.dalkak.engine.model.Step
@@ -96,8 +97,13 @@ class AddChoicesTest {
         assertTrue(runs(Kind.ACTION, "notify"))
         assertTrue(runs(Kind.ACTION, "wait"))
         assertTrue(runs(Kind.ACTION, "tts.speak"))
-        assertFalse(runs(Kind.ACTION, "vibrate"))
-        assertFalse(runs(Kind.ACTION, "sms.send"))
+        assertTrue(runs(Kind.ACTION, "vibrate"))
+        assertEquals(BuildConfig.IS_FULL, runs(Kind.ACTION, "sms.send"))
+        assertEquals(BuildConfig.IS_FULL, runs(Kind.TRIGGER, "sms.received"))
+        // What the editor says beside an sms item that does not run: the play build cannot ever run it.
+        val send = Registry.find("sms.send", Kind.ACTION)!!
+        assertEquals(if (BuildConfig.IS_FULL) null else app.dalkak.R.string.not_in_play_build, send.notRunningText())
+        assertEquals(app.dalkak.R.string.not_running_yet, Registry.find("webhook", Kind.TRIGGER)!!.notRunningText())
     }
 
     @Test

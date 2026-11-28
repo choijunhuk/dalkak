@@ -1,5 +1,6 @@
 package app.dalkak.triggers
 
+import app.dalkak.BuildConfig
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.run.TriggerEvent
 import java.security.MessageDigest
@@ -58,13 +59,19 @@ sealed interface TriggerSpec {
     data class NotificationReceived(val app: String, val textContains: String) : TriggerSpec {
         override val typeId get() = "notification.received"
     }
+
+    /** `full` build only. [from] is the sender filter ("" = every sender); see [SmsRules.matches]. */
+    data class SmsReceived(val from: String) : TriggerSpec {
+        override val typeId get() = "sms.received"
+    }
 }
 
 /**
  * Boot runs once per start and waits for nothing. A notification macro is waited for by the system's
  * listener binding (which keeps the process alive and starts it), so neither needs the foreground service.
  */
-val TriggerSpec.needsService: Boolean get() = this !is TriggerSpec.Boot && this !is TriggerSpec.NotificationReceived
+val TriggerSpec.needsService: Boolean
+    get() = this !is TriggerSpec.Boot && this !is TriggerSpec.NotificationReceived && this !is TriggerSpec.SmsReceived
 
 data class Registration(
     val macroId: String,
@@ -112,6 +119,7 @@ data class TriggerPlan(val registrations: List<Registration>, val problems: List
     val usesIntent: Boolean get() = registrations.any { it.spec is TriggerSpec.IntentReceived }
     val usesWifi: Boolean get() = registrations.any { it.spec == TriggerSpec.WifiConnected || it.spec == TriggerSpec.WifiDisconnected }
     val usesNotification: Boolean get() = registrations.any { it.spec is TriggerSpec.NotificationReceived }
+    val usesSms: Boolean get() = registrations.any { it.spec is TriggerSpec.SmsReceived }
 
     fun matching(predicate: (TriggerSpec) -> Boolean): List<Registration> = registrations.filter { predicate(it.spec) }
 }
@@ -129,7 +137,7 @@ private val DURATION = Regex("([0-9]{1,9})(ms|s|m|h)")
 private val ACTION = Regex("[A-Za-z][A-Za-z0-9_.]*")
 
 /** The one place that says which triggers the app waits for. [ANDROID_TRIGGER_IDS] is its key set. */
-private val BINDINGS: Map<String, (Map<String, Any?>) -> Bound> = mapOf(
+private val BINDINGS: Map<String, (Map<String, Any?>) -> Bound> = mapOf<String, (Map<String, Any?>) -> Bound>(
     "time.at" to { parameters ->
         val match = (parameters["at"] as? String)?.let(CLOCK::matchEntire)
         if (match == null) Bound.Bad(ProblemKind.UNRESOLVED_VALUE)
@@ -178,7 +186,17 @@ private val BINDINGS: Map<String, (Map<String, Any?>) -> Bound> = mapOf(
         if (bad(app) || bad(contains)) Bound.Bad(ProblemKind.UNRESOLVED_VALUE)
         else Bound.Ok(TriggerSpec.NotificationReceived((app as String?).orEmpty().trim(), (contains as String?).orEmpty()))
     },
-)
+) + if (BuildConfig.IS_FULL) {
+    // The `play` build does not know this trigger: nothing is registered for it and the editor says it cannot run.
+    mapOf<String, (Map<String, Any?>) -> Bound>(
+        "sms.received" to { parameters ->
+            val from = parameters["from"]
+            // The sender is compared with a message that does not exist yet: a template cannot be resolved first.
+            if (from != null && (from !is String || "{{" in from)) Bound.Bad(ProblemKind.UNRESOLVED_VALUE)
+            else Bound.Ok(TriggerSpec.SmsReceived((from as String?).orEmpty().trim()))
+        },
+    )
+} else emptyMap()
 
 /** The same rule as the `wifi.is_connected` condition: a name is "not supported yet" instead of silently ignored. */
 private fun wifiBinding(parameters: Map<String, Any?>, spec: TriggerSpec): Bound =
@@ -359,6 +377,15 @@ object TriggerEvents {
      * Title and text are clipped to [MAX_EXTRA_TEXT] (half the 8192 characters a run record keeps, so a record
      * never cuts them). `posted_at` is when the sender posted it, `fired_at` when the app took it.
      */
+    /** Sender and text are clipped like a notification's. `received_at` is the time the network gave the message, `fired_at` when the app took it. */
+    fun sms(info: SmsInfo, firedAt: Instant) = TriggerEvent(
+        "sms.received",
+        mapOf(
+            "from" to clipText(info.from), "text" to clipText(info.text),
+            "received_at" to Instant.ofEpochMilli(info.receivedAtMillis).toString(), "fired_at" to firedAt.toString(),
+        ),
+    )
+
     fun notification(info: NotificationInfo, firedAt: Instant) = TriggerEvent(
         "notification.received",
         mapOf(

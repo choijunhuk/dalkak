@@ -884,6 +884,71 @@ class ExecutorTest {
         assertEquals(emptySet(), seenActions.toSet() intersect BuiltIns.actions)
     }
 
+    @Test
+    fun smsSendIsNeverRetriedAndGetsTheStepTimeoutButAnotherActionStillRetries() = runTest {
+        val document = macro("""
+            do:
+              - sms.send:
+                  to: '+821012345678'
+                  text: hi
+                  retry: {max: 3}
+                  timeout: 5s
+        """)
+        var attempts = 0
+        var timeout: Any? = null
+        val result = Executor(ActionHandler { _, params -> attempts++; timeout = params["timeout"]; throw ActionFailure("unknown") })
+            .run(document, RunContext(event))
+        assertEquals(RunStatus.FAILED, result.status)
+        assertEquals(1, attempts)
+        assertEquals(5_000L, timeout)
+
+        var notifyAttempts = 0
+        Executor(ActionHandler { _, _ -> notifyAttempts++; throw ActionFailure("no") })
+            .run(macro("do:\n  - notify:\n      title: t\n      text: x\n      retry: {max: 2}"), RunContext(event))
+        assertEquals(3, notifyAttempts)
+    }
+
+    @Test
+    fun smsSendWithRetryGetsAValidatorWarning() {
+        val document = macro("do:\n  - sms.send:\n      to: '+821012345678'\n      text: hi\n      retry: {max: 2}")
+        val issues = MacroValidator.validate(document)
+        assertTrue(issues.any { it.severity == app.dalkak.engine.validate.Severity.WARNING && it.path.endsWith("retry") })
+        assertTrue(issues.none { it.severity == app.dalkak.engine.validate.Severity.ERROR })
+    }
+
+    private fun smsMacro(whenClause: String, steps: String = "do:\n  - sms.send: {to: '+821012345678', text: hi}") =
+        parse("dalkak: 1\nid: echo\nname: Test\nversion: 1.0.0\nwhen: $whenClause\n$steps")
+
+    private fun loopWarnings(document: MacroDoc) = MacroValidator.validate(document).filter {
+        it.severity == app.dalkak.engine.validate.Severity.WARNING && "주고받기" in it.message
+    }
+
+    @Test
+    fun aMacroThatAnswersAnyMessageWithAMessageGetsALoopWarning() {
+        assertEquals(listOf("when[0]"), loopWarnings(smsMacro("[{sms.received: {}}]")).map { it.path })
+        assertEquals(listOf("when[0]"), loopWarnings(smsMacro("[{sms.received: {from: '  '}}]")).map { it.path })
+        // The send may be nested or in on_error.
+        val nested = "do:\n  - if:\n      cond: 'true'\n      then:\n        - sms.send: {to: '+821012345678', text: hi}"
+        assertEquals(1, loopWarnings(smsMacro("[{sms.received: {}}]", nested)).size)
+        assertTrue(MacroValidator.validate(smsMacro("[{sms.received: {}}]")).none { it.severity == app.dalkak.engine.validate.Severity.ERROR })
+    }
+
+    @Test
+    fun aNamedSenderOrAnotherTriggerOrNoSendGetsNoLoopWarning() {
+        assertTrue(loopWarnings(smsMacro("[{sms.received: {from: '010-1234-5678'}}]")).isEmpty())
+        assertTrue(loopWarnings(smsMacro("[{manual: {}}]")).isEmpty())
+        assertTrue(loopWarnings(smsMacro("[{sms.received: {}}]", "do:\n  - log: {message: x}")).isEmpty())
+    }
+
+    @Test
+    fun smsSendLearnsWhichMacroStartedTheRunButAnotherActionDoesNot() = runTest {
+        val seen = mutableMapOf<String, Any?>()
+        Executor(ActionHandler { type, params -> seen[type] = params["macro_id"]; emptyMap() })
+            .run(macro("do:\n  - sms.send: {to: '+821012345678', text: hi}\n  - log: {message: x}", id = "root-id"), RunContext(event))
+        assertEquals("root-id", seen["sms.send"])
+        assertEquals(null, seen["log"])
+    }
+
     private fun macro(body: String, id: String = "test-macro"): MacroDoc =
         parse("dalkak: 1\nid: $id\nname: Test\nversion: 1.0.0\nwhen: [{manual: {}}]\n" + body.trimIndent())
 

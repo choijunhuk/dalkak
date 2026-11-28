@@ -91,6 +91,11 @@ class FakeNotices : Notices {
     val scheduleFailed = AtomicInteger()
     val ledgerDamaged = AtomicInteger()
     val ledgerUnreadable = AtomicInteger()
+    val intakeDropped = AtomicInteger()
+    override fun intakeDropped() {
+        intakeDropped.incrementAndGet()
+    }
+
     override fun runRecordLost() {
         lost.incrementAndGet()
     }

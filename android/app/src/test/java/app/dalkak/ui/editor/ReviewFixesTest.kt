@@ -206,8 +206,8 @@ class ReviewFixesTest {
         assertEquals(
             setOf(
                 "notify", "http.request", "app.open", "url.open", "settings.open_panel", "clipboard.set", "flashlight.set",
-                "volume.set", "ringer.set", "tts.speak", "macro.enable", "macro.disable",
-            ),
+                "volume.set", "ringer.set", "tts.speak", "macro.enable", "macro.disable", "vibrate",
+            ) + if (app.dalkak.BuildConfig.IS_FULL) setOf("sms.send") else emptySet(),
             app.dalkak.actions.ANDROID_ACTION_IDS,
         )
         assertEquals(setOf("battery.above", "battery.below", "power.is_charging", "time.between", "day.of_week", "wifi.is_connected"),

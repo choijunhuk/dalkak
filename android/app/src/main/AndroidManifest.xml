@@ -18,6 +18,8 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <!-- wifi.is_connected reads whether the active network is Wi-Fi. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- vibrate buzzes for at most 10 seconds. A normal permission: granted at install, no prompt. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- app.open asks the launcher intent of one package by name; Android 11+ hides other apps unless a query lists them. Only launchable apps are visible, no QUERY_ALL_PACKAGES. -->
     <queries>

@@ -778,3 +778,98 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 프로세스가 죽은 뒤에는 "실행 중" 표시가 다음 갱신까지 남을 수 있다.
 - 컴포넌트 없이 연 `QS_TILE_PREFERENCES` 선택 화면에 겹침 방지(`filterTouchesWhenObscured`)가 없다.
 - 필드가 빠진 원본 장부 JSON을 직접 읽는 테스트가 없다(리뷰 실험으로만 확인).
+
+## 2026-11-28 M3d 진동·문자
+
+액션 `vibrate`(두 변형)와 트리거 `sms.received`, 액션 `sms.send`(`full` 전용)를 구현했다. 레지스트리 정의 셋은 이미 있었고 바꾸지 않았다.
+
+**권한 결정 (사용자 승인 2026-11-28, 답 "다 허용 ㄱㄱ")**: `VIBRATE`, `RECEIVE_SMS`, `SEND_SMS` 셋을 승인받았다. 이 셋 외 권한은 추가하지 않았다.
+- `VIBRATE`: 일반 권한(설치 때 부여). 기본 매니페스트(`src/main`)에 선언 — 두 변형 모두.
+- `RECEIVE_SMS`, `SEND_SMS`: 런타임 권한. **`src/full/AndroidManifest.xml`에만** 선언하고 `src/main`에는 없다. `play` 병합 매니페스트에는 권한도 수신기도 없다.
+- `<uses-feature android:name="android.hardware.telephony" android:required="false">`도 full 매니페스트에 넣었다(권한이 아니라 필요 기능 선언이고, 전화가 없는 기기에서도 설치되게 한다).
+- 병합 매니페스트 검사(`verifyMergedManifest<변형>`, `app/build.gradle.kts`)는 변형별 허용 목록을 쓴다: 공통 목록 + `VIBRATE`, full은 여기에 두 권한과 `SmsReceiver`(보호 `BROADCAST_SMS`)를 더한다. play에서 문자 권한·구성요소가 나타나면 "not allowed"로 빌드가 실패한다. full은 수신기의 액션이 `SMS_RECEIVED` 하나인지도 본다.
+
+**공식 문서로 확인한 것**
+- developer.android.com/reference/android/provider/Telephony.Sms.Intents: `SMS_RECEIVED_ACTION`은 받으려면 `RECEIVE_SMS`가 필요하고, "이 인텐트를 거르는 수신기는 `<receiver>` 태그에 `BROADCAST_SMS`를 필요 권한으로 선언해야 한다". 그래서 `SmsReceiver`는 `exported="true"`(시스템이 보내므로)에 `android:permission="android.permission.BROADCAST_SMS"`다. 다른 앱은 이 권한이 없어 보낼 수 없다. 허용 목록(`fullOnlyComponents`)에 이 보호 수단을 적었다. `getMessagesFromIntent`로 PDU를 읽는다.
+- developer.android.com/reference/android/telephony/SmsManager: `sendMultipartTextMessage(dest, sc, parts, sentIntents, deliveryIntents)`는 `SEND_SMS`가 필요하다. 문서에 `FEATURE_TELEPHONY_MESSAGING`이 필요하다고 적혀 있어 SmsManager를 못 얻거나 지원되지 않으면 고정 문구 실패(`SMS_FAILED`)로 처리한다. API 31부터 `context.getSystemService(SmsManager::class.java)`, 그 전은 `getDefault()`.
+- developer.android.com/reference/android/os/VibratorManager: API 31부터 `getDefaultVibrator()`, `VIBRATE` 필요. 그 전은 `Vibrator` 서비스.
+- 위 문서가 말하지 않는 것: 결과 코드의 값(API 30에서 늘어난 것 포함)은 SmsManager 상수 이름으로만 썼고, 값을 따로 외우지 않았다.
+
+**코드 배치**: 순수 로직(핸들러, 규칙, 계획 연결)은 공통 코드에, 플랫폼 코드는 `full`에만 둔다. `src/full/java`: `SmsPlatform`(`SmsManager` 포트 `AndroidSmsPort`), `SmsReceiver`. `src/play/java`에는 같은 이름 `SmsPlatform`이 있고 포트가 `null`이다. 공통 코드는 `BuildConfig.IS_FULL`로도 막는다: `TriggerPlan`의 `sms.received` 연결과 `AndroidActions`의 `sms.send`는 full에서만 표에 들어가므로 play에서는 `ANDROID_*_IDS`에 없고, 편집기가 "Play 판에서는 쓸 수 없어요"(레지스트리 `fullOnly`와 같은 기준, `Definition.notRunningText`)를 보인다. play에 SMS 클래스가 없음(`SmsReceiver`, `AndroidSmsPort`)을 `SmsBuildVariantTest`가 단언한다.
+
+### vibrate
+- `for` 동안 진동하고 그 시간을 기다린다(단계는 진동이 끝나야 끝남). 취소되면 모터를 멈춘다(`finally`에서 `cancel()`). 진동기가 없으면 고정 문구 실패. 기본 500ms.
+- **상한 10초 — 검증 경고가 아니라 잘라서 실행**하기로 정했다(`MAX_VIBRATE_MILLIS`). 이유: 길게 써도 위험하지 않고(진동기 하나, 취소 가능), 검증 경고는 템플릿으로 채운 값을 못 잡는다. 출력 `{duration_ms, capped}`로 잘렸는지 알 수 있다.
+- 엔진의 시간 문자열 파서는 엔진 모듈 밖에서 보이지 않아(`internal`) 앱에 같은 정규식 파서를 하나 뒀다(`vibrateMillis`).
+
+### sms.received
+- 수신기는 `goAsync()`로 방송을 붙잡고(9초 뒤 놓는 타이머), 장부 받아들이기는 I/O의 순서 대기열 소비자 하나가 한다(`TriggerRuntime.receiveSms`, 알림 수신과 같은 방식. 대기열 상한은 방송 16개, 넘으면 새 방송을 버리고 즉시 끝낸다). 런타임이 준비되기 전에 도착한 문자는 계획이 게시될 때까지 기다린다(`ready.await()`). 문자 내용은 로그에 남기지 않는다.
+- 다중 PDU는 보낸 번호별로 이어 붙여 한 문자로 만든다(`SmsRules.combine`). 시각은 첫 조각의 것.
+- 트리거 값: `from`, `text`(`{{trigger.text}}`), `received_at`(통신망이 준 시각), `fired_at`. `text`와 `from`은 4096자(`MAX_EXTRA_TEXT`)로 자른다(실행 기록의 한 값 상한 8192자의 절반, 알림과 같은 규칙).
+- **`from` 비교 규칙**: 비면 모든 발신자. 글자가 하나라도 있으면(알파뉴메릭 발신자 "KB국민") 대소문자 무시 전체 일치. 그 밖에는 숫자만 남기고 앞의 0을 지운 뒤 비교한다: 양쪽이 7자리 이상이면 한쪽이 다른 쪽의 **끝자리**로 끝나면 일치(`010-1234-5678`이 `+82 10 1234 5678`을 찾음), 짧은 번호(서비스 번호 1588 같은 것)는 숫자가 정확히 같아야 한다(`114`가 `1114`를 찾지 않음). 7자리는 한국 국내번호의 가장 짧은 가입자 번호 길이에서 잡았다.
+- 한 문자가 여러 매크로를 발동하면 장부 쓰기 한 번(`fireLimited`의 `acceptAll`), 매크로당 분당 20회(알림과 같은 `NOTIFICATION_LIMIT`), 넘으면 창마다 "버려짐" 1건(문구는 문자용 `run_dropped_sms_too_often`). 한 매크로의 트리거 여럿이 맞아도 한 번.
+- `needsService`는 false: 방송이 프로세스를 시작시키므로 문자만 기다리는 매크로는 포그라운드 서비스를 요구하지 않는다.
+- `RECEIVE_SMS`는 런타임 권한이다. 상태 점검에 "문자를 받으면 실행하는 매크로가 있지만 문자 받기 권한이 없어요"(`SMS_RECEIVE_PERMISSION`)와 권한 요청 버튼. 매크로를 저장하거나 켤 때 필요한 문자 권한이 없고 아직 한 번도 묻지 않았으면 설명 대화상자 뒤 시스템 요청을 띄운다(알림 권한과 같은 방식: 처음 한 번, 이후는 상태 점검 버튼). 한 번 물은 뒤에는 버튼이 앱 설정 화면을 연다.
+
+### sms.send
+- `SmsManager.divideMessage` + `sendMultipartTextMessage`(한 조각이어도 같은 호출). 조각마다 `sentIntent`(`FLAG_IMMUTABLE | FLAG_ONE_SHOT`, 이 앱 패키지로 한정한 명시적 브로드캐스트)를 만들고, 이 호출 전용으로 등록한 `RECEIVER_NOT_EXPORTED` 수신기가 결과를 받는다(끝나면 등록 해제).
+- **결과를 기다린다**: 모든 조각의 결과가 오면 끝난다. 결과 코드는 `SENT`, `RADIO_OFF`(무선 꺼짐), `NO_SERVICE`, `REFUSED`(한도·FDN·단축 번호 제한), `FAILED`(그 밖의 모두)로 나뉘고 각각 고정 문구다. 하나라도 실패하면 단계 실패.
+- **기한**: 단계 `timeout`이 있으면 그 값에서 200ms를 뺀 시간, 없으면 30초. 안에 결과가 다 오지 않으면 "보냈는지 알 수 없음"(`SMS_UNKNOWN`) 실패. 엔진이 `sms.send`에도 `timeout`을 파라미터로 넘기게 했다(`TIMEOUT_AWARE_ACTIONS`, 전엔 `http.request`만). 200ms를 빼는 것은 엔진의 단계 시간 제한보다 핸들러가 먼저 답해서 사용자가 이 고정 문구를 보게 하려는 것이다.
+- 출력은 `{sent: true, parts: N}`뿐이다. 번호와 본문은 출력·오류 문구에 없다(`neitherTheNumberNorTheTextIsEverInAnOutputOrAnError`). 실행 기록의 입력 요약은 `clipboard.set`·`tts.speak`와 같은 기존 방식이라 번호와 본문이 남는다(알림 본문이 트리거 값에 남는 것과 같은 수준) — **사용자 판정 필요**(본문을 기록에서 빼려면 `summarizeActionInput`에서 `sms.send`를 걸러 내면 된다).
+- `to` 검증: 공백, 하이픈, 점, 괄호를 지운 뒤 맨 앞의 `+`를 빼고 숫자 3~15자리(E.164 최대). 본문은 비어 있으면 안 되고, 조각이 10개(`MAX_SMS_PARTS`, 일반 문자 약 1500자)를 넘으면 `SMS_TOO_LONG`. 10개는 요금 사고를 막는 상식선이고 통신사 상한이 아니다.
+- `SEND_SMS`가 없으면 `SMS_NO_PERMISSION`(고정 문구)과 상태 점검의 "문자를 보내는 매크로가 있지만 문자 보내기 권한이 없어요"(`SMS_SEND_PERMISSION`).
+- **재시도 안 함**: 단계의 `retry`가 있어도 엔진이 `sms.send`는 다시 시도하지 않는다(`NO_RETRY_ACTIONS`, `Executor`). 결과를 모르는 실패(`SMS_UNKNOWN`, 엔진 시간 제한)에서 다시 보내면 같은 문자가 두 번 갈 수 있다. 결과를 아는 실패(무선 꺼짐)도 한꺼번에 재시도하지 않게 단순하게 갔다: 조각 일부만 나갔을 수 있기 때문이다. 검증기는 `retry.max > 0`인 `sms.send`에 **경고**를 낸다("retry는 무시돼요"). 사용자가 다시 보내고 싶으면 `on_error`나 다음 실행에서 직접 한다.
+
+### 위험도 확인
+- `sms.*` 항목을 편집기에서 추가하거나 `sms.*`가 든 매크로를 처음 켤 때 확인 대화상자("문자를 보낼 수 있어요… 요금이 나올 수 있어요")를 보인다. **앱 전체에서 한 번**만 묻는다(해석: "처음 한 번"). 매크로마다 묻는 쪽이 더 엄격한데, 편집기에서 만드는 중에는 아직 id가 확정되지 않아 매크로별 기억이 어긋나고 반복 확인은 곧 무시되기 때문이다. 바꾸려면 `SmsRisk`의 키를 매크로 id 집합으로 바꾸면 된다. play에서는 묻지 않는다(그 항목이 없음).
+- 마켓에서 `high`는 사람 검수(설계서 9절)라 이 매크로들은 올릴 때 검수 대기다. 이번 범위에 마켓 코드는 없다.
+
+### 엔진 변경 (최소)
+- `Registry.kt`: `NO_RETRY_ACTIONS`, `TIMEOUT_AWARE_ACTIONS`. `Executor`: 재시도 0 처리, `timeout` 전달 대상 확장. `MacroValidator`: `sms.send`에 `retry`를 쓰면 경고. 엔진 테스트 2개(`smsSendIsNeverRetried…`, `smsSendWithRetryGetsAValidatorWarning`). 기존 기대값은 바꾸지 않았다.
+
+### 기존 테스트의 바뀐 기대값
+빠져 있던 두 액션이 생겼으므로 "실행되는 것" 표의 기대값을 변형별로 바꿨다(`DeviceActionsTest`, `ReviewFixesTest`, `AddChoicesTest`, `TriggerPlanTest`: `vibrate` 추가, `sms.*`는 full에서만). `AppManifestTest`의 허용 권한에 `VIBRATE`를 더했다(승인된 추가). 테스트를 끄거나 건너뛴 것은 없다. 새 테스트 중 변형 하나에만 해당하는 것은 `Assume`으로 다른 변형에서 건너뛴다(`TriggerRuntimeTest`의 `sms` 시험은 full에서만 돌고, play용 하나는 play에서만).
+
+### 확인하지 못한 것 (에뮬레이터에서 볼 것)
+`AndroidSmsPort`, `SmsReceiver`, `AndroidVibratorPort`의 실제 시스템 동작과 권한 요청 화면은 JVM으로 확인할 수 없다. `adb emu sms send <번호> <본문>`(에뮬레이터 콘솔)으로 문자 받기를 보고, 보내기는 에뮬레이터 하나로 `sentIntent`가 `RESULT_OK`로 오는지(단계 성공)와 비행기 모드에서 `RADIO_OFF` 실패가 나는지를 본다. 에뮬레이터 모뎀이 실제로 어떤 코드를 돌려주는지는 이 작업에서 확인하지 못했다. 상대 쪽 수신은 에뮬레이터 둘이 있어야 한다.
+
+### 리뷰 1회차 반영
+
+리뷰 1회차와 자동 보안 검토 지적 열 가지를 고쳤다.
+
+1. **발신 번호 필터**(`SmsRules.matches`): 앞의 "한쪽이 다른 쪽의 끝자리로 끝나면 일치" 규칙(위 `sms.received`의 `from` 항목 중 7자리 끝자리 비교)은 **폐기**했다. 새 규칙: 글자가 있으면 대소문자 무시 전체 일치(그대로). 아니면 숫자만 남기고(`+`는 국제 표시로 따로 기억) 같으면 일치. 그 외 허용하는 동치는 하나: 한쪽이 `0`으로 시작하는 국내 번호(`00`은 제외), 다른 쪽이 `+`로 시작하는 국제 번호일 때, 국내 번호에서 앞의 `0`을 뺀 것이 국제 번호의 국가코드(1~3자리를 모두 시도) 뒤 부분과 같으면 일치. 양쪽이 7자리 미만이면 정확히 같은 숫자만(단축 번호 1588, 114 등). `wanted.endsWith(actual)` 방향은 없다. `+` 없이 쓴 `8210...`은 국제 표시가 아니므로 `010...`과 맞지 않는다. 7은 앞서 정한 값(가장 짧은 국내 가입자 번호)을 그대로 썼다.
+2. **실행 기록의 번호·본문**(`summarizeActionInput`): `sms.send`의 기록 입력은 `{to: "***5678", textLength: 글자 수}`뿐이다(번호는 숫자 끝 4자리, 본문 없음). 클립보드 복사와 저장 모두 같은 요약이다. 이미 저장된 기록도 읽을 때(`withoutHttpRequestPayloads`) 같은 형태로 줄인다. 앞 절의 "번호와 본문이 남는다 — 사용자 판정 필요"는 이 항목으로 해소됐다.
+3. **백그라운드 진동**(`AndroidVibratorPort.start`): 공식 문서(developer.android.com/reference/android/os/Vibrator)의 `vibrate(long, AudioAttributes)` 설명: "The app should be in the foreground for the vibration to happen. Background apps should specify a ringtone, notification or alarm usage in order to vibrate." 그래서 알림 용도를 준다: API 33 이상 `Vibrator.vibrate(effect, VibrationAttributes.createForUsage(USAGE_NOTIFICATION))`(`createForUsage`는 API 33에 추가, developer.android.com/reference/android/os/VibrationAttributes), 그 아래는 `vibrate(effect, AudioAttributes(USAGE_NOTIFICATION))`(API 26에 추가, 33부터 deprecated 표시). JVM으로 확인할 수 없는 플랫폼 호출이다.
+4. **`SEND_SMS` 없을 때**: `DalkakState.requestRun`이 실제 수동 실행 전에 `sms.send`가 있고(`call`로 부르는 매크로 포함) 권한이 없으면 기존 문자 권한 설명 대화상자를 띄우고, 답을 받은 뒤(거절해도) 실행한다. 대화상자는 앱 전체에서 처음 한 번만(`asked_sms`, 저장·켜기와 같은 기록) — 그 뒤에 권한이 없으면 단계가 실패하고 문구가 "설정 > 앱 > 딸깍 > 권한에서 문자를 허용해 주세요"로 앱 설정을 안내한다(`fail_sms_no_permission`, 상태 점검에 의존하지 않음). 판단 규칙은 `SmsPermissions.missingBeforeManualRun`(드라이런·play는 묻지 않음).
+5. **접수 대기열이 가득 차 버린 문자·알림**: `Notices.intakeDropped()`를 추가했다. 문자 대기열(방송 16개)과 알림 대기열이 새 항목을 버릴 때 호출하고, 실제 알림("받은 문자나 알림을 일부 놓쳤어요")은 `AndroidNotices`가 하루 한 번만(`DailyGate`, 키 `intake_dropped`, 기존 장부 알림과 같은 방식) 올린다. 내용은 알림에도 로그에도 없다.
+6. **알려진 한계(고치지 않음)**: `SmsReceiver`는 준비 대기(`goAsync`, 9초)가 끝나면 방송을 놓는다. 그 뒤에도 문자는 접수 대기열에 남지만, 방송이 놓인 뒤 프로세스가 회수되면 대기열의 그 문자는 사라질 수 있다. 사용자에게 알리지도 않는다. 드문 경로(런타임이 9초 넘게 준비되지 않으면서 프로세스가 곧바로 회수되는 경우)라 두었다.
+7. **자동 응답 순환**: (a) 검증 경고(`MacroValidator`): `sms.received`에 `from`이 없거나 비었는데 같은 매크로에 `sms.send`가 있으면 "문자를 받으면 문자를 보내는 매크로는 서로 주고받기를 반복할 수 있어요. 받는 번호를 정해 주세요". 템플릿으로 채우는 `from`은 값이 있는 것으로 본다. (b) 보내기 한도: 매크로당 **10분에 5통**(`SMS_LIMIT_COUNT`, `SMS_LIMIT_WINDOW_MILLIS`), 넘으면 고정 문구 실패 `SMS_RATE_LIMITED`. 값의 이유: 순환이 일어나면 초당 한 통도 가능해서 5통이면 요금 피해가 한 자릿수 통으로 멈추고, 사람이 정해 둔 자동 답장(인증번호 전달, 알림 전달)은 10분에 5통을 넘기 어렵다. 한도는 메모리에만 있어 프로세스가 죽으면 다시 센다(순환 방지용이지 요금 할당이 아니다). 매크로를 알기 위해 엔진이 `sms.send`에도 `macro_id`(실행을 시작한 매크로)를 넘기게 했다(`Executor`, `http.request` 대기열 때와 같은 키). 넘긴 번호·본문은 기록에 없다. 건너뛴 `sms.send`(권한·번호 검증 실패)는 세지 않는다.
+8. **"보냈는지 알 수 없음" 기록의 다시 실행**: 실행 상세 화면의 "다시 실행"이 그 기록에 `sms.send`가 "알 수 없음"으로 끝난 단계(고정 문구 `SMS_UNKNOWN`, 엔진의 단계 시간 제한, 중간 취소)가 있으면 "이 문자는 이미 갔을 수 있어요. 다시 보낼까요?"를 먼저 묻는다(`RunRecord.mayHaveSentText`). 드라이런 기록은 묻지 않는다.
+9. **일부 조각만 나간 경우**: 모든 조각이 결과를 보고했고 하나라도 성공·하나라도 실패면 "일부만 보냈을 수 있어요(n조각 중 m조각). 같은 문자가 두 번 가지 않도록 다시 시도하지 않았어요."(`SMS_PARTIAL`, 숫자는 조각 수뿐). 성공한 조각이 없으면 앞의 결과별 문구 그대로. 결과가 오지 않은 조각이 있는 시간 초과는 계속 "알 수 없음"이다(어느 조각이 갔는지 모르므로).
+10. **진동 `for`**: 검증기는 쓰인 값만 거르고 템플릿으로 채운 값은 실행 때 처음 보인다. 문자열이 아니거나 `500ms`·`2s`·`1m`·`1h` 형식이 아니면 `VIBRATE_DURATION_INVALID`로 실패한다(예전엔 조용히 500ms). 값이 없을 때만 기본 500ms. 엔진은 10자리 이상 숫자도 올바르다고 하므로 앱 파서의 자릿수 제한을 풀었다(너무 큰 값은 10초 상한으로 잘림).
+
+**바뀐 기존 테스트 기대값**: `SmsActionsTest.oneFailedPartFailsTheStepEvenWhenTheOthersWentOut`는 같은 상황(한 조각 성공, 한 조각 `NO_SERVICE`)에서 이제 `SMS_NO_SERVICE`가 아니라 항목 9의 `SMS_PARTIAL:1/2`를 기대한다(요구 변경이지 결과에 맞춘 것이 아니다). `FakeNotices`에 `intakeDropped`가 생겼다.
+
+**되돌려 확인**: 항목마다 수정을 임시로 되돌려(Edit) 새 테스트가 실패하는지 봤다. 1(끝자리 규칙 복원), 2(요약 제거), 4(`missingBeforeManualRun`을 항상 빈 값으로), 5(`intakeDropped` 호출 제거, 문자·알림 둘 다), 7(검증 경고 제거, 한도 제거), 8, 9, 10 모두 해당 테스트가 실패했고 복구 뒤 통과했다. 항목 4의 문구(settings 안내)는 `SmsPermissionsTest`가 strings.xml을 읽어 확인하지만 문구를 되돌리는 실험은 하지 않았다. 항목 3은 플랫폼 호출이라 테스트가 없다. 항목 4·8의 대화상자(화면)는 JVM으로 보지 못했고 판단 함수만 시험했다.
+
+### M3d 병합 (2026-11-28)
+
+리뷰: 1회차 Claude Sonnet(Codex가 사용 한도로 결과 없이 끝나, 2026-11-29 14:57까지 사용 불가), 2회차 Claude Sonnet과 Claude Opus. 서로 다른 모델 2개 요건은 Sonnet과 Opus로 채웠다(모델 운영 규칙의 한도 시 폴백). 2회차 둘 다 차단 없음.
+
+오케스트레이터가 직접 고친 것:
+- 문자 보내기 한도가 실제 앱에서 동작하지 않았다. 앱이 실행마다 액션 처리기를 새로 만들어 계수기가 실행마다 0부터 셌기 때문이다(단위 테스트는 같은 처리기로 여러 번 보내 통과). 계수기를 프로세스 공유 `SmsSendLimiter.PROCESS`로 옮기고, 실행마다 새 처리기를 만드는 테스트와 앱이 공유 계수기를 쓰는지 확인하는 테스트를 더했다.
+- `TriggerRuntimeTest`의 기록 보관 한도 테스트가 "더 새로운 200건"의 기준을 2026-11-28 00:00 UTC로 고정해, 실제 날짜가 그 시각을 넘자 실패했다(실행 기록의 시작 시각은 실제 시계). 기준을 실제 시각과 테스트 시계 중 늦은 쪽 + 1분으로 바꿨다. 검사하는 성질은 그대로다.
+- 두 리뷰어가 같이 짚은 알림 번호 충돌: "접수 대기열이 넘쳐 버림"과 "장부를 읽지 못함"이 둘 다 2005라 서로를 덮었다. 버림을 2006으로.
+- 사용자 판정 대기였던 "보낸 문자의 번호·본문이 기록에 남음"은 자동 보안 검토 지적과 겹쳐 번호 끝 4자리와 글자 수만 남기기로 정했다.
+
+에뮬레이터(API 36, full 판)에서 확인: full APK에만 `RECEIVE_SMS`·`SEND_SMS`(play APK에는 없음, 두 판 모두 `VIBRATE`); 필터 번호의 문자로 실행되고 `trigger.from`·`text` 전달, 진동 단계 성공; 다른 번호·뒷자리만 같은 번호에는 실행 안 함, `+82` 국제 표기에는 실행; 자기 번호로 보내기 `{sent: true, parts: 1}`, 비행기 모드에서 실패; 6번 연속 보내기는 5번 성공·6번째 한도 실패; 기록 입력은 `{"to":"***5554","textLength":8}`이고 기록에 번호·본문 없음; 충돌·ANR 0건.
+
+후속 과제로 넘긴 지적:
+- 국내↔국제 동치가 국가코드를 고정하지 않아 `010-1234-5678` 필터가 `+86 10 1234 5678` 같은 다른 나라 번호에도 맞는다. 기기 SIM·망의 국가 호출코드 하나로 묶을 것(발신 번호는 위조 가능하므로 보안 경계는 아님).
+- "다시 실행" 확인이 일부 조각만 나간 기록, 발송 중 종료로 단계 없이 끝난 기록, 언어를 바꾼 뒤의 기록에는 뜨지 않는다.
+- API 26~32에서 `sentIntent` 결과가 내부 수신기로 오는지 실기기 미확인(오지 않으면 "알 수 없음"으로 끝나고 두 번 보내지는 않음).
+- 전화 프로세스가 PDU를 지우기 전에 죽으면 같은 문자가 다시 방송될 수 있는데 문자에는 중복 제거가 없다.
+- `intent.received` 값을 `sms.send`의 받는 사람·본문에 쓰는 매크로에 검증 경고가 없다.
+- Android 13+에서 스토어 밖에서 설치한 APK는 문자 권한이 "제한된 설정"에 막힌다(full 판 안내 문구 필요). RCS 메시지는 `sms.received`로 잡히지 않는다.
+- 위험 확인 대화상자는 앱 전체에서 한 번만 묻는다. 마켓·가져오기 경로가 생기면 매크로별로 바꿀 것.
+- 매크로별 보내기 기록 `HashMap`이 줄지 않는다(작음), 계수는 프로세스가 죽으면 0부터.

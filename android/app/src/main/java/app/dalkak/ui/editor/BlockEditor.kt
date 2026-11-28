@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -150,6 +151,35 @@ fun BlockEditor(
         }
     }
     LaunchedEffect(sheet) { sheetError = null }
+    val context = LocalContext.current
+    var pendingSms by remember { mutableStateOf<Pair<AddChoice, AddTarget>?>(null) }
+    fun addChoice(choice: AddChoice, target: AddTarget) {
+        val stepList = (target as? AddTarget.Steps)?.list ?: StepList(Root.DO)
+        var outcome: AddOutcome? = null
+        sheet = null
+        edit({
+            outcome?.let { added ->
+                jumpTo(added.id.path)
+                if (added.role != target.role) {
+                    notify(resources.getString(R.string.editor_added_to, choice.titleText(resources), resources.getString(added.role.label)))
+                }
+                if (choice.hasSettings()) sheet = Sheet.Edit(added.id)
+            }
+        }) { doc -> doc.add(choice, stepList)?.also { outcome = it }?.doc }
+    }
+    pendingSms?.let { (choice, target) ->
+        AlertDialog(
+            onDismissRequest = { pendingSms = null },
+            title = { Text(stringResource(R.string.sms_risk_title)) },
+            text = { Text(stringResource(R.string.sms_risk_body)) },
+            confirmButton = {
+                TextButton(onClick = { SmsRisk.acknowledge(context); pendingSms = null; addChoice(choice, target) }) {
+                    Text(stringResource(R.string.sms_risk_confirm))
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingSms = null }) { Text(stringResource(R.string.editor_cancel)) } },
+        )
+    }
 
     // Once per new macro: the screen remembers it, so switching tabs or turning the phone does not reopen it.
     LaunchedEffect(Unit) {
@@ -191,7 +221,7 @@ fun BlockEditor(
             document.triggers.forEachIndexed { index, trigger ->
                 val definition = Registry.find(trigger.typeId, Kind.TRIGGER)
                 ItemRow(scope, ItemId.TriggerAt(index), null, describeMacroPart(Kind.TRIGGER, trigger.typeId, trigger.parameters),
-                    null, definition?.let { !it.runsToday() } ?: false, definition != null,
+                    null, definition?.notRunningText(), definition != null,
                     listOf(RowAction(R.string.editor_delete) { scope.onDelete(ItemId.TriggerAt(index)) }))
             }
             AddButton(R.string.editor_add_when) { scope.onAdd(AddTarget.Triggers) }
@@ -204,7 +234,7 @@ fun BlockEditor(
             document.conditions.forEachIndexed { index, condition ->
                 val definition = Registry.find(condition.typeId, Kind.CONDITION)
                 ItemRow(scope, ItemId.ConditionAt(index), null, describeMacroPart(Kind.CONDITION, condition.typeId, condition.parameters),
-                    null, definition?.let { !it.runsToday() } ?: false, definition != null,
+                    null, definition?.notRunningText(), definition != null,
                     listOf(RowAction(R.string.editor_delete) { scope.onDelete(ItemId.ConditionAt(index)) }))
             }
             AddButton(R.string.editor_add_if) { scope.onAdd(AddTarget.Conditions) }
@@ -239,18 +269,10 @@ fun BlockEditor(
                 else -> stringResource(target.role.label)
             }
             AddSheet(target, sectionName, variant, onDismiss = { sheet = null }, onPick = { choice ->
-                val stepList = (target as? AddTarget.Steps)?.list ?: StepList(Root.DO)
-                var outcome: AddOutcome? = null
-                sheet = null
-                edit({
-                    outcome?.let { added ->
-                        jumpTo(added.id.path)
-                        if (added.role != target.role) {
-                            notify(resources.getString(R.string.editor_added_to, choice.titleText(resources), resources.getString(added.role.label)))
-                        }
-                        if (choice.hasSettings()) sheet = Sheet.Edit(added.id)
-                    }
-                }) { doc -> doc.add(choice, stepList)?.also { outcome = it }?.doc }
+                if (SmsRisk.needsAsking(context, choice.isSmsItem())) {
+                    sheet = null
+                    pendingSms = choice to target
+                } else addChoice(choice, target)
             })
         }
         is Sheet.Edit -> ItemEditor(
@@ -293,6 +315,8 @@ internal fun rejectionText(reason: RejectReason): Int? = when (reason) {
 }
 
 internal fun newIdSuffix(): String = java.util.UUID.randomUUID().toString().substring(0, 8)
+
+private fun AddChoice.isSmsItem(): Boolean = (this as? AddChoice.Item)?.definition?.id?.startsWith("sms.") == true
 
 private fun AddChoice.hasSettings(): Boolean = when (this) {
     is AddChoice.Item -> definition.kind == Kind.ACTION || definition.parameters.isNotEmpty()
@@ -539,7 +563,7 @@ private fun StepRow(scope: BlockScope, ref: StepRef, step: Step, number: Int, ca
     val detail = (step as? Step.Action)?.options?.let { optionsSummary(context, it) }
     ItemRow(
         scope, ItemId.StepAt(ref), number, describeStep(context, step), detail,
-        notRunning = definition?.let { !it.runsToday() } ?: false,
+        notRunning = definition?.notRunningText(),
         openable = known && step !is Step.Stop,
         actions = listOf(
             RowAction(R.string.editor_move_up, canUp) { scope.onMove(ref, -1) },
@@ -564,7 +588,7 @@ private fun ItemRow(
     number: Int?,
     sentence: String,
     detail: String?,
-    notRunning: Boolean,
+    notRunning: Int?,
     openable: Boolean,
     actions: List<RowAction>,
 ) {
@@ -582,7 +606,7 @@ private fun ItemRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(sentence, style = MaterialTheme.typography.bodyLarge)
                 if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (notRunning) NotRunningNote()
+                if (notRunning != null) NotRunningNote(notRunning)
                 IssueLines(issues)
             }
         }

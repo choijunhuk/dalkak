@@ -48,112 +48,12 @@ import org.junit.rules.TemporaryFolder
  * The assembly of start, ledger, alarms, queue and service, with the device replaced by fakes.
  * "A restart" is a new [Process] on the same [Device]: nothing in memory survives, the files do.
  */
-class TriggerRuntimeTest {
-    @get:Rule val temporary = TemporaryFolder()
-    private val utc = ZoneId.of("UTC")
-
-    /** What survives a process: the folder, the ledger file, the boot counter. */
-    private inner class Device(val clock: FakeClock = FakeClock(morning)) {
-        val dir: File = temporary.newFolder()
-        val ledgerFile = MemoryLedgerFile()
-        @Volatile var bootCount: Int? = 1
-
-        fun process(
-            handler: ActionHandler = ActionHandler { _, _ -> emptyMap() },
-            maxPending: Int = 10,
-            waitMillis: Long = 9_000L,
-            intentEnabled: () -> Boolean = { true },
-            listingKnown: () -> Boolean = { true },
-        ) = Process(this, handler, maxPending, waitMillis, intentEnabled, listingKnown)
-
-        /** Writes the ledger a process that died left: [firings] were its own (another session). */
-        fun leave(state: LedgerState) {
-            ledgerFile.text = LedgerJson.encode(state)
-        }
-    }
-
-    private inner class Process(
-        val device: Device,
-        val handler: ActionHandler,
-        maxPending: Int,
-        waitMillis: Long,
-        intentEnabled: () -> Boolean,
-        listingKnown: () -> Boolean,
-    ) {
-        val clock = device.clock
-        val macros = MacroStore(File(device.dir, "macros"))
-        val source = FlakyMacros(macros)
-        val ledger = FiringLedger(device.ledgerFile) { clock.wallMillis }
-        val runs = FlakyRunStore(JsonRunStore(File(device.dir, "runs"), protect = {
-            val state = ledger.current() ?: throw IOException("unknown")
-            ({ id: String -> id in state.firings || state.slots.values.any { it.firingId == id } })
-        }))
-        val alarms = FakeAlarms()
-        val service = FakeService()
-        val notices = FakeNotices()
-        val wake = FakeWake()
-        val serviceRunning = MutableStateFlow(false)
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-        /** What the pipeline reported for each saved record: the record, its kind and the source its firing carried. */
-        val savedWithSource: MutableList<Triple<RunRecord, RunKind, String?>> = Collections.synchronizedList(mutableListOf())
-        val pipeline = RunPipeline(
-            scope = scope, macros = source, runs = runs, ledger = ledger,
-            executorFor = { lookup -> Executor(handler, macroLookup = lookup) },
-            messages = TestMessages, hashOf = { "hash" }, clock = { clock.now() }, maxPending = maxPending, wake = wake,
-            retryPause = { delay(20) },
-            onRecordSaved = { record, kind, source -> savedWithSource += Triple(record, kind, source) },
-        )
-        val triggers = TriggerRuntime(
-            scope, source, pipeline, ledger, alarms, ServiceSupervisor(service, notices, serviceRunning), notices, TestMessages, clock,
-            docs = { macros.listAll().macros.map { it.document } },
-            unreadableIds = { macros.listAll().broken.map { it.id }.toSet() },
-            listingKnown = listingKnown, bootCount = { device.bootCount }, intentEnabled = intentEnabled, zone = { utc }, waitMillis = waitMillis,
-            ownPackage = OWN_PACKAGE,
-        )
-
-        /** The same steps as `MacroRuntime.start`. */
-        fun start() = runBlocking {
-            triggers.recoverStale(macros.idsOnDisk())
-            triggers.releaseStart()
-        }
-
-        fun records(id: String) = runs.history(id, 0, 300).records
-        fun state() = checkNotNull(ledger.current())
-        fun slot() = state().slots.values.single()
-        fun firings() = state().firings
-
-        fun waitUntil(what: String, condition: () -> Boolean) = runBlocking {
-            try {
-                withTimeout(5_000) { while (!condition()) delay(10) }
-            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
-                throw AssertionError("timed out waiting for $what")
-            }
-        }
-
-        fun idle() {
-            waitUntil("no runs in flight") { pipeline.activeRuns() == 0 }
-            waitUntil("the ledger is settled") { ledger.current()?.firings.orEmpty().values.none { it.session != "dead" } }
-        }
-    }
-
-    private fun yaml(id: String, whenClause: String, title: String = "t") = """
-        dalkak: 1
-        id: $id
-        name: $id
-        version: 1.0.0
-        when: $whenClause
-        do:
-          - notify: { title: '$title', text: x }
-    """.trimIndent()
-
+class TriggerRuntimeTest : TriggerRuntimeHarness() {
     private fun alarmYaml(at: String = "08:30", id: String = "alarm") = yaml(id, "[{ time.at: { at: \"$at\" } }]")
     private val intentYaml = yaml("pc", "[{ intent.received: { action: app.test.GO } }]", title = "{{trigger.n}}")
 
     private fun firing(slot: AlarmSlot) = AlarmFiring(slot.firingId, slot.macroId, slot.index, slot.revision, slot.typeId, slot.macroVersion)
 
-    private val OWN_PACKAGE = "app.dalkak"
-    private val morning = Instant.parse("2026-11-27T07:00:00Z").toEpochMilli()
     private val dueToday = Instant.parse("2026-11-27T08:30:00Z").toEpochMilli()
     private val dueTomorrow = Instant.parse("2026-11-28T08:30:00Z").toEpochMilli()
 
@@ -163,8 +63,6 @@ class TriggerRuntimeTest {
         process.triggers.dispatchAlarm(ticket) { finished.complete(Unit) }
         runBlocking { withTimeout(5_000) { finished.await() } }
     }
-
-    private fun countingHandler(ran: AtomicInteger) = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }
 
     /** A firing of a process that died, at [stage]. */
     private fun deadFiring(slot: AlarmSlot, stage: Stage, outcome: Outcome? = null) = Firing(
@@ -1104,6 +1002,8 @@ class TriggerRuntimeTest {
         val jobs = (0 until limit + 10).map { n -> process.triggers.receiveNotification(notification(key = "k$n", text = "m$n")) }
         assertEquals(limit, jobs.count { it != null })
         assertTrue(jobs.take(limit).all { it != null } && jobs.drop(limit).all { it == null })
+        // The user is told that notifications were thrown away (the real notice is shown once a day).
+        assertEquals(10, process.notices.intakeDropped.get())
         process.start()
         runBlocking { withTimeout(10_000) { jobs.filterNotNull().forEach { it.join() } } }
         process.idle()
@@ -1286,8 +1186,9 @@ class TriggerRuntimeTest {
         deliver(process, slot)
         process.idle()
         assertEquals(1, ran.get())
-        // 200 newer records push the firing's record out of the history.
-        val base = Instant.parse("2026-11-28T00:00:00Z")
+        // 200 newer records push the firing's record out of the history. The run's record carries the real start time,
+        // so "newer" starts after both the real clock and the test clock (a fixed date stops being newer once it passes).
+        val base = Instant.ofEpochMilli(maxOf(System.currentTimeMillis(), device.clock.wallMillis)).plusSeconds(60)
         (1..200).forEach { n ->
             process.runs.saveIfAbsent(RunRecord("later-$n", "alarm", "1.0.0", "manual", base.plusSeconds(n.toLong()), base.plusSeconds(n.toLong()), RunStatus.SUCCESS, emptyList(), false), null, RunKind.NORMAL)
         }

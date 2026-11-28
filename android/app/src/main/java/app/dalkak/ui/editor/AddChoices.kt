@@ -1,5 +1,7 @@
 package app.dalkak.ui.editor
 
+import app.dalkak.BuildConfig
+import app.dalkak.R
 import app.dalkak.actions.ANDROID_ACTION_IDS
 import app.dalkak.actions.ANDROID_CONDITION_IDS
 import app.dalkak.triggers.ANDROID_TRIGGER_IDS
@@ -55,6 +57,16 @@ fun Definition.runsToday(): Boolean = id in when (kind) {
     Kind.TRIGGER -> RUNNABLE_TRIGGERS
     Kind.CONDITION -> RUNNABLE_CONDITIONS
     Kind.ACTION -> RUNNABLE_ACTIONS
+}
+
+/**
+ * What the editor says next to an item that does not run: null when it runs. An item the registry marks `full` only,
+ * in the `play` build, says so; any other says it is not implemented yet.
+ */
+fun Definition.notRunningText(isFull: Boolean = BuildConfig.IS_FULL): Int? = when {
+    runsToday() -> null
+    buildVariantOf(isFull) !in variants -> R.string.not_in_play_build
+    else -> R.string.not_running_yet
 }
 
 /** The flavor comes from the build (`BuildConfig.IS_FULL`), not from the package name. */

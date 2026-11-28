@@ -12,12 +12,14 @@ enum class HealthItemId {
     INTERRUPTED_RUNS, TRIGGER_PROBLEMS, UNREADABLE_FILES, SCHEDULE_SAVE_FAILED, LEDGER_DAMAGE, LEDGER_UNREADABLE,
     ALARMS_NOT_SET, OUTCOMES_PENDING, DELETIONS_PENDING, OVERLAY_PERMISSION, POLICY_ACCESS,
     NOTIFICATION_ACCESS, WIFI_NAME_UNSUPPORTED, UNDELIVERED, DELIVERY_QUEUED,
+    SMS_RECEIVE_PERMISSION, SMS_SEND_PERMISSION,
 }
 
 /** What the button of an item does. Items that are fine have none. */
 enum class HealthAction {
     RESTART_SERVICE, OPEN_BATTERY_SETTINGS, OPEN_EXACT_ALARM_SETTINGS, REQUEST_NOTIFICATIONS,
     OPEN_DEVELOPER_SETTINGS, OPEN_RUNS, OPEN_EDITOR, OPEN_OVERLAY_SETTINGS, OPEN_POLICY_SETTINGS, OPEN_NOTIFICATION_ACCESS_SETTINGS,
+    REQUEST_SMS_PERMISSION,
 }
 
 data class HealthItem(
@@ -86,6 +88,12 @@ data class HealthInput(
     val usesNotificationTrigger: Boolean = false,
     /** The user allowed this app to read notifications (system settings, "notification access"). */
     val notificationAccessAllowed: Boolean = true,
+    /** An enabled macro waits for `sms.received` (the `full` build only; always false in `play`). */
+    val usesSmsReceive: Boolean = false,
+    val smsReceiveAllowed: Boolean = true,
+    /** An enabled macro has an `sms.send` step (the `full` build only). */
+    val usesSmsSend: Boolean = false,
+    val smsSendAllowed: Boolean = true,
     /** Wi-Fi triggers that name a network (`ssid`): not supported yet, so not registered. */
     val unsupportedSsidTriggers: Int = 0,
     val firstUnsupportedSsidMacroId: String? = null,
@@ -149,6 +157,18 @@ object HealthCheck {
                 add(
                     if (input.notificationAccessAllowed) HealthItem(HealthItemId.NOTIFICATION_ACCESS, HealthLevel.OK)
                     else HealthItem(HealthItemId.NOTIFICATION_ACCESS, HealthLevel.ATTENTION, action = HealthAction.OPEN_NOTIFICATION_ACCESS_SETTINGS),
+                )
+            }
+            if (input.usesSmsReceive) {
+                add(
+                    if (input.smsReceiveAllowed) HealthItem(HealthItemId.SMS_RECEIVE_PERMISSION, HealthLevel.OK)
+                    else HealthItem(HealthItemId.SMS_RECEIVE_PERMISSION, HealthLevel.ATTENTION, action = HealthAction.REQUEST_SMS_PERMISSION),
+                )
+            }
+            if (input.usesSmsSend) {
+                add(
+                    if (input.smsSendAllowed) HealthItem(HealthItemId.SMS_SEND_PERMISSION, HealthLevel.OK)
+                    else HealthItem(HealthItemId.SMS_SEND_PERMISSION, HealthLevel.ATTENTION, action = HealthAction.REQUEST_SMS_PERMISSION),
                 )
             }
             if (input.unsupportedSsidTriggers > 0) {

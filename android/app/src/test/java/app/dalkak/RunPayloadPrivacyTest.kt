@@ -21,6 +21,40 @@ class RunPayloadPrivacyTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun aSentTextMessagesNumberAndBodyAreNotInTheStoredRecordOrTheCopy() = runBlocking {
+        val yaml = """
+            dalkak: 1
+            id: texter
+            name: Demo
+            version: 1.0.0
+            when: [{ manual: {} }]
+            do:
+              - sms.send: { to: '+82 10-1234-5678', text: 비밀 인증번호 987654 }
+        """.trimIndent()
+        val macro = (MacroParser().parse(yaml) as ParseResult.Success).document
+        val handler = ActionHandler { _, parameters ->
+            assertEquals("+82 10-1234-5678", parameters["to"])
+            mapOf("sent" to true, "parts" to 1)
+        }
+        val runs = JsonRunStore(temporary.root)
+        val executor = Executor(handler, summarizeActionInput = ::summarizeActionInput)
+        val record = executor.run(macro, RunContext(TriggerEvent("manual"))) { runs.save(it.withoutHttpRequestPayloads(), macroYamlHash(yaml)) }
+        assertEquals(RunStatus.SUCCESS, record.status)
+        assertEquals(mapOf("to" to "***5678", "textLength" to "비밀 인증번호 987654".length), record.steps.single().input)
+
+        val saved = requireNotNull(runs.load("texter", record.id))
+        val diskJson = temporary.root.resolve("texter").listFiles()!!.filter { it.extension == "json" }.joinToString { it.readText() }
+        val clipboardJson = requireNotNull(RunRecordJson.forClipboardIfSmall(saved.record))
+        for (json in listOf(diskJson, clipboardJson)) {
+            for (privateValue in listOf("1234-5678", "+82 10", "비밀", "987654")) assertFalse("$privateValue in $json", privateValue in json)
+            assertTrue(json, "***5678" in json)
+        }
+        // A record written before this rule held the whole values: reading it gives the same short form.
+        val old = record.copy(steps = record.steps.map { it.copy(input = mapOf("to" to "+82 10-1234-5678", "text" to "비밀 인증번호 987654")) })
+        assertEquals(record.steps.single().input, old.withoutHttpRequestPayloads().steps.single().input)
+    }
+
+    @Test
     fun httpLiteralsAreRemovedBeforeStorageAndClipboardEncodingEvenWhenTheHeadersKeyIsMasked() = runBlocking {
         val yaml = """
             dalkak: 1

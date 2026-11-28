@@ -49,6 +49,11 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import app.dalkak.DalkakState
 import app.dalkak.R
+import app.dalkak.actions.SmsPermissions
+import app.dalkak.actions.mayHaveSentText
+import app.dalkak.engine.run.RunRecord
+import app.dalkak.health.HealthItemId
+import app.dalkak.ui.editor.SmsRisk
 import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.health.HealthAction
 import app.dalkak.outbox.DeliveryView
@@ -91,6 +96,37 @@ fun DalkakApp(state: DalkakState) {
         val snackbar = remember { SnackbarHostState() }
         val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
             state.notificationPermissionResult()
+        }
+
+        val askSms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            state.smsPermissionResult()
+        }
+        val smsExplain by state.smsExplain.collectAsState()
+        var confirmSmsEnable by remember { mutableStateOf<String?>(null) }
+
+        smsExplain?.let { needed ->
+            AlertDialog(
+                onDismissRequest = state::dismissSmsExplain,
+                title = { Text(stringResource(R.string.sms_risk_title)) },
+                text = { Text(stringResource(R.string.sms_permission_explanation)) },
+                confirmButton = {
+                    TextButton(onClick = { askSms.launch(needed.toTypedArray()) }) { Text(stringResource(R.string.notification_permission_continue)) }
+                },
+                dismissButton = { TextButton(onClick = state::dismissSmsExplain) { Text(stringResource(R.string.notification_permission_decline)) } },
+            )
+        }
+        confirmSmsEnable?.let { id ->
+            AlertDialog(
+                onDismissRequest = { confirmSmsEnable = null },
+                title = { Text(stringResource(R.string.sms_risk_title)) },
+                text = { Text(stringResource(R.string.sms_risk_body)) },
+                confirmButton = {
+                    TextButton(onClick = { SmsRisk.acknowledge(context); confirmSmsEnable = null; state.setEnabled(id, true) }) {
+                        Text(stringResource(R.string.sms_risk_confirm))
+                    }
+                },
+                dismissButton = { TextButton(onClick = { confirmSmsEnable = null }) { Text(stringResource(R.string.editor_cancel)) } },
+            )
         }
 
         // A failure notification was tapped: its run opens once the macros are loaded.
@@ -170,7 +206,10 @@ fun DalkakApp(state: DalkakState) {
                         snapshot = snapshot,
                         onCreate = { create(MacroTemplate.Blank) },
                         onEdit = { nav.navigate("editor/$it") },
-                        onEnabled = state::setEnabled,
+                        onEnabled = { id, enabled ->
+                            val usesSms = snapshot.macros.firstOrNull { it.document.metadata.id == id }?.document?.let(SmsPermissions::usesSms) == true
+                            if (enabled && SmsRisk.needsAsking(context, usesSms)) confirmSmsEnable = id else state.setEnabled(id, enabled)
+                        },
                         onHistory = { nav.navigate("history/$it") },
                         onEditBroken = { nav.navigate("editor/$it") },
                     )
@@ -210,6 +249,13 @@ fun DalkakApp(state: DalkakState) {
                                         Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
                                     )
                                 }
+                            }
+                            HealthAction.REQUEST_SMS_PERMISSION -> {
+                                val permission = if (item.id == HealthItemId.SMS_RECEIVE_PERMISSION) SmsPermissions.RECEIVE else SmsPermissions.SEND
+                                val asked = context.getSharedPreferences("run_ui", Context.MODE_PRIVATE).getBoolean("asked_sms", false)
+                                // After the first answer Android may no longer show its prompt: the app's settings page is where it can be allowed.
+                                if (!asked) askSms.launch(arrayOf(permission))
+                                else openSettings(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
                             }
                             HealthAction.OPEN_DEVELOPER_SETTINGS -> nav.navigate(DEVELOPER)
                             HealthAction.OPEN_RUNS -> item.target?.let { nav.navigate("history/$it") }
@@ -321,12 +367,30 @@ fun DalkakApp(state: DalkakState) {
                             value = state.deliveries(macroId, id)
                         }
                         LaunchedEffect(record.id) { state.markReviewed(record) }
+                        val unknownSmsText = stringResource(R.string.fail_sms_unknown)
+                        var confirmRerun by remember(record.id) { mutableStateOf<RunRecord?>(null) }
+                        confirmRerun?.let { previous ->
+                            AlertDialog(
+                                onDismissRequest = { confirmRerun = null },
+                                title = { Text(stringResource(R.string.sms_rerun_title)) },
+                                text = { Text(stringResource(R.string.sms_rerun_body)) },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        confirmRerun = null
+                                        if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
+                                    }) { Text(stringResource(R.string.sms_rerun_confirm)) }
+                                },
+                                dismissButton = { TextButton(onClick = { confirmRerun = null }) { Text(stringResource(R.string.editor_cancel)) } },
+                            )
+                        }
                         RunDetailScreen(
                             stored = stored,
                             macro = macro,
                             onBack = back,
                             onRerun = { previous ->
-                                if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
+                                // A message that may already have gone out is not sent again without asking (a dry run sends nothing).
+                                if (!previous.dryRun && previous.mayHaveSentText(unknownSmsText)) confirmRerun = previous
+                                else if (macro != null) state.requestRun(macro, previous.dryRun, TriggerEvent(previous.triggerType))
                             },
                             canRerun = macro != null && record.triggerType == "manual",
                             deliveries = deliveries,
