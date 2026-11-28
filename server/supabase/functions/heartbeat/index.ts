@@ -1,7 +1,8 @@
 // heartbeat: the app's daily sync (market design section 6). For each market-installed macro it sends the install id,
 // whether the macro is on, how many times it ran since the last sync, and whether the user removed it. Each install
 // may report twice a day. The reply per install is the macro's published_version, status and, if blocked, the reason.
-// A pending (not yet approved) version is never returned.
+// A pending (not yet approved) version is never returned. A user may call 20 times a day; items are handled in
+// install_id order (inside the database function) and results come back in that order.
 import { ApiError, authenticate, isUuid, rpc, serve } from "../_shared/http.ts";
 
 const MAX_ITEMS = 100;

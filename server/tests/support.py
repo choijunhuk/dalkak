@@ -3,8 +3,10 @@
 The tests talk to the local Supabase stack over HTTP: `supabase start` and `supabase functions serve` must be running
 (see server/README.md). Keys come from `supabase status -o env`; nothing is hard-coded and nothing leaves the machine.
 """
+import http.client
 import json
 import os
+import random
 import re
 import subprocess
 import time
@@ -57,10 +59,44 @@ def request(method, url, token=None, body=None, apikey=None, headers=None):
         return status, text
 
 
-def fn(name, session, body, headers=None):
-    """Calls a market function as the signed-in session (None = with the anon key only)."""
+# The functions read the client address from `cf-connecting-ip` (CLIENT_IP_HEADER, see functions/.env.example). Each
+# test run picks its own /24, so the per-address daily limits do not carry over from earlier runs.
+TEST_IP = "198.51.%d.%d" % (random.randint(0, 255), random.randint(1, 254))
+
+
+def fn(name, session, body, headers=None, ip=TEST_IP):
+    """Calls a market function as the signed-in session (None = with the anon key only).
+    `ip` goes in the client-address header; `ip=None` sends no address at all."""
     token = session["access_token"] if session else None
-    return request("POST", env()["FUNCTIONS_URL"] + "/" + name, token=token, body=body, headers=headers)
+    merged = dict(headers or {})
+    if ip:
+        merged["cf-connecting-ip"] = ip
+    return request("POST", env()["FUNCTIONS_URL"] + "/" + name, token=token, body=body, headers=merged)
+
+
+def post_chunked(name, session, size, piece=65536):
+    """POSTs a JSON object of about `size` bytes to a function with chunked transfer encoding (no content-length)."""
+    url = urllib.parse.urlparse(env()["FUNCTIONS_URL"] + "/" + name)
+
+    def chunks():
+        yield b'{"x":"'
+        left = size
+        while left > 0:
+            n = min(piece, left)
+            yield b"a" * n
+            left -= n
+        yield b'"}'
+
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+    try:
+        conn.request("POST", url.path, body=chunks(), encode_chunked=True, headers={
+            "apikey": env()["ANON_KEY"], "authorization": "Bearer " + session["access_token"],
+            "content-type": "application/json", "cf-connecting-ip": TEST_IP})
+        response = conn.getresponse()
+        raw = response.read().decode("utf-8")
+        return response.status, json.loads(raw) if raw else None
+    finally:
+        conn.close()
 
 
 def rest(path, session=None, method="GET", body=None, headers=None):

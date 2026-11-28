@@ -12,15 +12,12 @@ Deno.serve(serve(async (req, body) => {
   if (!DEVICE_HASH.test(deviceHash)) throw new ApiError(400, "BAD_REQUEST");
 
   const ip = await ipPrefixHash(req);
-  const keys = [`install:min:${caller.id}`, `install:day:${caller.id}`];
-  const limits = [10, 50];
-  const windows = ["1 minute", "24 hours"];
-  if (ip) {
-    keys.push(`install:ip:${ip}`);
-    limits.push(300);
-    windows.push("24 hours");
-  }
-  await rateLimit(keys, limits, windows);
+  // No readable client address: every such call shares the key `unknown`, so the limit still applies.
+  await rateLimit(
+    [`install:min:${caller.id}`, `install:day:${caller.id}`, `install:ip:${ip ?? "unknown"}`],
+    [10, 50, 300],
+    ["1 minute", "24 hours", "24 hours"],
+  );
 
   return await rpc("market_install", {
     p_user: caller.id,

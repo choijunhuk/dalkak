@@ -12,13 +12,15 @@ create table public.profiles (
 
 create table public.macros (
     id uuid primary key default gen_random_uuid(),
-    owner uuid not null references public.profiles (id) on delete cascade,
+    -- Account deletion never deletes a macro row (a block must survive it): the owner becomes null and the macro
+    -- is `withdrawn` (see public.market_withdraw_account). The slug stays taken.
+    owner uuid references public.profiles (id) on delete set null,
     slug text not null unique check (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$' and char_length(slug) <= 64),
     title text not null check (char_length(title) between 1 and 100),
     summary text not null default '' check (char_length(summary) <= 500),
     published_version text,
     pending_version text,
-    status text not null default 'pending_review' check (status in ('published', 'pending_review', 'hidden', 'blocked')),
+    status text not null default 'pending_review' check (status in ('published', 'pending_review', 'hidden', 'blocked', 'withdrawn')),
     block_reason text check (char_length(block_reason) <= 500),
     forked_from uuid references public.macros (id) on delete set null,
     variant text not null default 'any' check (variant in ('any', 'full')),
@@ -27,7 +29,7 @@ create table public.macros (
     updated_at timestamptz not null default now()
 );
 create index macros_browse_idx on public.macros (retained_installs desc, created_at desc)
-    where published_version is not null and status not in ('hidden', 'blocked');
+    where published_version is not null and status not in ('hidden', 'blocked', 'withdrawn');
 create index macros_owner_idx on public.macros (owner);
 
 create table public.macro_versions (
@@ -93,8 +95,14 @@ revoke all on public.profiles, public.macros, public.macro_versions, public.inst
 grant all on public.profiles, public.macros, public.macro_versions, public.installs, public.reports, public.rate_events
     to service_role;
 grant select (id, handle, created_at) on public.profiles to anon, authenticated;
-grant select on public.macros, public.macro_versions to anon, authenticated;
+-- Browsing reads only these macro columns: `owner` and `pending_version` (an unapproved version number) stay private.
+-- Owners read their own full rows through public.my_macros() (next migration).
+grant select (id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from)
+    on public.macros to anon, authenticated;
+grant select on public.macro_versions to anon, authenticated;
 grant select on public.installs, public.reports to authenticated;
+-- Identity sequences get default grants to the client roles; nothing there is for them.
+revoke all on all sequences in schema public from public, anon, authenticated;
 
 -- True for the signed-in user when profiles.is_admin is set. Policies call it as the invoker, hence security definer.
 create function public.is_admin() returns boolean
@@ -109,22 +117,31 @@ create policy profiles_read on public.profiles for select to anon, authenticated
 
 -- Public: has a published version and is not hidden or blocked. Otherwise only the owner and admins.
 create policy macros_read on public.macros for select to anon, authenticated using (
-    (published_version is not null and status not in ('hidden', 'blocked'))
+    (published_version is not null and status not in ('hidden', 'blocked', 'withdrawn'))
     or owner = (select auth.uid())
     or (select public.is_admin())
 );
 
--- A version is public only while it is the macro's published_version of a public macro.
-create policy macro_versions_read on public.macro_versions for select to anon, authenticated using (
-    exists (
+-- A version is public only while it is the macro's published_version of a public macro; the owner and admins see all.
+-- A function, because clients may not read `macros.owner` (a policy subquery runs with the caller's privileges).
+create function public.version_visible(p_macro uuid, p_version text) returns boolean
+    language sql stable security definer set search_path = public, pg_temp
+as $$
+    select exists (
         select 1 from public.macros m
-        where m.id = macro_versions.macro_id
+        where m.id = p_macro
           and (
-              (m.published_version = macro_versions.version and m.status not in ('hidden', 'blocked'))
-              or m.owner = (select auth.uid())
-              or (select public.is_admin())
+              (m.published_version = p_version and m.status not in ('hidden', 'blocked', 'withdrawn'))
+              or m.owner = auth.uid()
+              or public.is_admin()
           )
     )
+$$;
+revoke all on function public.version_visible(uuid, text) from public, anon, authenticated;
+grant execute on function public.version_visible(uuid, text) to anon, authenticated, service_role;
+
+create policy macro_versions_read on public.macro_versions for select to anon, authenticated using (
+    public.version_visible(macro_id, version)
 );
 
 create policy installs_read on public.installs for select to authenticated using (user_id = (select auth.uid()));

@@ -19,7 +19,7 @@ cd server
 supabase start                       # 데이터베이스, 인증, API, 메일함(mailpit :54324). 끝에 키가 나온다
 supabase functions serve             # 다른 터미널에서. 함수 5개를 http://127.0.0.1:54321/functions/v1/ 에 띄운다
 
-supabase test db                     # pgTAP (6개 파일)
+supabase test db                     # pgTAP (7개 파일)
 cd tests && python3 -m unittest discover -v    # 함수 테스트: 골든 50건 + 흐름 + 레지스트리 복사본 확인
 
 supabase stop --no-backup            # 끝낼 때 (로컬 데이터를 버린다)
@@ -44,10 +44,10 @@ server/scripts/sync-market-data.sh   # Gradle로 :engine:exportMarketData를 돌
 모든 함수는 `POST`, JSON 본문, `Authorization: Bearer <사용자 토큰>`(익명 로그인 토큰 포함). 실패는 `{"error": "<고정 코드>"}`뿐이다(내부 메시지 없음).
 
 - `publish` `{slug, version, yaml, title?, summary?, changelog?, forked_from?, dry_run?}`: 이메일 연결 계정만, 시간당 10회. `dry_run`은 쓰지 않고 `{facts, issues}`만 돌려주며 시간당 300회. 검사에 걸리면 422 `CHECK_FAILED`와 `issues`.
-- `install` `{macro_id, version, device_hash}`: 익명 가능. 분당 10·하루 50회(계정), 하루 300회(IP 접두). 공개된 현재 버전만.
-- `heartbeat` `{installs: [{install_id, enabled, runs, removed}]}`: 설치당 하루 2회. 각 설치의 `published_version`, `macro_status`, 차단이면 `block_reason`을 돌려준다. 검수 대기 버전은 나오지 않는다. 모두 한도에 걸리면 429.
+- `install` `{macro_id, version, device_hash}`: 익명 가능. 분당 10·하루 50회(계정), 하루 300회(IP 접두). 공개된 현재 버전만. 클라이언트 주소는 함수 환경 변수 `CLIENT_IP_HEADER`(기본 `cf-connecting-ip`)가 가리키는 헤더 하나만 읽는다. `x-forwarded-for`는 읽지 않는다. 헤더가 없거나 읽을 수 없으면 공용 키 `unknown`으로 같은 하루 300회를 센다.
+- `heartbeat` `{installs: [{install_id, enabled, runs, removed}]}`: 설치당 하루 2회(없는 설치 id도 같은 한도), 사용자당 하루 20회 호출. 항목은 `install_id` 순으로 처리되고 결과도 그 순서다. 각 설치의 `published_version`, `macro_status`(`published`·`pending_review`·`hidden`·`blocked`·`withdrawn`), 차단이면 `block_reason`을 돌려준다. 검수 대기 버전은 나오지 않는다. 모두 한도에 걸리면 429. `enabled_days`는 설치 후 7일 안의 켜진 날만 센다.
 - `report` `{macro_id, reason}`: 이메일 연결 계정이고 그 매크로를 설치한 적이 있어야 한다. 5건이면 `hidden`.
-- `delete_account` `{}`: 계정과 올린 매크로를 지운다. 설치 기록은 `user_id`만 비워진다.
+- `delete_account` `{}`: 계정을 지운다. 올린 매크로 행은 지우지 않는다(차단이 사라지면 안 되므로). `blocked`·`hidden`이 아닌 매크로는 `withdrawn`이 되어 둘러보기·설치·새 버전이 막히고 버전 행(올린 내용)이 지워진다. slug는 계속 점유된다. `blocked`·`hidden` 매크로의 버전 행은 증거로 남는다. 설치 기록은 남고, 호출자의 설치에서 `ip_prefix_hash`·`account_created_at`이 비워지며 `user_id`는 null이 된다(`device_hash`는 집계용으로 남는다).
 - 관리자 승인: `select approve_version('<macro id>', '<version>');` (`profiles.is_admin` 계정, 서비스 역할, 또는 Studio SQL 편집기 같은 직접 연결).
 
 둘러보기는 PostgREST를 그대로 쓴다(anon 키 또는 익명 로그인 토큰):
@@ -58,6 +58,8 @@ GET /rest/v1/macros?select=id,slug,title,summary,published_version,variant,retai
                     &or=(title.ilike.*검색어*,summary.ilike.*검색어*)  # 검색어는 URL 인코딩, 와일드카드 *와 쉼표·괄호는 앱이 걸러서 보낸다
 GET /rest/v1/macro_versions?macro_id=eq.<id>&version=eq.<published_version>&select=yaml,yaml_sha256,facts,min_app_version
 ```
+
+`macros`는 열 단위로만 읽힌다(`id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from`). `select=*`, `owner`, `pending_version`, `block_reason`은 거부된다. 목록 쿼리에 `yaml`을 넣지 않는다(응답 크기). API `max_rows`는 100이다. 소유자가 자기 매크로(대기 버전 포함)를 보려면 `POST /rest/v1/rpc/my_macros`(로그인한 사용자만, 자기 행만).
 
 ## 호스팅 배포 전 체크리스트 (M4a-4)
 
@@ -75,3 +77,4 @@ GET /rest/v1/macro_versions?macro_id=eq.<id>&version=eq.<published_version>&sele
 10. **pg_cron**: `..03` 마이그레이션이 확장을 켜고 일정 두 개를 만든다. 호스팅에서는 Integrations > Cron에서 `market-retained-installs`, `market-cleanup-anonymous`가 보이고 실행 기록이 쌓이는지 확인한다. 무료 플랜 가능 여부는 이 확인으로 정한다.
 11. **관리자**: 본인 계정으로 한 번 올리거나 로그인한 뒤 `update public.profiles set is_admin = true where id = '<본인 uid>';`.
 12. **플랜**: 실사용자 전에 Pro로(무료는 7일 활동이 없으면 정지, 백업 없음).
+13. **클라이언트 IP 헤더**: 호스팅 Edge Function에서 실제로 어떤 헤더에 클라이언트 주소가 오는지 M4a-4에서 확인하고 `supabase secrets set CLIENT_IP_HEADER=<헤더 이름>`을 맞춘다(기본 `cf-connecting-ip`). 틀리면 모든 호출이 `unknown` 키 하나로 묶여 하루 300회 설치 한도를 함께 쓴다.

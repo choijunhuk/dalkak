@@ -17,15 +17,37 @@ export function json(status: number, body: unknown): Response {
 
 type Body = Record<string, unknown>;
 
+/** Reads the body stream and stops with 413 as soon as it passes the limit. `content-length` is not trusted. */
+async function readBounded(req: Request): Promise<string> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      reader.cancel().catch(() => {}); // not awaited: it can wait for the sender
+      throw new ApiError(413, "BODY_TOO_LARGE");
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 /** One entry point per function: POST only, bounded JSON object body, fixed error responses. */
 export function serve(run: (req: Request, body: Body) => Promise<unknown>): (req: Request) => Promise<Response> {
   return async (req) => {
     try {
       if (req.method !== "POST") throw new ApiError(405, "METHOD_NOT_ALLOWED");
-      const declared = Number(req.headers.get("content-length") ?? "0");
-      if (declared > MAX_BODY_BYTES) throw new ApiError(413, "BODY_TOO_LARGE");
-      const text = await req.text();
-      if (text.length > MAX_BODY_BYTES) throw new ApiError(413, "BODY_TOO_LARGE");
+      const text = await readBounded(req);
       let body: unknown;
       try {
         body = JSON.parse(text === "" ? "{}" : text);
@@ -127,6 +149,8 @@ const DB_ERRORS: Record<string, number> = {
   NOT_FOUND: 404,
   FORBIDDEN: 403,
   MACRO_BLOCKED: 403,
+  MACRO_WITHDRAWN: 403,
+  RATE_LIMITED: 429,
   REPORT_NOT_ALLOWED: 403,
   NOT_INSTALLABLE: 409,
   VERSION_NOT_CURRENT: 409,
@@ -145,10 +169,13 @@ export async function rpc(name: string, args: Record<string, unknown>): Promise<
     headers: { apikey: key, authorization: `Bearer ${key}`, "content-type": "application/json" },
     body: JSON.stringify(args),
   });
-  if (response.ok) return await response.json();
+  if (response.ok) {
+    const text = await response.text(); // a function returning void answers with an empty body
+    return text === "" ? null : JSON.parse(text);
+  }
   const failure = await response.json().catch(() => null) as { message?: unknown; code?: unknown } | null;
   const message = typeof failure?.message === "string" ? failure.message : "";
-  if (message in DB_ERRORS) throw new ApiError(DB_ERRORS[message], message);
+  if (Object.hasOwn(DB_ERRORS, message)) throw new ApiError(DB_ERRORS[message], message);
   if (failure?.code === "23505") throw new ApiError(409, "CONFLICT");
   throw new Error("database call failed");
 }
@@ -161,6 +188,9 @@ export async function rateLimit(keys: string[], limits: number[], windows: strin
 
 // ---------------------------------------------------------------------------------------------------
 // Client IP prefix, hashed with a secret salt (IPv4 /24, IPv6 /48). Returns null when no address is present.
+// Only the one header named by the function env `CLIENT_IP_HEADER` (default `cf-connecting-ip`) is read: the proxy in
+// front sets it. `x-forwarded-for` is never used (its left value is whatever the client sent). Callers must not skip
+// their limit on null: they count it under a shared `unknown` key.
 
 function prefixOf(address: string): string | null {
   const ip = address.trim();
@@ -177,7 +207,7 @@ function prefixOf(address: string): string | null {
 }
 
 export async function ipPrefixHash(req: Request): Promise<string | null> {
-  const raw = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-forwarded-for")?.split(",")[0] ?? req.headers.get("x-real-ip");
+  const raw = req.headers.get(Deno.env.get("CLIENT_IP_HEADER") || "cf-connecting-ip");
   if (!raw) return null;
   const prefix = prefixOf(raw);
   if (!prefix) return null;

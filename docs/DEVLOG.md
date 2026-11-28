@@ -954,3 +954,23 @@ M1 리뷰 후 6·7절에 반영할 규칙
 **테스트.** `supabase test db`: pgTAP 6개 파일 124건(RLS·권한, 불변 트리거와 연쇄 삭제, 신고 자격과 5건 숨김, 유지 설치 경계, 익명 정리, `approve_version` 권한). `server/tests`: Python 26건(골든 50건 일치를 직렬화한 JSON 글자까지 비교, 레지스트리 복사본 최신성 3건, 흐름 21건). 구현을 일부러 되돌려 확인한 것: 신고 임계 5→6, 유지 설치 `enabled_days >= 5`→`>= 4`, 불변 트리거에서 `update` 제거, `approve_version`의 관리자 검사 제거, 클라이언트에 `macros` 쓰기 권한 부여(pgTAP 각각 해당 테스트가 실패), `isPrivate`에서 `10/8` 제거(골든 실패), `Host` 헤더 비교를 `hostx`로(골든과 흐름 실패), 익명 계정 거부 해제(흐름 실패), `registry.json`의 `contentHash` 변경(복사본 테스트 실패). 모두 원복했고 원복 뒤 전부 통과를 다시 확인했다. 하지 못한 것: 호출 한도 수치를 바꾸는 되돌리기, IPv6 접두 해시 경로의 단위 확인(헤더에 IPv6가 오는 요청을 만들지 못함), 동시 호출 경쟁(어드바이저리 락은 코드로만 확인).
 
 **남은 것·알려진 한계.** 서버 이식을 로컬에서 Deno 없이(`deno test` 없이) `supabase functions serve` 안에서만 검증했다(Deno가 이 컴퓨터에 없다). 타입 검사는 하지 않았다. `publish`는 제목·요약을 요청 본문에서 받고(없으면 YAML `name`), 자동 게시 버전에서만 갱신한다. 둘러보기의 검색은 PostgREST 필터를 그대로 쓰며 값 이스케이프는 앱(M4a-2) 몫이다.
+
+### 리뷰 1회차 반영 (2026-11-28)
+
+민감 경로(`server/**`) 리뷰 1회차 지적 9건을 고쳤다. 마이그레이션은 아직 어디에도 배포하지 않아 기존 파일을 고쳤다(`supabase db reset`으로 다시 적용).
+
+1. **계정 삭제로 차단이 사라지던 문제(차단).** `macros.owner`를 `on delete set null`로 바꿨다. `delete_account`는 먼저 DB 함수 `market_withdraw_account`를 부른다: 호출자 설치의 `ip_prefix_hash`·`account_created_at`을 비우고(`device_hash`는 집계용으로 남김), `blocked`·`hidden`이 아닌 매크로를 새 상태 `withdrawn`으로 바꾸고 그 버전 행을 지운다(`blocked`·`hidden`의 버전은 증거로 남김). 버전 삭제는 불변 트리거를 이 함수 안에서만 통과한다(트랜잭션 로컬 설정 `dalkak.allow_version_delete`, 끝나면 `off`). `withdrawn`은 둘러보기·설치·새 버전·승인이 모두 막히고 slug는 점유된다. 동기화는 `macro_status = withdrawn`을 돌려준다. 같은 변경으로 `m.owner <> p_user`류 비교를 `is distinct from`으로 바꿨다(owner가 null인 행에서 `null <> x`가 거짓이 되어 검사가 풀리는 것을 막음. `can_report`, `market_publish`). 유지 설치 계산도 owner가 null이면 설치자 제외 조건을 적용하지 않는다. **앱 동작(M4a-3 이후)**: `blocked`는 끄고 알림, `withdrawn`은 계속 실행하며 "작성자가 내림, 업데이트 없음" 표시, `not_found`는 끄고 알림(fail-closed). 설계서 5·6절에 반영했다.
+2. **둘러보기가 `pending_version`·`owner`를 노출.** `anon`·`authenticated`의 `macros` 읽기를 열 단위 `grant select`로 좁혔다(`id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from`). 소유자는 `my_macros()`(`SECURITY DEFINER`, `authenticated`만, `auth.uid()`의 행만)로 전체 행을 읽는다. 열 권한을 좁히자 `macro_versions` 정책의 `macros` 하위 조회가 `owner` 열을 못 읽어 실패해서, 그 조건을 `version_visible()`(`SECURITY DEFINER`) 함수로 옮겼다.
+3. **클라이언트 IP.** `ipPrefixHash`는 환경 변수 `CLIENT_IP_HEADER`(기본 `cf-connecting-ip`)가 가리키는 헤더 하나만 읽는다. `x-forwarded-for`·`x-real-ip`는 읽지 않는다. 읽을 수 없으면 한도를 건너뛰지 않고 공용 키 `install:ip:unknown`으로 같은 하루 300회를 센다(저장하는 `ip_prefix_hash`는 null). 호스팅의 실제 헤더 확인은 README 체크리스트 13번(M4a-4). 로컬 테스트는 `cf-connecting-ip`를 직접 보낸다(실행마다 다른 /24).
+4. **`approve_version` 실패 시 열림.** `coalesce(auth.role(), '') in ('', 'service_role')`에서 빈 문자열을 뺐다. 직접 연결은 `session_user in ('postgres', 'supabase_admin')` **그리고 `current_setting('role') = 'none'`**으로 판정한다(지시는 앞쪽 조건만이었다. pgTAP처럼 `set local role authenticated`로 바꿔도 `session_user`는 그대로 `postgres`라서 역할 조건을 함께 봐야 클레임 없는 `authenticated`가 거부된다. 운영에서 PostgREST는 `authenticator`로 접속해 `SET ROLE`을 하므로 둘 다 막힌다).
+5. **본문 크기.** `req.body` 스트림을 읽으며 바이트를 세다가 400,000바이트를 넘으면 즉시 413. `content-length`는 보지 않는다. 취소는 기다리지 않는다(보내는 쪽을 기다리다 멈추는 것을 로컬에서 확인해 `await`를 뺐다).
+6. **비ASCII 호스트.** 허용 목록(한글 음절, 히라가나·가타카나, CJK, Latin-1 글자(×·÷ 제외), Latin 확장-A) 밖의 글자가 하나라도 있으면 null(동적 주소). `ȡ`·`🦄`는 이제 동적이다. 서버가 엔진보다 엄격해질 수 있다(예: 키릴 문자 도메인은 서버가 동적 주소로 보고 `high`로 검수에 보낸다). 엔진은 그 호스트를 받아들일 수 있으나 서버가 더 엄격한 쪽이라 안전하다. 골든 말뭉치는 바꾸지 않았다.
+7. **별칭 펼침 크기.** 키·문자열의 바이트를 별칭이 가리킬 때마다 다시 세어 256 KiB(262,144바이트)를 넘으면 `TOO_LARGE`. 별칭이 없는 문서는 이 합이 원문 크기 이하라서 영향이 없다. 노드·구조 문자는 세지 않으므로 엔진의 `writeForShare` 크기보다 약간 느슨할 수 있다(원문 버퍼 한도와 4배 예산이 다른 쪽을 막는다).
+8. **유지 설치 정의.** `enabled_days`는 `now() < installed_at + 7일`일 때만 늘린다. `last_enabled_at`은 그 뒤에도 갱신한다("7일째 이후에도 켜짐 보고").
+9. **작은 것들.** 시퀀스에서 `anon`·`authenticated` 권한을 회수했다(`revoke ... on all sequences in schema public`). heartbeat는 항목을 `install_id` 순으로 처리하고(DB 함수 안에서 정렬), 없는 설치 id도 (사용자, id)별 하루 2회 한도를 쓰며, 사용자당 하루 20회 호출 상한(`RATE_LIMITED`, 429)을 둔다. `message in DB_ERRORS`는 `Object.hasOwn`으로. `config.toml` API `max_rows`를 100으로. README 목록 쿼리에 `yaml` 없음을 확인했다. 함수가 값 없이 끝나면(void) 응답 본문이 비어 `rpc()`가 JSON 파싱에서 죽던 문제도 같이 고쳤다.
+
+**테스트.** pgTAP 7개 파일 161건(새 파일 `70_heartbeat.test.sql`). `server/tests` Python 33건(골든 50건 일치, 레지스트리 복사본 3건, 흐름 28건). 되돌려서 새 테스트가 실패하는지 확인한 것: 계정 삭제(owner를 cascade로 되돌리고 `market_withdraw_account` 호출 제거: pgTAP 20번 2건, Python 삭제 3건 실패), 클라이언트 IP(구 헤더 읽기와 `if (ip)` 건너뛰기로 되돌림: `unknown` 테스트 실패), `approve_version`(빈 문자열 허용으로 되돌림: pgTAP 60번 클레임 없는 `authenticated` 테스트 실패). 모두 원복했고 원복 뒤 전부 통과를 다시 확인했다.
+
+**설계서에서 바뀐 것.** 5절 `macros` 행(owner·status·읽기 열), 불변 트리거 예외, 6절 계정 삭제 문단.
+
+**후속 과제.** 호스팅의 클라이언트 IP 헤더 확인(M4a-4). 별칭 펼침 크기는 구조 문자를 세지 않는 근사다. 서버가 `withdrawn`에서 `published_version`을 그대로 돌려주므로 앱은 `macro_status`로 업데이트 표시를 막아야 한다(M4a-3).

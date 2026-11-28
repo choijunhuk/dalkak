@@ -2,19 +2,24 @@
 -- writes, admin approval, retained-install count, anonymous cleanup (market design sections 5 to 7).
 --
 -- Every function below is `security definer` and is callable by the service role only, except
--- `approve_version` (admin: signed-in admin, or a direct database session such as Studio's SQL editor).
+-- `approve_version` (admin: signed-in admin, or a direct database session such as Studio's SQL editor) and
+-- `my_macros` (a signed-in user reads their own macros).
 -- Errors are raised as a fixed upper-case code (`raise exception 'CODE'`); the server functions map them to
 -- fixed HTTP responses and never show database text to the client.
 
 -- ---------------------------------------------------------------------------------------------------
 -- macro_versions are immutable. The one allowed change is `review` going from pending to approved/rejected
 -- (that is what approval is); every other column must stay as it was. Rows may go away only when their macro
--- is already gone (account deletion cascades).
+-- is already gone, or while public.market_withdraw_account runs (it sets the transaction-local setting
+-- `dalkak.allow_version_delete` for its own delete and nowhere else).
 create function public.macro_versions_immutable() returns trigger
     language plpgsql set search_path = public, pg_temp
 as $$
 begin
     if tg_op = 'DELETE' then
+        if current_setting('dalkak.allow_version_delete', true) = 'on' then
+            return old;
+        end if;
         if exists (select 1 from public.macros m where m.id = old.macro_id) then
             raise exception 'IMMUTABLE_VERSION';
         end if;
@@ -42,7 +47,7 @@ create function public.can_report(p_macro uuid, p_user uuid) returns boolean
     language sql stable security definer set search_path = public, pg_temp
 as $$
     select exists (select 1 from public.installs i where i.macro_id = p_macro and i.user_id = p_user)
-       and exists (select 1 from public.macros m where m.id = p_macro and m.owner <> p_user)
+       and exists (select 1 from public.macros m where m.id = p_macro and m.owner is distinct from p_user)
        and exists (
            select 1 from auth.users u
            where u.id = p_user and not coalesce(u.is_anonymous, false)
@@ -140,8 +145,9 @@ begin
                 p_forked_from, p_facts ->> 'variant')
         returning * into m;
     else
-        if m.owner <> p_owner then raise exception 'FORBIDDEN'; end if;
+        if m.owner is distinct from p_owner then raise exception 'FORBIDDEN'; end if;
         if m.status = 'blocked' then raise exception 'MACRO_BLOCKED'; end if;
+        if m.status = 'withdrawn' then raise exception 'MACRO_WITHDRAWN'; end if;
         if p_forked_from is not null and p_forked_from is distinct from m.forked_from then
             raise exception 'FORKED_FROM_IMMUTABLE';
         end if;
@@ -221,15 +227,21 @@ declare
     is_removed boolean;
     run_delta bigint;
 begin
-    for item in select * from jsonb_array_elements(p_items) loop
+    -- At most 20 calls per user per day.
+    if not public.rate_check(array['heartbeat_calls:' || p_user::text], array[20], array['24 hours'::interval]) then
+        raise exception 'RATE_LIMITED';
+    end if;
+    -- Items go in install_id order, so two calls that share installs lock rows in the same order (no deadlock).
+    for item in select e from jsonb_array_elements(p_items) as e order by e ->> 'install_id' loop
+        -- Every item uses call budget, an unknown install id too (two per id per day).
+        if not public.rate_check(array['heartbeat:' || p_user::text || ':' || (item ->> 'install_id')], array[2], array['24 hours'::interval]) then
+            results := results || jsonb_build_object('install_id', item ->> 'install_id', 'result', 'rate_limited');
+            continue;
+        end if;
         select i.* into row_install from public.installs i
          where i.id = (item ->> 'install_id')::uuid and i.user_id = p_user for update;
         if not found then
             results := results || jsonb_build_object('install_id', item ->> 'install_id', 'result', 'not_found');
-            continue;
-        end if;
-        if not public.rate_check(array['heartbeat:' || row_install.id::text], array[2], array['24 hours'::interval]) then
-            results := results || jsonb_build_object('install_id', row_install.id, 'result', 'rate_limited');
             continue;
         end if;
         is_removed := coalesce((item ->> 'removed')::boolean, false);
@@ -238,8 +250,10 @@ begin
         update public.installs i
            set run_count = i.run_count + run_delta,
                removed_at = case when is_removed then coalesce(i.removed_at, now()) else i.removed_at end,
+               -- Only days inside the first 7 days after install count (design section 7).
                enabled_days = i.enabled_days + case
-                   when is_enabled and (i.last_enabled_at is null
+                   when is_enabled and now() < i.installed_at + interval '7 days'
+                        and (i.last_enabled_at is null
                         or (i.last_enabled_at at time zone 'UTC')::date < (now() at time zone 'UTC')::date) then 1
                    else 0 end,
                last_enabled_at = case when is_enabled then now() else i.last_enabled_at end
@@ -281,12 +295,17 @@ declare
     m public.macros;
     v public.macro_versions;
 begin
-    if not (public.is_admin() or coalesce(auth.role(), '') in ('', 'service_role')) then
+    -- A missing JWT claim is NOT a direct session: the role must be unset too. `session_user` is the login role
+    -- (PostgREST logs in as `authenticator`); `role` is what SET ROLE chose ('none' when nobody did).
+    if not (public.is_admin()
+            or coalesce(auth.role(), '') = 'service_role'
+            or (session_user in ('postgres', 'supabase_admin') and current_setting('role') = 'none')) then
         raise exception 'FORBIDDEN';
     end if;
     select * into m from public.macros where id = p_macro_id for update;
     if not found then raise exception 'NOT_FOUND'; end if;
     if m.status = 'blocked' then raise exception 'MACRO_BLOCKED'; end if;
+    if m.status = 'withdrawn' then raise exception 'MACRO_WITHDRAWN'; end if;
     select * into v from public.macro_versions where macro_id = p_macro_id and version = p_version;
     if not found then raise exception 'NOT_FOUND'; end if;
     if v.review <> 'pending' then raise exception 'NOT_PENDING'; end if;
@@ -322,7 +341,7 @@ begin
                    where i.installed_at <= p_now - interval '7 days'
                      and i.enabled_days >= 5
                      and i.last_enabled_at >= i.installed_at + interval '7 days'
-                     and i.user_id is distinct from m.owner
+                     and (m.owner is null or i.user_id is distinct from m.owner)
                ) as n
           from public.macros m left join public.installs i on i.macro_id = m.id
          group by m.id
@@ -338,6 +357,38 @@ end
 $$;
 revoke all on function public.recompute_retained_installs(timestamptz) from public, anon, authenticated;
 grant execute on function public.recompute_retained_installs(timestamptz) to service_role;
+
+-- ---------------------------------------------------------------------------------------------------
+-- Account deletion, database part (design section 6). Called before the auth user is deleted. Macro rows stay,
+-- so a block survives and the slug stays taken: anything not blocked or hidden becomes `withdrawn` (no browse,
+-- no install, no new version) and loses its version rows (the author's content). Blocked and hidden macros keep
+-- their versions as evidence. Install rows stay; the caller's own are stripped of the IP hash and account age
+-- (device_hash stays: the retained-install count needs it). installs.user_id becomes null with the auth user.
+create function public.market_withdraw_account(p_user uuid) returns void
+    language plpgsql security definer set search_path = public, pg_temp
+as $$
+begin
+    update public.installs set ip_prefix_hash = null, account_created_at = null where user_id = p_user;
+    update public.macros
+       set status = 'withdrawn', pending_version = null, updated_at = now()
+     where owner = p_user and status not in ('blocked', 'hidden', 'withdrawn');
+    perform set_config('dalkak.allow_version_delete', 'on', true);
+    delete from public.macro_versions v using public.macros m
+     where v.macro_id = m.id and m.owner = p_user and m.status = 'withdrawn';
+    perform set_config('dalkak.allow_version_delete', 'off', true);
+end
+$$;
+revoke all on function public.market_withdraw_account(uuid) from public, anon, authenticated;
+grant execute on function public.market_withdraw_account(uuid) to service_role;
+
+-- The owner's own macros with every column, pending version included (browsing never shows those).
+create function public.my_macros() returns setof public.macros
+    language sql stable security definer set search_path = public, pg_temp
+as $$
+    select * from public.macros m where m.owner = auth.uid()
+$$;
+revoke all on function public.my_macros() from public, anon, authenticated;
+grant execute on function public.my_macros() to authenticated, service_role;
 
 -- Anonymous accounts nobody has touched for 30 days and that installed nothing are deleted (Supabase never does).
 -- Also drops call-count rows older than two days. Returns the number of deleted accounts.

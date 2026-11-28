@@ -7,7 +7,11 @@ const HEX_GROUP = /^[0-9a-f]{1,4}$/;
 const OCTET = /^(0|[1-9][0-9]{0,2})$/;
 // ß, final sigma, ZWNJ, ZWJ, and the ideographic full stops U+3002, U+FF0E, U+FF61.
 const AMBIGUOUS = new Set(["ß", "ς", "‌", "‍", "。", "．", "｡"]);
-const isDigits = (text: string) => /^[0-9]*$/.test(text);
+// Hangul syllables, hiragana and katakana, CJK ideographs, Latin-1 letters (no multiplication or division sign), Latin Extended-A.
+const ALLOWED_NON_ASCII: [number, number][] = [
+  [0xac00, 0xd7a3], [0x3041, 0x30ff], [0x4e00, 0x9fa5], [0xc0, 0xd6], [0xd8, 0xf6], [0xf8, 0xff], [0x100, 0x17f],
+];
+const isDigits =(text: string) => /^[0-9]*$/.test(text);
 
 function indexOfAny(text: string, chars: string, from = 0): number {
   for (let i = from; i < text.length; i++) if (chars.includes(text[i])) return i;
@@ -65,6 +69,12 @@ function toAscii(host: string): string | null {
   if (/^[\x00-\x7f]*$/.test(host)) return host;
   // Non-ASCII: only plain letters, digits, dots, hyphens and underscores around them; the runtime's UTS46 does the mapping.
   if (/[\x00-\x7f]/.test(host.replace(/[a-z0-9_.-]/g, ""))) return null;
+  // The engine's JVM table (Unicode 3.2) refuses letters this runtime accepts (`ȡ`, emoji). Only a conservative
+  // list of scripts is let through; anything else is "dynamic address". Stricter than the engine is the safe side.
+  for (const c of host) {
+    const cp = c.codePointAt(0)!;
+    if (cp > 0x7f && !ALLOWED_NON_ASCII.some(([from, to]) => cp >= from && cp <= to)) return null;
+  }
   try {
     const converted = new URL("http://" + host + "/").hostname.toLowerCase();
     if (converted === "") return null;

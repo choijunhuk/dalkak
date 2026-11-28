@@ -1,6 +1,6 @@
 -- approve_version: admins (and the service role, and a direct database session such as Studio) only.
 begin;
-select plan(17);
+select plan(19);
 
 insert into auth.users (id, aud, role, email, email_confirmed_at, is_anonymous) values
     ('00000000-0000-0000-0000-0000000000d1', 'authenticated', 'authenticated', 'admin-d@example.com', now(), false),
@@ -65,6 +65,13 @@ select is((select published_version from public.macros where id = '60000000-0000
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-0000000000ff","role":"authenticated"}', true);
 select throws_ok($$select public.approve_version('60000000-0000-0000-0000-000000000003', '1.1.0')$$, 'P0001', 'FORBIDDEN', 'an account without a profile is not an admin');
+-- A client role whose token carries no claims at all is not a direct session either (it used to pass).
+select set_config('request.jwt.claims', '', true);
+select throws_ok($$select public.approve_version('60000000-0000-0000-0000-000000000003', '1.1.0')$$, 'P0001', 'FORBIDDEN', 'a signed-in role with no JWT claims is refused');
+reset role;
+set local role anon;
+select set_config('request.jwt.claims', '', true);
+select throws_ok($$select public.approve_version('60000000-0000-0000-0000-000000000003', '1.1.0')$$, '42501', null, 'the anon role is refused outright');
 reset role;
 select is((select review from public.macro_versions where macro_id = '60000000-0000-0000-0000-000000000003' and version = '1.1.0'), 'pending', 'the blocked macro keeps its pending version');
 select is((select review from public.macro_versions where macro_id = '60000000-0000-0000-0000-000000000002' and version = '0.9.0'), 'pending', 'the skipped old version stays pending for the admin to reject');

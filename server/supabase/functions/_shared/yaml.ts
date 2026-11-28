@@ -69,7 +69,12 @@ export function readYaml(text: string): Val {
 
   let visited = 0;
   let budget = byteLength(text) * 4;
+  // Text bytes of every key and string, counted again for each alias that points at them. Without aliases this is
+  // at most the document's own size; the engine measures the expanded document (`writeForShare`) against 256 KiB.
+  let expanded = 0;
   const charge = (nodes: number, bytes = 0) => {
+    expanded += bytes;
+    if (expanded > MAX_BYTES) throw new Reject("TOO_LARGE");
     visited += nodes;
     budget -= nodes + bytes;
     if (visited > MAX_VISITED || budget < 0) throw new Reject("YAML_LIMIT");

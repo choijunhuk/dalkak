@@ -154,6 +154,40 @@ class PublishRules(unittest.TestCase):
         self.assertEqual(original, service("/macros?slug=eq.%s&select=forked_from" % slug)[1][0]["forked_from"])
 
 
+class ServerLimits(unittest.TestCase):
+    def dynamic(self, owner, host):
+        slug = unique_slug()
+        status, data = publish(owner, slug, "1.0.0", macro_yaml(slug, steps='  - url.open: {url: "http://%s/x"}' % host), dry_run=True)
+        self.assertEqual(200, status, data)
+        return bool(data["facts"]["dynamicUrls"])
+
+    def test_hosts_outside_the_non_ascii_allow_list_are_dynamic(self):
+        owner = linked_session()
+        # The engine (JVM IDN, Unicode 3.2) refuses these; the server must not read them as a fixed address.
+        for host in ("ȡ.example.com", "🦄.example.com", "кириллица.example.com", "a×b.example.com", "a÷b.example.com",
+                     "¿.example.com", "ƀ.example.com", "぀.example.com", "龦.example.com", "힤.example.com"):
+            with self.subTest(host=host):
+                self.assertTrue(self.dynamic(owner, host))
+        for host in ("bücher.de", "é.example.com", "ā.example.com", "한글.example.com", "ひらがな.example.com", "日本語.example.com"):
+            with self.subTest(host=host):
+                self.assertFalse(self.dynamic(owner, host))
+
+    def test_alias_expansion_counts_toward_the_size_limit(self):
+        owner = linked_session()
+        slug = unique_slug()
+        # 50 KB written once and aliased five times: about 100 KB of text, 300 KB once expanded (the engine's limit is 256 KiB).
+        text = "dalkak: 1\nid: %s\nname: x\nversion: 1.0.0\nvars:\n  a: {type: string, default: &big \"%s\"}\n" % (slug, "x" * 50000)
+        text += "".join("  b%d: {type: string, default: *big}\n" % i for i in range(5))
+        text += "".join("# padding padding padding padding padding padding\n" for _ in range(1000))
+        status, data = publish(owner, slug, "1.0.0", text)
+        self.assertEqual((422, "CHECK_FAILED"), (status, data["error"]))
+        self.assertEqual("TOO_LARGE", data["issues"][0]["code"])
+
+    def test_body_without_content_length_is_cut_at_the_limit(self):
+        status, data = support.post_chunked("install", anonymous_session(), 500_000)
+        self.assertEqual((413, "BODY_TOO_LARGE"), (status, data["error"]))
+
+
 class ReviewQueue(unittest.TestCase):
     def approve(self, session, macro_id, version):
         return rest("/rpc/approve_version", session, method="POST", body={"p_macro_id": macro_id, "p_version": version})
@@ -193,8 +227,8 @@ class ReviewQueue(unittest.TestCase):
         slug = unique_slug()
         data = publish_ok(owner, slug, steps=DYNAMIC_URL_STEP)
         self.assertEqual(("pending", "pending_review"), (data["review"], data["status"]))
-        self.assertEqual([], rest("/macros?slug=eq." + slug)[1])
-        self.assertEqual(1, len(rest("/macros?slug=eq." + slug, owner)[1]))
+        self.assertEqual([], rest("/macros?select=slug&slug=eq." + slug)[1])
+        self.assertEqual(1, len(rest("/macros?select=slug&slug=eq." + slug, owner)[1]))
         status, installed = install(anonymous_session(), data["macro_id"])
         self.assertEqual((409, "NOT_INSTALLABLE"), (status, installed["error"]))
         self.assertEqual(204, self.approve(admin, data["macro_id"], "1.0.0")[0])
@@ -256,6 +290,26 @@ class InstallAndSync(unittest.TestCase):
         status, data = install(heavy, macro_id)
         self.assertEqual((429, "RATE_LIMITED"), (status, data["error"]))
 
+    def test_calls_without_a_client_address_share_one_limit(self):
+        macro_id = publish_ok(linked_session(), unique_slug())["macro_id"]
+        body = {"macro_id": macro_id, "version": "1.0.0"}
+        unknown = "/rate_events?key=eq.install:ip:unknown"
+        service(unknown, method="DELETE")
+        try:
+            first = fn("install", anonymous_session(), dict(body, device_hash=device_hash()), ip=None)
+            self.assertEqual(200, first[0], first)
+            self.assertIsNone(service("/installs?id=eq.%s&select=ip_prefix_hash" % first[1]["install_id"])[1][0]["ip_prefix_hash"])
+            # 300 calls a day without an address: the 301st is refused, and a spoofed x-forwarded-for does not help.
+            status, _ = service("/rate_events", method="POST", body=[{"key": "install:ip:unknown"} for _ in range(299)])
+            self.assertEqual(201, status)
+            for headers in (None, {"x-forwarded-for": "9.9.9.9", "x-real-ip": "9.9.9.9"}):
+                status, data = fn("install", anonymous_session(), dict(body, device_hash=device_hash()), headers=headers, ip=None)
+                self.assertEqual((429, "RATE_LIMITED"), (status, data["error"]))
+            # A call that carries the address is counted under its own prefix.
+            self.assertEqual(200, install(anonymous_session(), macro_id)[0])
+        finally:
+            service(unknown, method="DELETE")
+
     def test_blocked_macro_is_reported_to_the_device_and_closed_to_the_author(self):
         owner, installer = linked_session(), anonymous_session()
         slug = unique_slug()
@@ -268,7 +322,7 @@ class InstallAndSync(unittest.TestCase):
         self.assertEqual(("ok", "blocked", "steals data"), (beat["results"][0]["result"], beat["results"][0]["macro_status"], beat["results"][0]["block_reason"]))
         status, data = publish(owner, slug, "1.1.0", macro_yaml(slug, "1.1.0"))
         self.assertEqual((403, "MACRO_BLOCKED"), (status, data["error"]))
-        self.assertEqual([], rest("/macros?slug=eq." + slug)[1])
+        self.assertEqual([], rest("/macros?select=slug&slug=eq." + slug)[1])
         status, data = install(anonymous_session(), macro_id)
         self.assertEqual((409, "NOT_INSTALLABLE"), (status, data["error"]))
 
@@ -288,19 +342,52 @@ class InstallAndSync(unittest.TestCase):
 class Accounts_Deletion(unittest.TestCase):
     def test_delete_account_keeps_install_rows_without_the_user(self):
         owner, installer = linked_session(), anonymous_session()
+        macro_id = publish_ok(owner, unique_slug())["macro_id"]
+        device = device_hash()
+        status, installed = fn("install", installer, {"macro_id": macro_id, "version": "1.0.0", "device_hash": device})
+        self.assertEqual(200, status, installed)
+        before = service("/installs?id=eq.%s&select=ip_prefix_hash,account_created_at" % installed["install_id"])[1][0]
+        self.assertTrue(before["ip_prefix_hash"] and before["account_created_at"])
+        status, data = fn("delete_account", installer, {})
+        self.assertEqual(200, status, data)
+        rows = service("/installs?id=eq.%s&select=user_id,macro_id,was_anonymous,device_hash,ip_prefix_hash,account_created_at" % installed["install_id"])[1]
+        self.assertEqual([{"user_id": None, "macro_id": macro_id, "was_anonymous": True, "device_hash": device,
+                           "ip_prefix_hash": None, "account_created_at": None}], rows)
+
+    def test_deleted_author_withdraws_the_macro_and_keeps_the_slug(self):
+        owner, installer, other = linked_session(), anonymous_session(), linked_session()
         slug = unique_slug()
         macro_id = publish_ok(owner, slug)["macro_id"]
         status, installed = install(installer, macro_id)
         self.assertEqual(200, status, installed)
-        status, data = fn("delete_account", installer, {})
-        self.assertEqual(200, status, data)
-        rows = service("/installs?id=eq.%s&select=user_id,macro_id,was_anonymous" % installed["install_id"])[1]
-        self.assertEqual([{"user_id": None, "macro_id": macro_id, "was_anonymous": True}], rows)
-        # The author's account takes the author's macros and versions with it (the immutability trigger allows that).
         status, data = fn("delete_account", owner, {})
         self.assertEqual(200, status, data)
-        self.assertEqual([], service("/macros?slug=eq." + slug)[1])
+        row = service("/macros?id=eq.%s&select=status,owner,pending_version" % macro_id)[1]
+        self.assertEqual([{"status": "withdrawn", "owner": None, "pending_version": None}], row)
         self.assertEqual([], service("/macro_versions?macro_id=eq." + macro_id)[1])
+        self.assertEqual(1, len(service("/installs?id=eq." + installed["install_id"])[1]))
+        # The device is told, and keeps running the macro.
+        status, beat = fn("heartbeat", installer, {"installs": [{"install_id": installed["install_id"], "enabled": True}]})
+        self.assertEqual(("ok", "withdrawn"), (beat["results"][0]["result"], beat["results"][0]["macro_status"]))
+        # Nobody can browse, install or take over the slug.
+        self.assertEqual([], rest("/macros?select=slug&slug=eq." + slug)[1])
+        status, data = install(anonymous_session(), macro_id)
+        self.assertEqual((409, "NOT_INSTALLABLE"), (status, data["error"]))
+        status, data = publish(other, slug, "1.1.0", macro_yaml(slug, "1.1.0"))
+        self.assertEqual((403, "FORBIDDEN"), (status, data["error"]))
+
+    def test_a_block_survives_the_authors_account_deletion(self):
+        owner, installer = linked_session(), anonymous_session()
+        macro_id = publish_ok(owner, unique_slug())["macro_id"]
+        status, installed = install(installer, macro_id)
+        self.assertEqual(200, status, installed)
+        service("/macros?id=eq." + macro_id, method="PATCH", body={"status": "blocked", "block_reason": "steals data"})
+        status, data = fn("delete_account", owner, {})
+        self.assertEqual(200, status, data)
+        self.assertEqual([{"status": "blocked", "owner": None}], service("/macros?id=eq.%s&select=status,owner" % macro_id)[1])
+        self.assertEqual(1, len(service("/macro_versions?macro_id=eq." + macro_id)[1]))  # evidence stays
+        status, beat = fn("heartbeat", installer, {"installs": [{"install_id": installed["install_id"], "enabled": True}]})
+        self.assertEqual(("ok", "blocked", "steals data"), (beat["results"][0]["result"], beat["results"][0]["macro_status"], beat["results"][0]["block_reason"]))
 
 
 class Browse(unittest.TestCase):
@@ -326,8 +413,30 @@ class Browse(unittest.TestCase):
         status, rows = rest("/macros?slug=eq.%s&select=slug,macro_versions(version,facts)" % slugs["full"])
         self.assertEqual("full", rows[0]["macro_versions"][0]["facts"]["variant"])
         # The owner still sees the hidden one; a visitor does not.
-        self.assertEqual(1, len(rest("/macros?slug=eq." + slugs["hidden"], owner)[1]))
-        self.assertEqual([], rest("/macros?slug=eq." + slugs["hidden"])[1])
+        self.assertEqual(1, len(rest("/macros?select=slug&slug=eq." + slugs["hidden"], owner)[1]))
+        self.assertEqual([], rest("/macros?select=slug&slug=eq." + slugs["hidden"])[1])
+
+    def test_browse_query_works_and_hides_pending_version_and_owner(self):
+        owner = linked_session()
+        slug = unique_slug()
+        macro_id = publish_ok(owner, slug)["macro_id"]
+        publish_ok(owner, slug, "1.1.0", steps=DYNAMIC_URL_STEP)  # waits for review: pending_version is set
+        # The README's browse query, for a visitor.
+        status, rows = rest("/macros?select=id,slug,title,summary,published_version,variant,retained_installs,macro_versions(version,facts)"
+                            "&order=retained_installs.desc&variant=eq.any&or=(title.ilike.*test*,summary.ilike.*test*)&slug=eq." + slug)
+        self.assertEqual(200, status, rows)
+        self.assertEqual([slug], [row["slug"] for row in rows])
+        for who in (None, owner):
+            for select in ("pending_version", "owner", "block_reason", "*"):
+                with self.subTest(select=select, who="owner" if who else "visitor"):
+                    self.assertIn(rest("/macros?select=%s&id=eq.%s" % (select, macro_id), who)[0], (401, 403))
+        # The owner reads the full rows through my_macros(); nobody else does.
+        status, mine = rest("/rpc/my_macros", owner, method="POST", body={})
+        self.assertEqual(200, status, mine)
+        row = [r for r in mine if r["slug"] == slug][0]
+        self.assertEqual(("1.0.0", "1.1.0", owner["user"]["id"]), (row["published_version"], row["pending_version"], row["owner"]))
+        self.assertEqual([], [r for r in rest("/rpc/my_macros", linked_session(), method="POST", body={})[1] if r["slug"] == slug])
+        self.assertIn(rest("/rpc/my_macros", None, method="POST", body={})[0], (401, 403))
 
     def test_clients_cannot_write_or_read_private_columns(self):
         owner = linked_session()

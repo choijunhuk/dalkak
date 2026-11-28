@@ -1,6 +1,6 @@
 -- Row level security and privileges: clients never write; they read only what the design lets them read.
 begin;
-select plan(54);
+select plan(65);
 
 -- Fixture (as the table owner): two accounts, a public macro, a pending-only macro and a hidden macro by u1,
 -- one install each, a report.
@@ -13,7 +13,8 @@ insert into public.macros (id, owner, slug, title, published_version, pending_ve
     ('10000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001', 'public-one', 'Public', '1.0.0', '1.1.0', 'published'),
     ('10000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001', 'pending-only', 'Pending', null, '1.0.0', 'pending_review'),
     ('10000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000001', 'hidden-one', 'Hidden', '1.0.0', null, 'hidden'),
-    ('10000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000001', 'blocked-one', 'Blocked', '1.0.0', null, 'blocked');
+    ('10000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000001', 'blocked-one', 'Blocked', '1.0.0', null, 'blocked'),
+    ('10000000-0000-0000-0000-000000000005', null, 'withdrawn-one', 'Withdrawn', '1.0.0', null, 'withdrawn');
 insert into public.macro_versions (macro_id, version, yaml, yaml_sha256, facts, registry_version, min_app_version, review)
 select m, v, 'x', encode(sha256(convert_to('x', 'UTF8')), 'hex'), '{}', 1, 1, r
 from (values
@@ -56,8 +57,19 @@ select throws_ok($$select is_admin from public.profiles$$, '42501', null, 'anon 
 select throws_ok($$select * from public.installs$$, '42501', null, 'anon has no access to installs');
 select throws_ok($$select * from public.rate_events$$, '42501', null, 'anon has no access to rate_events');
 -- (The queries below look only at the fixture rows: the local database may hold other data.)
-select results_eq($$select slug from public.macros where owner = '00000000-0000-0000-0000-000000000001' order by slug$$, $$values ('public-one')$$,
-    'anon sees only the public macro (not pending-only, hidden or blocked)');
+select results_eq($$select slug from public.macros where id::text like '10000000-%' order by slug$$, $$values ('public-one')$$,
+    'anon sees only the public macro (not pending-only, hidden, blocked or withdrawn)');
+select lives_ok($$select id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from from public.macros$$,
+    'anon can read the browse columns');
+select throws_ok($$select pending_version from public.macros$$, '42501', null, 'anon cannot read pending_version');
+select throws_ok($$select owner from public.macros$$, '42501', null, 'anon cannot read owner');
+select throws_ok($$select block_reason from public.macros$$, '42501', null, 'anon cannot read block_reason');
+select throws_ok($$select * from public.my_macros()$$, '42501', null, 'anon cannot call my_macros');
+select ok(not exists (
+    select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'public' and c.relkind = 'S'
+      and (has_sequence_privilege('anon', c.oid, 'USAGE, SELECT, UPDATE') or has_sequence_privilege('authenticated', c.oid, 'USAGE, SELECT, UPDATE'))
+), 'the client roles hold nothing on any sequence');
 select results_eq($$select version from public.macro_versions where macro_id::text like '10000000-%' order by version$$, $$values ('1.0.0')$$,
     'anon sees only the published version, not the pending one');
 select results_eq($$select handle from public.profiles where id::text like '00000000-%' order by handle$$, $$values ('user-one'), ('user-two')$$, 'handles are public');
@@ -73,7 +85,10 @@ select throws_ok($$insert into public.installs (macro_id, user_id, device_hash, 
 select throws_ok($$update public.profiles set handle = 'stolen'$$, '42501', null, 'u2 cannot edit profiles');
 select throws_ok($$insert into public.reports (macro_id, reporter, reason) values ('10000000-0000-0000-0000-000000000001', auth.uid(), 'x')$$,
     '42501', null, 'u2 cannot write a report directly');
-select results_eq($$select slug from public.macros where owner = '00000000-0000-0000-0000-000000000001' order by slug$$, $$values ('public-one')$$, 'u2 sees only the public macro');
+select results_eq($$select slug from public.macros where id::text like '10000000-%' order by slug$$, $$values ('public-one')$$, 'u2 sees only the public macro');
+select throws_ok($$select owner from public.macros$$, '42501', null, 'u2 cannot read owner');
+select throws_ok($$select pending_version from public.macros$$, '42501', null, 'u2 cannot read pending_version');
+select is((select count(*) from public.my_macros())::int, 0, 'my_macros shows u2 nothing of u1''s');
 select results_eq($$select device_hash from public.installs$$, $$values (repeat('b', 20))$$, 'u2 sees only their own install');
 select is((select count(*) from public.reports)::int, 0, 'u2 sees no reports');
 select throws_ok($$select is_admin from public.profiles$$, '42501', null, 'u2 cannot read is_admin');
@@ -82,8 +97,10 @@ select throws_ok($$select is_admin from public.profiles$$, '42501', null, 'u2 ca
 reset role;
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated"}', true);
-select results_eq($$select slug from public.macros where owner = auth.uid() order by slug$$,
-    $$values ('blocked-one'), ('hidden-one'), ('pending-only'), ('public-one')$$, 'the owner sees all four of their macros');
+select results_eq($$select slug from public.my_macros() order by slug$$,
+    $$values ('blocked-one'), ('hidden-one'), ('pending-only'), ('public-one')$$, 'my_macros gives the owner all four of their macros');
+select is((select pending_version from public.my_macros() where slug = 'public-one'), '1.1.0', 'and the owner sees their pending version there');
+select throws_ok($$select pending_version from public.macros$$, '42501', null, 'the owner cannot read pending_version through the table');
 select results_eq($$select version from public.macro_versions where macro_id = '10000000-0000-0000-0000-000000000001' order by version$$,
     $$values ('1.0.0'), ('1.1.0')$$, 'the owner also sees their pending version');
 select results_eq($$select device_hash from public.installs$$, $$values (repeat('a', 20))$$, 'u1 sees only their own install row');
@@ -94,7 +111,7 @@ reset role;
 update public.profiles set is_admin = true where id = '00000000-0000-0000-0000-000000000002';
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
-select is((select count(*) from public.macros where owner = '00000000-0000-0000-0000-000000000001')::int, 4, 'an admin sees every macro');
+select is((select count(*) from public.macros where id::text like '10000000-%')::int, 5, 'an admin sees every macro (withdrawn ones too)');
 select is((select count(*) from public.macro_versions where macro_id::text like '10000000-%')::int, 5, 'an admin sees every version');
 
 -- The helper functions are not callable by clients
