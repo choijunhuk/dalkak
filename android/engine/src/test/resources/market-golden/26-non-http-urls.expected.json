@@ -1,11 +1,15 @@
 {
   "facts": {
     "permissions": ["android.permission.INTERNET"],
-    "risk": "medium",
+    "risk": "high",
     "typeIds": ["http.request", "manual", "url.open"],
     "variant": "any",
     "domains": [],
-    "dynamicUrls": [],
+    "dynamicUrls": [
+      {"path": "do[0]", "typeId": "url.open"},
+      {"path": "do[1]", "typeId": "url.open"},
+      {"path": "do[2]", "typeId": "http.request"}
+    ],
     "usesCall": false,
     "usesWebhook": false
   },

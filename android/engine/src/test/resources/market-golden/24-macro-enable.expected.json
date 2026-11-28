@@ -9,5 +9,7 @@
     "usesCall": false,
     "usesWebhook": false
   },
-  "issues": []
+  "issues": [
+    {"code": "USES_MACRO_CONTROL", "path": "do[0]"}
+  ]
 }

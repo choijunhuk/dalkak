@@ -1,0 +1,12 @@
+dalkak: 1
+id: macro-control
+name: 매크로 켜고 끄기
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - macro.disable: {macro: some-other}
+  - if:
+      cond: "{{trigger.x}} == 1"
+      then:
+        - macro.enable: {macro: some-other}

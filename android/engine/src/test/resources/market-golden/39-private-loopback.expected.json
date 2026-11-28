@@ -1,0 +1,27 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "high",
+    "typeIds": ["http.request", "manual"],
+    "variant": "any",
+    "domains": [
+      "10.0.0.5", "127.0.0.1", "169.254.169.254", "172.20.0.1", "172.32.0.1", "192.168.1.1",
+      "[::1]", "[fd12:3456::1]", "[fe80::1]", "localhost", "printer.local"
+    ],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "PRIVATE_ADDRESS", "path": "do[0].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[1].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[2].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[3].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[4].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[5].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[6].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[7].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[8].url"},
+    {"code": "PRIVATE_ADDRESS", "path": "do[9].url"}
+  ]
+}

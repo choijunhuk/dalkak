@@ -1,0 +1,12 @@
+dalkak: 1
+id: ipv4-forms
+name: 숫자 주소 모양
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "http://2130706433/"}
+  - http.request: {url: "http://0x7f.0.0.1/"}
+  - http.request: {url: "http://0177.0.0.1/"}
+  - http.request: {url: "http://127.1/"}
+  - http.request: {url: "http://8.8.8.8:8080/dns"}

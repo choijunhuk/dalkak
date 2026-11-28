@@ -1,0 +1,12 @@
+dalkak: 1
+id: ipv6-forms
+name: IPv6 주소 모양
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "http://[::ffff:8.8.8.8]/"}
+  - http.request: {url: "http://[::ffff:808:808]/"}
+  - http.request: {url: "http://[2001:DB8:0:0:0:0:0:1]/"}
+  - http.request: {url: "http://[2001:db8::1]:8080/"}
+  - http.request: {url: "http://[1:0:0:2:0:0:0:3]/"}

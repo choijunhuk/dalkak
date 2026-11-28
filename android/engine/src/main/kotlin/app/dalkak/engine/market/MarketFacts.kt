@@ -63,9 +63,9 @@ data class MarketFacts(
                     is Step.Action -> {
                         note(step.typeId, Kind.ACTION)
                         if (step.typeId in URL_ACTIONS && step.parameters.containsKey("url")) {
-                            val resolved = (step.parameters["url"] as? String)?.let(urls::resolve)
-                            if (resolved == null) dynamic += DynamicUrl(path, step.typeId)
-                            else MarketDomains.normalize(resolved)?.let(domains::add)
+                            val reading = (step.parameters["url"] as? String)?.let(urls::read)
+                            // A URL read statically but without a host is as unknown as a computed one: fail closed.
+                            if (reading is UrlReading.Static) domains += reading.host else dynamic += DynamicUrl(path, step.typeId)
                         }
                     }
                     else -> Unit
@@ -75,7 +75,7 @@ data class MarketFacts(
             doc.onError.walk("on_error", ::visit)
             return MarketFacts(
                 permissions = MacroValidator.permissions(doc).sorted(),
-                risk = maxOf(MacroValidator.risk(doc), if (dynamic.isEmpty()) Risk.LOW else Risk.HIGH),
+                risk = maxOf(MacroValidator.risk(doc), if (dynamic.isEmpty() && domains.none(MarketDomains::isPrivate)) Risk.LOW else Risk.HIGH),
                 typeIds = typeIds.toList(),
                 variant = if (full) MarketVariant.FULL else MarketVariant.ANY,
                 domains = domains.toList(),
@@ -127,9 +127,34 @@ internal class StaticUrls(doc: MacroDoc) {
             .filter { !it.secret && it.name !in written }
             .mapNotNull { variable ->
                 val default = variable.default
-                if (default is String || default is Long || default is Double || default is Boolean) variable.name to default.toString() else null
+                // Reals and defaults that hold a template are not read (the server would have to copy JVM number printing).
+                if ((default is String && "{{" !in default) || default is Long || default is Boolean) variable.name to default.toString() else null
             }.toMap()
     }
+
+    /**
+     * The host of [template] (market design section 4, rule 6). When the literal before the first `{{` already holds
+     * `scheme://host[:port]` and the end of the authority (`/`, `?` or `#`), and that part normalizes, every reference after
+     * it cannot change the host, so the host is static whatever the references are. Otherwise the whole text is resolved
+     * from variable defaults.
+     */
+    fun read(template: String): UrlReading {
+        try {
+            if (Templates.references(template).isEmpty()) return reading(template)
+        } catch (_: IllegalArgumentException) {
+            return UrlReading.Dynamic
+        }
+        val prefix = template.substring(0, template.indexOf("{{"))
+        val schemeEnd = prefix.indexOf("://")
+        if (schemeEnd >= 0) {
+            val authorityEnd = prefix.indexOfAny(charArrayOf('/', '?', '#'), schemeEnd + 3)
+            if (authorityEnd >= 0) MarketDomains.normalize(prefix.substring(0, authorityEnd))?.let { return UrlReading.Static(it) }
+        }
+        return resolve(template)?.let(::reading) ?: UrlReading.Dynamic
+    }
+
+    private fun reading(text: String): UrlReading =
+        MarketDomains.normalize(text)?.let { UrlReading.Static(it) } ?: UrlReading.NoHost
 
     /** The URL text, or null when it cannot be read statically. */
     fun resolve(template: String): String? {
@@ -148,4 +173,11 @@ internal class StaticUrls(doc: MacroDoc) {
     }
 }
 
-internal val URL_ACTIONS = setOf("http.request", "url.open")
+/** [Static] has a host; [NoHost] is readable text that is not an http(s) URL with a host; [Dynamic] cannot be read from the macro. */
+internal sealed interface UrlReading {
+    data class Static(val host: String) : UrlReading
+    object NoHost : UrlReading
+    object Dynamic : UrlReading
+}
+
+internal val URL_ACTIONS =setOf("http.request", "url.open")

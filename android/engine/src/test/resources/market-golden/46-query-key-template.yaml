@@ -1,0 +1,13 @@
+dalkak: 1
+id: query-key-template
+name: 쿼리 키가 템플릿
+version: 1.0.0
+vars:
+  k: {type: string, default: token}
+  p: {type: string, default: page}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://a.example.com/?{{vars.k}}=LITERAL"}
+  - http.request: {url: "https://a.example.com/?{{vars.p}}=1"}
+  - http.request: {url: "https://a.example.com/?{{trigger.k}}=LITERAL"}

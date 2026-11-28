@@ -1,6 +1,7 @@
 package app.dalkak.engine.market
 
 import app.dalkak.engine.model.MacroDoc
+import app.dalkak.engine.model.Step
 import app.dalkak.engine.registry.Risk
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.engine.yaml.MacroParser
@@ -39,7 +40,7 @@ class MarketGoldenTest {
             val doc = parse(text)
             val actual = linkedMapOf(
                 "facts" to MarketFacts.derive(doc).toJsonValue(),
-                "issues" to MarketCheck.check(doc, text).map { it.toJsonValue() },
+                "issues" to MarketCheck.check(doc).map { it.toJsonValue() },
             )
             val expected = File(corpus, file.name.removeSuffix(".yaml") + ".expected.json").readText()
             assertEquals(json(expected), json(MarketJson.write(actual)), file.name)
@@ -51,7 +52,7 @@ class MarketGoldenTest {
         cases.forEach { file ->
             val doc = parse(file.readText())
             val facts = MarketFacts.derive(doc)
-            val expected = if (facts.hasDynamicUrls) Risk.HIGH else MacroValidator.risk(doc)
+            val expected = if (facts.hasDynamicUrls || facts.domains.any(MarketDomains::isPrivate)) Risk.HIGH else MacroValidator.risk(doc)
             assertEquals(expected, facts.risk, file.name)
             assertEquals(MacroValidator.permissions(doc).sorted(), facts.permissions, file.name)
         }
@@ -144,12 +145,22 @@ class MarketGoldenTest {
     }
 
     @Test
-    fun sizeLimitIsInBytesOfTheOriginalText() {
-        val doc = macro(doSteps = "  - log: {message: a}")
+    fun sizeLimitIsInUtf8BytesOfTheSharedText() {
+        fun withMessage(message: String) = macro(doSteps = "  - log: {message: a}").let { base ->
+            base.copy(steps = listOf(Step.Action("log", mapOf("message" to message))))
+        }
         val limit = 256 * 1024
-        assertEquals(emptyList(), MarketCheck.check(doc, "x".repeat(limit)))
-        assertEquals(listOf(MarketIssue(MarketIssueCode.TOO_LARGE)), MarketCheck.check(doc, "x".repeat(limit + 1)))
+        assertEquals(emptyList(), MarketCheck.check(withMessage("x")))
+        assertEquals(listOf(MarketIssue(MarketIssueCode.TOO_LARGE)), MarketCheck.check(withMessage("x".repeat(limit))))
         // 87382 three-byte characters are fewer than 256 KiB characters but more than 256 KiB bytes.
-        assertEquals(listOf(MarketIssue(MarketIssueCode.TOO_LARGE)), MarketCheck.check(doc, "가".repeat(limit / 3 + 1)))
+        assertEquals(listOf(MarketIssue(MarketIssueCode.TOO_LARGE)), MarketCheck.check(withMessage("가".repeat(limit / 3 + 1))))
+    }
+
+    @Test
+    fun secretDefaultsDoNotCountTowardTheSize() {
+        val secret = "x".repeat(256 * 1024)
+        val doc = macro("  t: {type: string, secret: true}", "  - log: {message: a}")
+            .copy(variables = listOf(app.dalkak.engine.model.VarDecl("t", "string", secret, true)))
+        assertEquals(listOf(MarketIssue(MarketIssueCode.SECRET_DEFAULT, "vars.t")), MarketCheck.check(doc))
     }
 }

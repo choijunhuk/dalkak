@@ -1,0 +1,10 @@
+dalkak: 1
+id: float-default-port
+name: 실수 기본값 포트
+version: 1.0.0
+vars:
+  port: {type: number, default: 8443.0}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://a.example.com:{{vars.port}}/x"}
