@@ -46,6 +46,29 @@ const val SMS_DEFAULT_WAIT_MILLIS = 30_000L
 const val SMS_LIMIT_COUNT = 5
 const val SMS_LIMIT_WINDOW_MILLIS = 10 * 60_000L
 
+/**
+ * Send times of each macro. The app builds a new [SmsActions] for every run, so the count must live outside it:
+ * [PROCESS] is the one the app uses. It is in memory only: a new process starts the count again (the limit guards a
+ * send loop, not a quota).
+ */
+class SmsSendLimiter(private val clockMillis: () -> Long = System::currentTimeMillis) {
+    private val sentAt = HashMap<String, ArrayDeque<Long>>()
+
+    /** Records one message for [macro] and returns true, or returns false when the window already holds [SMS_LIMIT_COUNT]. */
+    fun admit(macro: String): Boolean = synchronized(sentAt) {
+        val now = clockMillis()
+        val times = sentAt.getOrPut(macro) { ArrayDeque() }
+        while (times.isNotEmpty() && now - times.first() >= SMS_LIMIT_WINDOW_MILLIS) times.removeFirst()
+        if (times.size >= SMS_LIMIT_COUNT) return@synchronized false
+        times.addLast(now)
+        true
+    }
+
+    companion object {
+        val PROCESS = SmsSendLimiter()
+    }
+}
+
 // The step's timeout covers the whole step; the handler answers just before it so the fixed "unknown" text is the one the user sees.
 private const val SMS_TIMEOUT_MARGIN_MILLIS = 200L
 
@@ -63,18 +86,11 @@ fun normalizeSmsNumber(raw: String): String? = SMS_SEPARATORS.replace(raw.trim()
 class SmsActions(
     private val text: FailureText,
     private val port: SmsPort,
-    private val clockMillis: () -> Long = System::currentTimeMillis,
+    internal val limiter: SmsSendLimiter = SmsSendLimiter.PROCESS,
 ) {
-    // Send times of each macro (in memory: a new process starts the count again; the limit guards a loop, not a quota).
-    private val sentAt = HashMap<String, ArrayDeque<Long>>()
-
     /** Counts one message for [macro] and fails when it is the one after [SMS_LIMIT_COUNT] in [SMS_LIMIT_WINDOW_MILLIS]. */
-    private fun countOrFail(macro: String) = synchronized(sentAt) {
-        val now = clockMillis()
-        val times = sentAt.getOrPut(macro) { ArrayDeque() }
-        while (times.isNotEmpty() && now - times.first() >= SMS_LIMIT_WINDOW_MILLIS) times.removeFirst()
-        if (times.size >= SMS_LIMIT_COUNT) text.fail(Failure.SMS_RATE_LIMITED)
-        times.addLast(now)
+    private fun countOrFail(macro: String) {
+        if (!limiter.admit(macro)) text.fail(Failure.SMS_RATE_LIMITED)
     }
 
     suspend fun send(parameters: Map<String, Any?>): Map<String, Any?> {

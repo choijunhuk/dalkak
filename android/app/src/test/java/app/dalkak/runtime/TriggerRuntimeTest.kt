@@ -1186,8 +1186,9 @@ class TriggerRuntimeTest : TriggerRuntimeHarness() {
         deliver(process, slot)
         process.idle()
         assertEquals(1, ran.get())
-        // 200 newer records push the firing's record out of the history.
-        val base = Instant.parse("2026-11-28T00:00:00Z")
+        // 200 newer records push the firing's record out of the history. The run's record carries the real start time,
+        // so "newer" starts after both the real clock and the test clock (a fixed date stops being newer once it passes).
+        val base = Instant.ofEpochMilli(maxOf(System.currentTimeMillis(), device.clock.wallMillis)).plusSeconds(60)
         (1..200).forEach { n ->
             process.runs.saveIfAbsent(RunRecord("later-$n", "alarm", "1.0.0", "manual", base.plusSeconds(n.toLong()), base.plusSeconds(n.toLong()), RunStatus.SUCCESS, emptyList(), false), null, RunKind.NORMAL)
         }

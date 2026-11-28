@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -38,7 +39,7 @@ class SmsActionsTest {
     private val port = FakePort()
 
     // The failure text is the failure's own name: a test can tell which one it got, and a number or a text can never be in it.
-    private val actions = SmsActions({ it.name }, port)
+    private val actions = SmsActions({ it.name }, port, SmsSendLimiter())
 
     private fun send(to: String = "+82 10-1234-5678", text: String = "비밀 본문", extra: Map<String, Any?> = emptyMap()) =
         runBlocking { actions.send(mapOf("to" to to, "text" to text) + extra) }
@@ -141,7 +142,8 @@ class SmsActionsTest {
     }
 
     private var now = 1_000_000L
-    private val limited = SmsActions({ it.name }, port) { now }
+    private val limiter = SmsSendLimiter { now }
+    private val limited = SmsActions({ it.name }, port, limiter)
 
     private fun sendFor(macro: String?) = runBlocking {
         limited.send(mapOf("to" to "+821012345678", "text" to "x") + if (macro == null) emptyMap() else mapOf("macro_id" to macro))
@@ -158,6 +160,25 @@ class SmsActionsTest {
         now += SMS_LIMIT_WINDOW_MILLIS - SMS_LIMIT_COUNT * 1_000L
         sendFor("echo")
         assertEquals(Failure.SMS_RATE_LIMITED.name, failure { sendFor("echo") })
+    }
+
+    @Test
+    fun theLimitHoldsAcrossTheHandlersOfSeparateRuns() {
+        // The app makes a new SmsActions for every run; the count is the shared limiter's, not the handler's.
+        repeat(SMS_LIMIT_COUNT) {
+            runBlocking { SmsActions({ it.name }, port, limiter).send(mapOf("to" to "+821012345678", "text" to "x", "macro_id" to "echo")) }
+            now += 1_000L
+        }
+        val nextRun = SmsActions({ it.name }, port, limiter)
+        assertEquals(Failure.SMS_RATE_LIMITED.name, failure {
+            runBlocking { nextRun.send(mapOf("to" to "+821012345678", "text" to "x", "macro_id" to "echo")) }
+        })
+        assertEquals(SMS_LIMIT_COUNT, port.sent.size)
+    }
+
+    @Test
+    fun theHandlerTheAppBuildsUsesTheProcessLimiter() {
+        assertSame(SmsSendLimiter.PROCESS, SmsActions({ it.name }, port).limiter)
     }
 
     @Test
