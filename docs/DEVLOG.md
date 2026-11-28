@@ -878,3 +878,18 @@ M1 리뷰 후 6·7절에 반영할 규칙
 
 - 백엔드는 Supabase(사용자 결정, 2026-11-28, 선택지 중 "Supabase (추천)"). 확인한 조건(supabase.com/pricing, 2026-11): 무료는 프로젝트 2개, DB 500MB, 파일 1GB, 월 활성 사용자 5만, 서버 함수 월 50만 회, 7일 쓰지 않으면 일시 정지(대시보드에서 다시 켜야 함), 자동 백업 없음. Pro 월 25달러, 정지 없음. 개발과 초기 시험은 무료, 실사용자가 생기면 Pro가 필요하다.
 - 자세한 설계는 `docs/specs/2026-11-28-dalkak-market-design.md`. 주요 결정: 앱은 새 라이브러리 없이 REST로 붙는다(`supabase-kt`는 Ktor 등 의존성이 커서); 둘러보기·설치는 익명 로그인, 올리기·신고는 이메일 OTP 연결 계정; 검사는 서버 함수가 권한·위험도·도메인을 직접 도출하고(엔진 레지스트리를 빌드 때 `registry.json`으로 내보내 공유) 의미 검증은 설치하는 기기의 엔진이 한다; 마켓 연결 정보는 매크로 YAML이 아닌 `files/market/<macroId>.json`에; 유지 설치는 하루 한 번 켜짐 보고로 집계; webhook은 기기 깨우기 방식(FCM 또는 상시 연결)을 정해야 해서 M4b로 분리.
+
+## 2026-11-28 M4a-0 마켓 도출
+
+엔진에 `app.dalkak.engine.market` 패키지를 더했다. 설계서 `2026-11-28-dalkak-market-design.md` 3·4절의 기기 쪽 구현이다.
+
+- `MarketFacts.derive(doc)`: 권한(`MacroValidator.permissions`), 위험도(`MacroValidator.risk`와 동적 주소 시 `high`), 유형 id, 변형(`full` 전용 정의가 하나라도 있으면 `FULL`), 도메인, 동적 주소(경로 포함), `call`·`webhook` 사용. 권한·위험도는 검증기 함수를 그대로 불러 쓴다(서버 쪽 TS 구현이 맞출 기준이 하나).
+- 정적 주소 규칙: `{{vars.이름}}`만 기본값으로 풀고, 그 변수를 어떤 `var.set`(`do`·`on_error`, `if`·`repeat` 안 포함)이 쓰거나 `var.set`의 `name`이 템플릿이면(어느 변수든 바뀔 수 있으므로) 전부 동적이다. 비밀 변수 참조도 동적(공유 때 기본값이 지워져 값을 알 수 없고, 호스트 자리에 오면 목적지를 사용자가 정하는 셈이다). 따라서 비밀 변수를 쿼리에 쓰는 매크로(`?key={{vars.token}}`)도 `high`로 올라 검수로 간다. 흔한 쓰임이라 불편하면 M4a-1 이후 "비밀 참조가 호스트 앞에 오지 않으면 정적"으로 완화할 수 있다(그때 골든 22번을 바꾼다).
+- `MarketDomains.normalize(url)`: 서버가 같은 규칙을 구현한다. 규칙은 파일 머리 주석에 있다. 정한 것: IPv6는 대괄호를 유지하고 소문자(`[2001:db8::1]`), 공백·제어문자·역슬래시가 있거나 `@`가 둘 이상이거나 포트가 숫자가 아니면 도메인 없음(파서마다 읽는 방식이 갈리는 입력은 추측하지 않고 거부). IDN은 `java.net.IDN.toASCII`(NFKC 정규화 포함)이고, 서버는 같은 UTS46/IDNA2003 변환을 써야 한다(Deno `URL`의 호스트 처리와 경계 사례가 다를 수 있으니 말뭉치로 확인).
+- `MarketCheck.check(doc, originalText)`: 크기(원문 UTF-8 바이트 > 256 KiB), 비밀 기본값 남음, 리터럴 인증 헤더·쿼리, `call`, `webhook`, 레지스트리에 없는 유형(규칙 5), 도메인 없는 http 아닌 주소(`URL_NOT_HTTP`, 설계서에 없던 추가: `url.open`이 `intent:` 등을 열 수 있는데 도메인으로 보이지 않아서). 코드와 경로만 돌려주고 문구는 앱이 붙인다. 같은 경로·코드는 한 번만.
+- 인증 헤더·쿼리 규칙은 `validate/CredentialRules.kt`로 빼서 기존 검증기 경고와 공유한다. 검증기 동작은 그대로. 마켓 검사는 `url.open`의 쿼리도 본다(검증기 경고는 `http.request`만, 그대로).
+- 레지스트리 버전: 명시적 정수 `MarketRegistry.VERSION`(=1)과 내용 해시 `CONTENT_HASH`를 함께 둔다. `min_app_version`이 크기 비교라 해시만으로는 순서가 없고, 정수만 두면 레지스트리를 고치고 올리는 걸 잊는다. 그래서 `MarketRegistryTest`가 내보내는 내용(유형 id·종류·위험도·권한·변형·매개변수 이름/형식/필수/기본값/권한)의 해시가 `CONTENT_HASH`와 다르면 실패해 VERSION 올림을 강제한다. 문구·설명·키워드만 바꾸면 해시는 그대로다.
+- `:engine:exportMarketData`: `build/market-data/registry.json`과 `golden/`(말뭉치 복사)을 만든다. JSON은 의존성 없이 쓴 작은 작성기(`MarketJson`)로 쓴다.
+- 골든 말뭉치(`android/engine/src/test/resources/market-golden/`): 35건, 각 `NN-이름.yaml`과 `NN-이름.expected.json`. 기대 출력은 생성기 없이 사람이 규칙에서 직접 손으로 써 넣었고, 코드를 돌려 덮어쓴 것이 없다.
+- 앱 HTTP 처리기(`HttpRequestHandler`)는 `instanceFollowRedirects = false`라 리다이렉트를 따르지 않는다. 표시 도메인이 첫 요청 대상이라는 4절 6번 전제가 성립한다.
+- 남은 것: `https://user:pw@host/`처럼 URL에 직접 쓴 사용자 정보(자격 증명)는 도메인에서 빠질 뿐 검사에 걸리지 않는다. 설계서 4절 4번 범위 밖이라 넣지 않았다. 필요하면 `CREDENTIAL_USERINFO` 이슈를 더한다.

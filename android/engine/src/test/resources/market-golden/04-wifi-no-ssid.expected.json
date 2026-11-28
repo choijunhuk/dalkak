@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.ACCESS_WIFI_STATE"],
+    "risk": "low",
+    "typeIds": ["log", "wifi.disconnected"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

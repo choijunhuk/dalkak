@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.POST_NOTIFICATIONS", "android.permission.SCHEDULE_EXACT_ALARM"],
+    "risk": "low",
+    "typeIds": ["battery.above", "notify", "time.at"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

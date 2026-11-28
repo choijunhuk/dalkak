@@ -1,0 +1,10 @@
+dalkak: 1
+id: stop-wait-then-url
+name: stop 뒤의 단계
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - stop: {}
+  - wait: {for: 1s}
+  - url.open: {url: "https://after-stop.example.com/"}

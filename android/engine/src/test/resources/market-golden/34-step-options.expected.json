@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "medium",
+    "typeIds": ["http.request", "log", "manual"],
+    "variant": "any",
+    "domains": ["retry.example.com"],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

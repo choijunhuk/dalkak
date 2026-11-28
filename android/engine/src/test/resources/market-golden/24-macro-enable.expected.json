@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "high",
+    "typeIds": ["macro.enable", "manual"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

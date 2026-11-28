@@ -1,0 +1,16 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "medium",
+    "typeIds": ["http.request", "manual", "url.open"],
+    "variant": "any",
+    "domains": ["upper.example.com"],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "URL_NOT_HTTP", "path": "do[1].url"},
+    {"code": "URL_NOT_HTTP", "path": "do[2].url"}
+  ]
+}

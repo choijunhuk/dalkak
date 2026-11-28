@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "low",
+    "typeIds": ["manual", "url.open"],
+    "variant": "any",
+    "domains": ["xn--bcher-kva.de"],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

@@ -1,0 +1,16 @@
+{
+  "facts": {
+    "permissions": ["android.permission.MODIFY_AUDIO_SETTINGS", "android.permission.RECEIVE_BOOT_COMPLETED"],
+    "risk": "low",
+    "typeIds": [
+      "battery.level", "boot.completed", "clipboard.set", "day.of_week", "intent.received", "power.is_charging",
+      "ringer.set", "settings.open_panel", "time.between", "time.every", "var.equals", "volume.set"
+    ],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

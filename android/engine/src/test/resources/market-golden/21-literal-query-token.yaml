@@ -1,0 +1,9 @@
+dalkak: 1
+id: literal-query-token
+name: 주소에 쓴 인증값
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://api.example.com/x?api_key=ABC&page=2&x-Secret=z"}
+  - url.open: {url: "https://x.example.com/?token=zzz"}
