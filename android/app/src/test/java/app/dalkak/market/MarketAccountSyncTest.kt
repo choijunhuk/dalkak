@@ -93,6 +93,22 @@ class MarketAccountSyncTest {
     }
 
     @Test
+    fun linksWaitingForAnUpdateDoNotStarveANewInstallOfItsRegistration() = runBlocking {
+        // Review round 2: five links refused for an old version came first every day and used up the sync's registrations.
+        for (n in 1..5) {
+            link("old$n")
+            links.update("old$n") { it.copy(updateRequired = true) }
+        }
+        link("fresh", installId = null)
+        server.reinstallAnswer = { previous -> if (previous == null) null else throw MarketException("VERSION_NOT_CURRENT") }
+        server.installAnswer = { "i-fresh" }
+        server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "ok", "published", "1.0.0", null) } }
+        sync.sync()
+        assertEquals("i-fresh", links.get("fresh")!!.installId)
+        assertFalse(links.mayNotRun("fresh"))
+    }
+
+    @Test
     fun aRegistrationRefusedForAnOldVersionWaitsForAnUpdateInsteadOfTurningTheMacroOff() = runBlocking {
         link(userId = "u1")
         server.user = "u2"

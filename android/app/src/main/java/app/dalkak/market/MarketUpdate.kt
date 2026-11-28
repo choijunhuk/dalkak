@@ -244,7 +244,9 @@ object SecretRoutes {
                         found += when {
                             step.typeId == "var.set" -> ANYWHERE
                             step.parameters.containsKey("url") -> domainOf(step.parameters["url"])
-                            else -> step.typeId
+                            // No address: the action and everything it is told (an `sms.send` to another number is another
+                            // destination), so any change to the step counts as a new route.
+                            else -> step.typeId + java.util.TreeMap(step.parameters.mapKeys { it.key.toString() }).toString()
                         }
                     }
                     is Step.Call -> if (mentions(step.args)) found += ANYWHERE
@@ -262,8 +264,12 @@ object SecretRoutes {
         return found
     }
 
-    /** True when [next] sends the value nowhere that [old] did not (and [old] did not send it [ANYWHERE]). */
-    fun covers(old: Set<String>, next: Set<String>): Boolean = ANYWHERE in old || (ANYWHERE !in next && old.containsAll(next))
+    /**
+     * True when [next] sends the value only where [old] already did. An address known only at run time ([DYNAMIC]) or a
+     * hand-on ([ANYWHERE]) in the new version is never covered: two such routes need not be the same place.
+     */
+    fun covers(old: Set<String>, next: Set<String>): Boolean =
+        DYNAMIC !in next && ANYWHERE !in next && old.containsAll(next)
 
     /** The domain of a URL text, read from the text alone: what comes before the first `{{` must hold the whole authority. */
     private fun domainOf(url: Any?): String {
