@@ -1,0 +1,9 @@
+dalkak: 1
+id: notification-flashlight
+name: 알림 읽고 손전등
+version: 1.0.0
+when:
+  - notification.received: {app: com.example.chat}
+do:
+  - tts.speak: {text: 새 알림}
+  - flashlight.set: {enabled: true}

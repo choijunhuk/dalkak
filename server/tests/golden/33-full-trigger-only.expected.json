@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.POST_NOTIFICATIONS", "android.permission.RECEIVE_SMS"],
+    "risk": "high",
+    "typeIds": ["notify", "sms.received"],
+    "variant": "full",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

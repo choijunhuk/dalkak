@@ -68,8 +68,8 @@
 | 표 | 내용 | 읽기 |
 |---|---|---|
 | `profiles` | `id`(=auth uid), `handle`(고유), `is_admin`, `created_at` | `handle` 공개 |
-| `macros` | `id`, `owner`, `slug`(고유), `title`, `summary`, `published_version`, `pending_version`, `status`(`published`·`pending_review`·`hidden`·`blocked`), `block_reason`, `forked_from`, `variant`(`any`·`full`), `retained_installs`(집계 캐시), `created_at`, `updated_at` | `published_version`이 있고 `hidden`·`blocked`가 아닌 것은 공개, 그 외는 소유자·관리자 |
-| `macro_versions` | `macro_id`, `version`, `yaml`, `yaml_sha256`, `facts`(jsonb: 권한·위험도·도메인·유형·변형), `registry_version`, `min_app_version`, `changelog`, `review`(`auto`·`pending`·`approved`·`rejected`), `created_at` — **UPDATE·DELETE 금지 트리거**(불변) | 공개 버전이거나 소유자·관리자 |
+| `macros` | `id`, `owner`(`on delete set null`: 계정 삭제는 행을 지우지 않는다), `slug`(고유, 삭제 뒤에도 점유), `title`, `summary`, `published_version`, `pending_version`, `status`(`published`·`pending_review`·`hidden`·`blocked`·`withdrawn`), `block_reason`, `forked_from`, `variant`(`any`·`full`), `retained_installs`(집계 캐시), `created_at`, `updated_at` | `published_version`이 있고 `hidden`·`blocked`·`withdrawn`이 아닌 것은 공개, 그 외는 소유자·관리자. 클라이언트는 열 단위로만 읽는다(`id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from`). `owner`·`pending_version`·`block_reason`은 숨기고, 소유자는 `my_macros()`(`SECURITY DEFINER`, 자기 행만)로 전체 행을 본다 |
+| `macro_versions` | `macro_id`, `version`, `yaml`, `yaml_sha256`, `facts`(jsonb: 권한·위험도·도메인·유형·변형), `registry_version`, `min_app_version`, `changelog`, `review`(`auto`·`pending`·`approved`·`rejected`), `created_at` — **UPDATE·DELETE 금지 트리거**(불변. 예외 둘: `review`가 `pending`에서 `approved`·`rejected`로 바뀌는 것(승인이 곧 그 변경이다, 다른 열은 그대로여야 함), 매크로가 이미 지워진 뒤 함께 지워지는 것, 계정 삭제 함수가 `withdrawn`으로 바꾼 매크로의 버전을 지우는 것(트랜잭션 로컬 설정으로 그 함수 안에서만 통과)) | 공개 버전이거나 소유자·관리자 |
 | `installs` | `id`, `macro_id`, `user_id`(`on delete set null`), `device_hash`, `version`, `installed_at`, `last_enabled_at`, `enabled_days`, `removed_at`, 원자료(`was_anonymous`, `account_created_at`, `ip_prefix_hash`) | 본인 |
 | `reports` | `macro_id`, `reporter`, `reason`, `created_at` (매크로당 사람당 1건, 그 매크로를 설치한 적 있는 이메일 연결 계정만) | 관리자 |
 
@@ -94,7 +94,7 @@
 
 **신고와 차단**: 신고 5건(5절의 신고 자격)이면 `hidden`(목록에서 빠짐, 설치된 기기는 계속 동작, 관리자가 되돌릴 수 있음). 관리자가 `blocked`로 바꾸면 다음 동기화에서 기기가 그 매크로를 끄고 사유를 보여 준다(다시 켤 수 없음, 지울 수는 있음).
 
-**계정 삭제**: 앱 설정에서 계정과 올린 매크로를 지울 수 있다(서버 함수 `delete_account`). 설치 기록은 `user_id`만 비워 집계 원자료로 남는다.
+**계정 삭제**: 앱 설정에서 계정을 지울 수 있다(서버 함수 `delete_account`). 매크로 행은 지우지 않는다(지우면 차단이 사라지고 기기가 `blocked` 대신 `not_found`를 받으며 같은 slug를 다시 쓸 수 있게 된다). `owner`는 null이 된다. 상태가 `blocked`·`hidden`이 아닌 매크로는 `withdrawn`으로 바뀌어 둘러보기·설치·새 버전이 모두 막히고(slug는 계속 점유), 그 버전 행(올린 사람의 내용)은 지워진다. `blocked`·`hidden` 매크로의 버전 행은 증거로 남긴다. 설치 기록은 남기되, 삭제 전에 호출자의 설치에서 `ip_prefix_hash`와 `account_created_at`을 비우고(`device_hash`는 집계에 필요해 남긴다) `user_id`는 null이 된다. 동기화는 `withdrawn`을 `macro_status`로 돌려준다. 앱은 `blocked`면 끄고 알리고, `withdrawn`이면 계속 실행하며 "작성자가 내림, 업데이트 없음"을 표시하고, `not_found`면 끄고 알린다(fail-closed).
 
 ## 7. 유지 설치 수
 

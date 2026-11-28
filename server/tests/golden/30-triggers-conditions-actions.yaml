@@ -1,0 +1,21 @@
+dalkak: 1
+id: triggers-conditions-actions
+name: 유형 조합
+version: 1.0.0
+vars:
+  mode: {type: string, default: "on"}
+when:
+  - time.every: {interval: 1h}
+  - boot.completed: {}
+  - battery.level: {percent: 20}
+  - intent.received: {action: com.example.PING}
+if:
+  - time.between: {start: "09:00", end: "17:00"}
+  - day.of_week: {days: [monday]}
+  - power.is_charging: {}
+  - var.equals: {name: mode, value: "on"}
+do:
+  - settings.open_panel: {panel: wifi}
+  - clipboard.set: {text: hi}
+  - ringer.set: {mode: silent}
+  - volume.set: {level: 10}

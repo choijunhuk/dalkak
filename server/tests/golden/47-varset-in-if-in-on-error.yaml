@@ -1,0 +1,15 @@
+dalkak: 1
+id: varset-in-if-in-on-error
+name: 오류 처리 안 조건 속 변수 설정
+version: 1.0.0
+vars:
+  u: {type: string, default: "https://safe.example.com"}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "{{vars.u}}/x"}
+on_error:
+  - if:
+      cond: "{{vars.u}} == 1"
+      then:
+        - var.set: {name: u, value: "https://elsewhere.example.com"}

@@ -1,0 +1,8 @@
+dalkak: 1
+id: wifi-no-ssid
+name: 와이파이 끊김
+version: 1.0.0
+when:
+  - wifi.disconnected: {}
+do:
+  - log: {message: dropped}

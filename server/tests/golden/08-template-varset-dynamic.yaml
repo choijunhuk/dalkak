@@ -1,0 +1,11 @@
+dalkak: 1
+id: template-varset-dynamic
+name: 바뀌는 주소
+version: 1.0.0
+vars:
+  base: {type: string, default: "https://safe.example.com"}
+when:
+  - manual: {}
+do:
+  - var.set: {name: base, value: "https://elsewhere.example.com"}
+  - http.request: {url: "{{vars.base}}/x"}

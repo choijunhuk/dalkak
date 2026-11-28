@@ -1,0 +1,792 @@
+{
+  "registryVersion": 1,
+  "contentHash": "42259c1977c251444c13857c6b346953a4a1a6b4915fdb646bfc8562feaa7c32",
+  "definitions": [
+    {
+      "id": "app.open",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "package",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "clipboard.set",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "flashlight.set",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [
+        "android.permission.CAMERA"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "enabled",
+          "type": "boolean",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "http.request",
+      "kind": "action",
+      "risk": "medium",
+      "permissions": [
+        "android.permission.INTERNET"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "method",
+          "type": "string",
+          "required": false,
+          "default": "GET",
+          "permissions": []
+        },
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "headers",
+          "type": "map",
+          "required": false,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "body",
+          "type": "any",
+          "required": false,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "log",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "message",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "macro.disable",
+      "kind": "action",
+      "risk": "high",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "macro",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "macro.enable",
+      "kind": "action",
+      "risk": "high",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "macro",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "notify",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "title",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "ringer.set",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "mode",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "settings.open_panel",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "panel",
+          "type": "string",
+          "required": false,
+          "default": "wifi",
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "sms.send",
+      "kind": "action",
+      "risk": "high",
+      "permissions": [
+        "android.permission.SEND_SMS"
+      ],
+      "variants": [
+        "full"
+      ],
+      "parameters": [
+        {
+          "name": "to",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "tts.speak",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "text",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "url.open",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "var.set",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "value",
+          "type": "any",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "vibrate",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [
+        "android.permission.VIBRATE"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "for",
+          "type": "duration",
+          "required": false,
+          "default": "500ms",
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "volume.set",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "level",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "stream",
+          "type": "string",
+          "required": false,
+          "default": "music",
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "wait",
+      "kind": "action",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "for",
+          "type": "duration",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "battery.above",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "percent",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "battery.below",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "percent",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "day.of_week",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "days",
+          "type": "list",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "expr",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "cond",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "power.is_charging",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": []
+    },
+    {
+      "id": "time.between",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "start",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "end",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "var.equals",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "value",
+          "type": "any",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "wifi.is_connected",
+      "kind": "condition",
+      "risk": "low",
+      "permissions": [
+        "android.permission.ACCESS_WIFI_STATE"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "ssid",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": [
+            "android.permission.ACCESS_FINE_LOCATION"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "battery.level",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "percent",
+          "type": "integer",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "boot.completed",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [
+        "android.permission.RECEIVE_BOOT_COMPLETED"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": []
+    },
+    {
+      "id": "intent.received",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "action",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "manual",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "source",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "notification.received",
+      "kind": "trigger",
+      "risk": "medium",
+      "permissions": [
+        "notification-listener"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "app",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": []
+        },
+        {
+          "name": "text_contains",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "power.connected",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": []
+    },
+    {
+      "id": "power.disconnected",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": []
+    },
+    {
+      "id": "sms.received",
+      "kind": "trigger",
+      "risk": "high",
+      "permissions": [
+        "android.permission.RECEIVE_SMS"
+      ],
+      "variants": [
+        "full"
+      ],
+      "parameters": [
+        {
+          "name": "from",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "time.at",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [
+        "android.permission.SCHEDULE_EXACT_ALARM"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "at",
+          "type": "string",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "time.every",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "interval",
+          "type": "duration",
+          "required": true,
+          "default": null,
+          "permissions": []
+        }
+      ]
+    },
+    {
+      "id": "webhook",
+      "kind": "trigger",
+      "risk": "medium",
+      "permissions": [
+        "android.permission.INTERNET"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": []
+    },
+    {
+      "id": "wifi.connected",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [
+        "android.permission.ACCESS_WIFI_STATE"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "ssid",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": [
+            "android.permission.ACCESS_FINE_LOCATION"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wifi.disconnected",
+      "kind": "trigger",
+      "risk": "low",
+      "permissions": [
+        "android.permission.ACCESS_WIFI_STATE"
+      ],
+      "variants": [
+        "full",
+        "play"
+      ],
+      "parameters": [
+        {
+          "name": "ssid",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "permissions": [
+            "android.permission.ACCESS_FINE_LOCATION"
+          ]
+        }
+      ]
+    }
+  ]
+}

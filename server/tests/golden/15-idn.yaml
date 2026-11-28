@@ -1,0 +1,9 @@
+dalkak: 1
+id: idn
+name: 국제 도메인
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - url.open: {url: "http://bücher.de/katalog"}
+  - url.open: {url: "https://BÜCHER.DE./x"}

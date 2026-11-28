@@ -1,0 +1,8 @@
+dalkak: 1
+id: literal-auth-header
+name: 직접 쓴 인증 헤더
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://api.example.com/x", headers: {Authorization: "Bearer abc", X-Trace: "1", x-api-key: k}}

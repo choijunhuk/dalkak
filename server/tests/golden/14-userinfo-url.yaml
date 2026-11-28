@@ -1,0 +1,9 @@
+dalkak: 1
+id: userinfo-url
+name: 사용자 정보가 든 주소
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://good.com@evil.com/"}
+  - url.open: {url: "http://user:pass@Example.NET:8080/p?q#f"}

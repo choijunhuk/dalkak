@@ -1,0 +1,8 @@
+dalkak: 1
+id: full-trigger-only
+name: 문자를 받으면 알림
+version: 1.0.0
+when:
+  - sms.received: {}
+do:
+  - notify: {title: 문자, text: 도착}

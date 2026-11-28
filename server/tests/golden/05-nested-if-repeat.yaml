@@ -1,0 +1,20 @@
+dalkak: 1
+id: nested-if-repeat
+name: 중첩 단계
+version: 1.0.0
+vars:
+  on: {type: boolean, default: true}
+when:
+  - manual: {}
+do:
+  - if:
+      cond: "{{vars.on}} == true"
+      then:
+        - repeat:
+            times: 2
+            do:
+              - http.request: {url: "https://nested.example.com/a"}
+        - stop: {}
+      else:
+        - url.open: {url: "https://Else.Example.org/x"}
+        - http.request: {url: "https://nested.example.com/b"}

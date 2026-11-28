@@ -924,3 +924,73 @@ M1 리뷰 후 6·7절에 반영할 규칙
 - 비ASCII 호스트는 JVM `IDN.toASCII`(유니코드 3.2)와 서버의 UTS46이 갈릴 수 있다. 서버 구현(M4a-1)이 말뭉치로 맞춰야 하고, 갈리는 입력은 양쪽 모두 null로 처리할 것.
 - 2^53을 넘는 정수 기본값은 서버(JS)에서 BigInt나 문자열로 읽어야 한다.
 - `ExportMarketData`가 인자로 받은 폴더를 통째로 지운다. Gradle 태스크는 `build/market-data`만 넘기므로 지금은 안전하다.
+
+## 2026-11-28 M4a-1 마켓 서버
+
+`server/`에 Supabase 프로젝트를 만들었다(설계서 3~7절, 9절). 사용법과 호스팅 체크리스트는 `server/README.md`. 지시 원문은 "Supabase (추천)".
+
+**만든 것.** 표 6개(`profiles`, `macros`, `macro_versions`, `installs`, `reports`, 호출 수를 세는 `rate_events`), 모두 RLS. `anon`·`authenticated`에는 쓰기 권한이 없고(`information_schema`로 테스트가 확인) 읽기는 정책으로만. 함수 5개(`publish`, `install`, `heartbeat`, `report`, `delete_account`)는 서비스 역할 키로 SQL 함수(`market_publish` 등, 서비스 역할만 실행 가능)를 부른다. 새 서버 의존성은 `jsr:@std/yaml@1.0.12` 하나(Deno 표준 라이브러리. 엔진이 쓰는 snakeyaml-engine의 TypeScript 쪽 대응이 필요했고, 직접 YAML 파서를 쓰는 것보다 표준 라이브러리 하나가 안전하다고 봤다). `supabase-js`는 쓰지 않고 `fetch`로 REST·인증을 부른다.
+
+**지시와 설계서에서 바뀐 것.**
+- `macro_versions` 불변 트리거에 예외 둘: `review`가 `pending`에서 `approved`·`rejected`로 바뀌는 것(승인이 곧 이 변경이다. 나머지 열이 하나라도 다르면 거부), 매크로가 이미 지워진 뒤의 연쇄 삭제(계정 삭제가 막히지 않게). 설계서 5절 표에 한 줄 고쳤다.
+- `auth.email.enable_confirmations = true`가 필수다. 꺼 두면 익명 계정에 이메일을 붙이는 `PUT /user`가 코드 없이 바로 확인 처리되어(실측) "이메일 연결 계정"이 아무것도 보증하지 못한다. 서버는 `email_confirmed_at`도 본다. 이메일 서식도 링크 대신 6자리 `{{ .Token }}`을 보여 주도록 `supabase/templates/`에 두 개 만들었다(`email_change`가 익명 계정 연결, `magic_link`가 다른 기기 로그인).
+- 호출 한도는 `rate_events` 표와 `rate_check`(키별 어드바이저리 락, 한도 넘으면 아무것도 세지 않음). `publish`는 시도마다 센다(거절된 요청도): CPU를 쓰기 때문. `dry_run`은 따로 시간당 300회. `install`은 설계서 7절의 "IP 접두당 설치 상한"도 넣었다(IP 접두 해시별 하루 300회). `heartbeat`는 설치별 하루 2회이고 모든 항목이 걸리면 429, 일부만 걸리면 200에 항목별 `rate_limited`.
+- `heartbeat`의 `runs`는 "지난 동기화 이후 실행 횟수"(합산해 `run_count`에). 설계서의 "오늘 실행 횟수"를 그대로 합치면 하루 두 번 보고에서 이중으로 세어진다.
+- 설치는 현재 `published_version`만 받는다(`VERSION_NOT_CURRENT`로 앱이 다시 받게 한다). 이미 `hidden`·`blocked`·검수 대기인 매크로는 설치 불가.
+- 신고는 자격이 없으면 행을 만들지 않고 `REPORT_NOT_ALLOWED`(트리거). 이메일이 확인된 비익명 계정이고, 그 매크로를 설치한 적이 있고, 소유자가 아니어야 한다. 5건에서 `hidden`(차단된 것은 건드리지 않음).
+- `approve_version`을 부를 수 있는 사람: `profiles.is_admin` 계정, 서비스 역할, 토큰 없는 직접 연결(Studio SQL 편집기). 현재 게시 버전보다 낮은 대기 버전은 승인할 수 없다.
+- 버전은 숫자 3개(`1.10.0`처럼 숫자 순서로 비교). 엔진은 `version`이 비어 있지 않기만 하면 되지만 마켓은 증가 규칙 때문에 형식을 정했다.
+
+**이식에서 엔진과 다르게 한 것과 이유.**
+- 크기(4절 1번): 엔진은 비밀 기본값을 지운 정규 형식(`writeForShare`)의 바이트로 재지만 서버는 올라온 원문의 UTF-8 바이트(256 KiB)로 잰다. 정규 쓰기기를 이식하지 않았다. 원문이 정규보다 작을 수 있어 경계 근처에서 엔진보다 너그러울 수 있다. 앱은 정규 형식만 올리므로 실제 차이는 없다고 보지만, 서버가 기기 판정보다 느슨할 수 있다는 점을 안다. 또 엔진 파서의 "정규 형식으로 다시 쓰면 같은 문서" 검사는 하지 않는다.
+- YAML 읽기: 표준 파서와 엔진(snakeyaml-engine, JSON 스키마)이 다르다. 실측으로 엔진은 `true`/`false`만 불리언, `null`과 빈 값만 null, `-?(0|[1-9][0-9]*)`만 정수, `1.`과 `1e3`은 실수, `.5`·`+1`·`01`·`0x1F`·`True`·`~`는 문자열, `.inf`·`.nan`은 실수로 읽혀 유한하지 않아 거부, 명시적 `!!int '5'`는 정수. 그래서 `failsafe`(원문 글자)와 `json` 두 번 파싱해 평면 스칼라는 엔진 규칙으로 원문 글자를 다시 해석한다(`yaml.ts`). 정수는 BigInt로 읽고 Long 범위를 넘으면 거부(2^53 넘는 값 문제를 이렇게 해결). 키가 문자열이 아니게 읽히면(`1:`, `true:`, 빈 키) 따옴표를 쳤어도 거부(원문만 보고는 따옴표를 알 수 없어서 보수적으로).
+- 명시적 태그(`!`), 복합 키(`? `), 앵커·별칭 32개 초과, 노드 2만 개·확장 4배 예산 초과는 파싱 전후에 거부. 정규식이 문자열 안의 ` !x` 같은 글자에도 걸려 드물게 올바른 문서를 거부할 수 있다(거부 쪽 오류).
+- 맵 키 순서: JS 객체는 정수 꼴 키(`"10"`)를 앞으로 보낸다. 헤더 이름이 정수 꼴이면 `Host`/인증 이슈 순서가 엔진과 다를 수 있다. 실사용 가능성은 낮아 두었다.
+- `MarketDomains.normalize`의 IDN: JVM `IDN.toASCII` 대신 ASCII 호스트는 그대로(레이블 1~63자), 비ASCII는 런타임 `new URL`(UTS46)로 변환한다. `ß`·`ς`·ZWJ/ZWNJ·`。`는 엔진처럼 null. 변환 결과가 숫자와 점뿐이면 NFKC한 원문과 같을 때만 인정(전각 숫자 IPv4 우회 방지). 골든 15·40이 통과하지만 두 변환이 갈리는 다른 글자가 있을 수 있다(그 경우 서버는 호스트를 내고 기기는 null이 되어 설치가 막힌다, fail-closed).
+- `URLDecoder`는 직접 구현(`%` 뒤 16진 두 자리 아니면 null, `+`는 공백).
+
+**pg_cron 확인.** 로컬(`supabase/postgres:17.6.1.159`)에서 된다. 마이그레이션 `..03`이 확장을 켜고 일정 두 개(`market-retained-installs` 03:10, `market-cleanup-anonymous` 03:30, UTC)를 만든다. 1초 간격 임시 일정으로 `recompute_retained_installs()`가 실제로 도는 것(`cron.job_run_details` succeeded)을 확인한 뒤 지웠다. 호스팅 무료 플랜 가능 여부는 로컬로는 알 수 없고 M4a-4에서 확인한다.
+
+**테스트.** `supabase test db`: pgTAP 6개 파일 124건(RLS·권한, 불변 트리거와 연쇄 삭제, 신고 자격과 5건 숨김, 유지 설치 경계, 익명 정리, `approve_version` 권한). `server/tests`: Python 26건(골든 50건 일치를 직렬화한 JSON 글자까지 비교, 레지스트리 복사본 최신성 3건, 흐름 21건). 구현을 일부러 되돌려 확인한 것: 신고 임계 5→6, 유지 설치 `enabled_days >= 5`→`>= 4`, 불변 트리거에서 `update` 제거, `approve_version`의 관리자 검사 제거, 클라이언트에 `macros` 쓰기 권한 부여(pgTAP 각각 해당 테스트가 실패), `isPrivate`에서 `10/8` 제거(골든 실패), `Host` 헤더 비교를 `hostx`로(골든과 흐름 실패), 익명 계정 거부 해제(흐름 실패), `registry.json`의 `contentHash` 변경(복사본 테스트 실패). 모두 원복했고 원복 뒤 전부 통과를 다시 확인했다. 하지 못한 것: 호출 한도 수치를 바꾸는 되돌리기, IPv6 접두 해시 경로의 단위 확인(헤더에 IPv6가 오는 요청을 만들지 못함), 동시 호출 경쟁(어드바이저리 락은 코드로만 확인).
+
+**남은 것·알려진 한계.** 서버 이식을 로컬에서 Deno 없이(`deno test` 없이) `supabase functions serve` 안에서만 검증했다(Deno가 이 컴퓨터에 없다). 타입 검사는 하지 않았다. `publish`는 제목·요약을 요청 본문에서 받고(없으면 YAML `name`), 자동 게시 버전에서만 갱신한다. 둘러보기의 검색은 PostgREST 필터를 그대로 쓰며 값 이스케이프는 앱(M4a-2) 몫이다.
+
+### 리뷰 1회차 반영 (2026-11-28)
+
+민감 경로(`server/**`) 리뷰 1회차 지적 9건을 고쳤다. 마이그레이션은 아직 어디에도 배포하지 않아 기존 파일을 고쳤다(`supabase db reset`으로 다시 적용).
+
+1. **계정 삭제로 차단이 사라지던 문제(차단).** `macros.owner`를 `on delete set null`로 바꿨다. `delete_account`는 먼저 DB 함수 `market_withdraw_account`를 부른다: 호출자 설치의 `ip_prefix_hash`·`account_created_at`을 비우고(`device_hash`는 집계용으로 남김), `blocked`·`hidden`이 아닌 매크로를 새 상태 `withdrawn`으로 바꾸고 그 버전 행을 지운다(`blocked`·`hidden`의 버전은 증거로 남김). 버전 삭제는 불변 트리거를 이 함수 안에서만 통과한다(트랜잭션 로컬 설정 `dalkak.allow_version_delete`, 끝나면 `off`). `withdrawn`은 둘러보기·설치·새 버전·승인이 모두 막히고 slug는 점유된다. 동기화는 `macro_status = withdrawn`을 돌려준다. 같은 변경으로 `m.owner <> p_user`류 비교를 `is distinct from`으로 바꿨다(owner가 null인 행에서 `null <> x`가 거짓이 되어 검사가 풀리는 것을 막음. `can_report`, `market_publish`). 유지 설치 계산도 owner가 null이면 설치자 제외 조건을 적용하지 않는다. **앱 동작(M4a-3 이후)**: `blocked`는 끄고 알림, `withdrawn`은 계속 실행하며 "작성자가 내림, 업데이트 없음" 표시, `not_found`는 끄고 알림(fail-closed). 설계서 5·6절에 반영했다.
+2. **둘러보기가 `pending_version`·`owner`를 노출.** `anon`·`authenticated`의 `macros` 읽기를 열 단위 `grant select`로 좁혔다(`id, slug, title, summary, published_version, status, variant, retained_installs, created_at, updated_at, forked_from`). 소유자는 `my_macros()`(`SECURITY DEFINER`, `authenticated`만, `auth.uid()`의 행만)로 전체 행을 읽는다. 열 권한을 좁히자 `macro_versions` 정책의 `macros` 하위 조회가 `owner` 열을 못 읽어 실패해서, 그 조건을 `version_visible()`(`SECURITY DEFINER`) 함수로 옮겼다.
+3. **클라이언트 IP.** `ipPrefixHash`는 환경 변수 `CLIENT_IP_HEADER`(기본 `cf-connecting-ip`)가 가리키는 헤더 하나만 읽는다. `x-forwarded-for`·`x-real-ip`는 읽지 않는다. 읽을 수 없으면 한도를 건너뛰지 않고 공용 키 `install:ip:unknown`으로 같은 하루 300회를 센다(저장하는 `ip_prefix_hash`는 null). 호스팅의 실제 헤더 확인은 README 체크리스트 13번(M4a-4). 로컬 테스트는 `cf-connecting-ip`를 직접 보낸다(실행마다 다른 /24).
+4. **`approve_version` 실패 시 열림.** `coalesce(auth.role(), '') in ('', 'service_role')`에서 빈 문자열을 뺐다. 직접 연결은 `session_user in ('postgres', 'supabase_admin')` **그리고 `current_setting('role') = 'none'`**으로 판정한다(지시는 앞쪽 조건만이었다. pgTAP처럼 `set local role authenticated`로 바꿔도 `session_user`는 그대로 `postgres`라서 역할 조건을 함께 봐야 클레임 없는 `authenticated`가 거부된다. 운영에서 PostgREST는 `authenticator`로 접속해 `SET ROLE`을 하므로 둘 다 막힌다).
+5. **본문 크기.** `req.body` 스트림을 읽으며 바이트를 세다가 400,000바이트를 넘으면 즉시 413. `content-length`는 보지 않는다. 취소는 기다리지 않는다(보내는 쪽을 기다리다 멈추는 것을 로컬에서 확인해 `await`를 뺐다).
+6. **비ASCII 호스트.** 허용 목록(한글 음절, 히라가나·가타카나, CJK, Latin-1 글자(×·÷ 제외), Latin 확장-A) 밖의 글자가 하나라도 있으면 null(동적 주소). `ȡ`·`🦄`는 이제 동적이다. 서버가 엔진보다 엄격해질 수 있다(예: 키릴 문자 도메인은 서버가 동적 주소로 보고 `high`로 검수에 보낸다). 엔진은 그 호스트를 받아들일 수 있으나 서버가 더 엄격한 쪽이라 안전하다. 골든 말뭉치는 바꾸지 않았다.
+7. **별칭 펼침 크기.** 키·문자열의 바이트를 별칭이 가리킬 때마다 다시 세어 256 KiB(262,144바이트)를 넘으면 `TOO_LARGE`. 별칭이 없는 문서는 이 합이 원문 크기 이하라서 영향이 없다. 노드·구조 문자는 세지 않으므로 엔진의 `writeForShare` 크기보다 약간 느슨할 수 있다(원문 버퍼 한도와 4배 예산이 다른 쪽을 막는다).
+8. **유지 설치 정의.** `enabled_days`는 `now() < installed_at + 7일`일 때만 늘린다. `last_enabled_at`은 그 뒤에도 갱신한다("7일째 이후에도 켜짐 보고").
+9. **작은 것들.** 시퀀스에서 `anon`·`authenticated` 권한을 회수했다(`revoke ... on all sequences in schema public`). heartbeat는 항목을 `install_id` 순으로 처리하고(DB 함수 안에서 정렬), 없는 설치 id도 (사용자, id)별 하루 2회 한도를 쓰며, 사용자당 하루 20회 호출 상한(`RATE_LIMITED`, 429)을 둔다. `message in DB_ERRORS`는 `Object.hasOwn`으로. `config.toml` API `max_rows`를 100으로. README 목록 쿼리에 `yaml` 없음을 확인했다. 함수가 값 없이 끝나면(void) 응답 본문이 비어 `rpc()`가 JSON 파싱에서 죽던 문제도 같이 고쳤다.
+
+**테스트.** pgTAP 7개 파일 161건(새 파일 `70_heartbeat.test.sql`). `server/tests` Python 33건(골든 50건 일치, 레지스트리 복사본 3건, 흐름 28건). 되돌려서 새 테스트가 실패하는지 확인한 것: 계정 삭제(owner를 cascade로 되돌리고 `market_withdraw_account` 호출 제거: pgTAP 20번 2건, Python 삭제 3건 실패), 클라이언트 IP(구 헤더 읽기와 `if (ip)` 건너뛰기로 되돌림: `unknown` 테스트 실패), `approve_version`(빈 문자열 허용으로 되돌림: pgTAP 60번 클레임 없는 `authenticated` 테스트 실패). 모두 원복했고 원복 뒤 전부 통과를 다시 확인했다.
+
+**설계서에서 바뀐 것.** 5절 `macros` 행(owner·status·읽기 열), 불변 트리거 예외, 6절 계정 삭제 문단.
+
+**후속 과제.** 호스팅의 클라이언트 IP 헤더 확인(M4a-4). 별칭 펼침 크기는 구조 문자를 세지 않는 근사다. 서버가 `withdrawn`에서 `published_version`을 그대로 돌려주므로 앱은 `macro_status`로 업데이트 표시를 막아야 한다(M4a-3).
+
+### M4a-1 병합 (2026-11-28)
+
+**리뷰.** Codex는 사용 한도에 걸려 있어(2026-11-29 14:57까지) 서로 다른 두 모델을 Claude Opus와 Claude Sonnet으로 채웠다.
+- 1회차 Opus는 로컬 스택에서 직접 실험해 차단 1건(계정 삭제로 차단 신호가 사라짐)과 고칠 것 4건을 냈다.
+- 1회차 Sonnet(보안, 읽기 전용)은 고칠 것 5건을 냈고, 자동 보안 검토 2건(IP 헤더, 본문 크기)이 그중 둘과 겹쳤다.
+- 2회차에서는 두 모델 모두 1회차 지적이 닫혔고 새 차단이 없다고 판정했다. Opus는 slug 탈취, 남의 버전 삭제, `dalkak.allow_version_delete` 누출, `my_macros` 접근, `version_visible`을 로컬 스택에서 다시 실험해 모두 막혀 있음을 확인했다.
+- 메인 스레드가 직접 다시 돌린 결과(`supabase db reset` 뒤): pgTAP 7개 파일 161건, `server/tests` 33건(골든 50/50 포함), `tools/gate.sh` 모두 통과.
+
+**후속 과제로 넘긴 지적.**
+- 호스팅에서 `CLIENT_IP_HEADER`가 실제로 오는지, 그리고 프록시가 클라이언트가 보낸 `cf-connecting-ip`를 덮어쓰는지 M4a-4에서 확인한다. 헤더가 오지 않으면 모든 설치가 `unknown` 하나로 묶여 하루 300회에서 막힌다(README 13번).
+- `delete_account`에서 `market_withdraw_account`가 끝난 뒤 인증 삭제 전의 짧은 구간에 본인이 새 매크로를 올리면 소유자 없는 `published` 행이 남는다. 본인 행동으로만 생긴다.
+- `withdrawn` 매크로는 `published_version` 값이 남지만 버전 행이 없다. 앱은 상태를 보고 받기를 건너뛴다(M4a-3).
+- 관리자가 숨김을 풀어도 신고가 5건 이상 남아 있어 다음 신고 1건에 다시 숨겨진다.
+- 유지 설치의 소유자 제외는 `user_id` 기준이라, 같은 기기의 다른 계정 설치는 센다.
+- 검색어의 `%`, `_`, `\`는 앱이 걸러서 보낸다(M4a-2).
+- `device_hash`는 클라이언트 값이라 유지 설치 수를 부풀릴 수 있다. M4에서는 정렬에만 쓰고, 막는 것은 M5에서 한다(설계서 7절).
+- 별칭 펼침 크기는 구조 문자를 세지 않는 근사라 엔진보다 약간 느슨하다. 기기 검사가 최종 경계다.
+- 계정 삭제 뒤에도 `device_hash`는 집계용으로 남는다. 개인정보 처리방침에 적는다(사용자 판정 대기 항목).
+- 이 맥에 Deno가 없어 TypeScript 타입 검사는 하지 않았다. 함수는 `supabase functions serve` 실행으로만 검증했다.

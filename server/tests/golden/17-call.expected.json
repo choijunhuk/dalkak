@@ -1,0 +1,16 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "high",
+    "typeIds": ["log", "manual"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": true,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "USES_CALL", "path": "do[1]"},
+    {"code": "USES_CALL", "path": "on_error[0]"}
+  ]
+}

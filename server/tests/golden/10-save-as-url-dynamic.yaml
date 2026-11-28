@@ -1,0 +1,9 @@
+dalkak: 1
+id: save-as-url-dynamic
+name: 응답 주소
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://first.example.com/token", save_as: r}
+  - url.open: {url: "{{r.body}}"}
