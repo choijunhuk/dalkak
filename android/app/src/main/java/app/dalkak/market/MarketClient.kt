@@ -200,7 +200,9 @@ class MarketClient(
             401 -> MarketException.UNAUTHENTICATED
             429 -> MarketException.RATE_LIMITED
             403 -> "FORBIDDEN"
-            404 -> "NOT_FOUND"
+            // Not "NOT_FOUND": a 404 without our error body is a missing function or a wrong path (the gateway's answer),
+            // not the server saying the macro is gone, so it must not switch a macro off (MarketSync.REFUSED).
+            404 -> "HTTP_404"
             in 500..599 -> "SERVER"
             else -> MarketException.UNKNOWN
         }

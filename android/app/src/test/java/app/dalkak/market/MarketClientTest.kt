@@ -264,6 +264,14 @@ class MarketClientTest {
     }
 
     @Test
+    fun aBare404IsNotTheServerSayingTheMacroIsGone() {
+        val market = client(FakeTransport { MarketResponse(200, "{}") })
+        assertEquals("NOT_FOUND", market.errorCode(MarketResponse(404, """{"error":"NOT_FOUND"}""")))
+        assertEquals("HTTP_404", market.errorCode(MarketResponse(404, """{"code":"NOT_FOUND","message":"Function not found"}""")))
+        assertEquals("HTTP_404", market.errorCode(MarketResponse(404, "")))
+    }
+
+    @Test
     fun aReleaseBuildConnectsOverHttpsOnly() {
         assertTrue(MarketConfig("https://x.example", "k").configured)
         assertFalse(MarketConfig("http://x.example", "k").configured)
