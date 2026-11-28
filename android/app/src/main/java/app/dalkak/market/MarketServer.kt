@@ -64,11 +64,44 @@ object MarketQueries {
 
     fun version(macroId: String, version: String): String? =
         if (UUID.matches(macroId) && VERSION.matches(version)) {
-            "/rest/v1/macro_versions?macro_id=eq.$macroId&version=eq.$version&select=yaml,yaml_sha256,facts,min_app_version"
+            "/rest/v1/macro_versions?macro_id=eq.$macroId&version=eq.$version&select=yaml,yaml_sha256,facts,min_app_version,changelog"
         } else null
 }
 
-class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncServer {
+class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncServer, PublishServer {
+    override fun myMacros(): List<MyMacro> {
+        val rows = client.postForArray("/rest/v1/rpc/my_macros", JSONObject())
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            try {
+                MyMacro(
+                    row.getString("id"), row.getString("slug"), row.getString("status"),
+                    row.textOrNull("published_version"), row.textOrNull("pending_version"), row.textOrNull("block_reason"), row.textOrNull("forked_from"),
+                )
+            } catch (_: JSONException) {
+                null
+            }
+        }
+    }
+
+    override fun publish(request: PublishRequest): PublishResult {
+        val body = JSONObject().put("slug", request.slug).put("version", request.version).put("yaml", request.yaml)
+            .put("title", request.title).put("summary", request.summary).put("changelog", request.changelog)
+        request.forkedFrom?.let { body.put("forked_from", it) }
+        val answer = client.post("/functions/v1/publish", body)
+        return try {
+            PublishResult(answer.getString("version"), answer.getString("review"), answer.getString("status"), answer.getBoolean("published"))
+        } catch (_: JSONException) {
+            throw MarketException(MarketException.BAD_RESPONSE)
+        }
+    }
+
+    override fun report(macroId: String, reason: String) {
+        client.post("/functions/v1/report", JSONObject().put("macro_id", macroId).put("reason", reason))
+    }
+
+    private fun JSONObject.textOrNull(key: String): String? = if (isNull(key)) null else getString(key).takeIf { it.isNotEmpty() }
+
     override fun list(search: String, isFullBuild: Boolean, offset: Int): List<MarketListing> =
         listings(client.get(MarketQueries.list(search, isFullBuild, offset)))
 
@@ -79,7 +112,7 @@ class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncSe
         val path = MarketQueries.version(macroId, version) ?: throw MarketException(MarketException.BAD_RESPONSE)
         val row = parseArray(client.get(path)).optJSONObject(0) ?: return null
         return try {
-            ServerVersion(row.getString("yaml"), row.getString("yaml_sha256"), row.getJSONObject("facts"), row.getInt("min_app_version"))
+            ServerVersion(row.getString("yaml"), row.getString("yaml_sha256"), row.getJSONObject("facts"), row.getInt("min_app_version"), row.optString("changelog"))
         } catch (_: JSONException) {
             throw MarketException(MarketException.BAD_RESPONSE)
         }

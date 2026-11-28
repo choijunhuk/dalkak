@@ -236,6 +236,15 @@ class MacroRuntime(private val app: Application) {
             writeMacro(ids = listOf(localId)) { macros.save(yaml) } != null
 
         override suspend fun delete(localId: String) = this@MacroRuntime.delete(localId)
+
+        override suspend fun yamlOf(localId: String): String? = withContext(Dispatchers.IO) { macros.load(localId)?.yaml }
+
+        override suspend fun replace(localId: String, expected: String, yaml: String): Boolean =
+            writeMacro(ids = listOf(localId)) {
+                // Under the disk lock: an edit made since the update screen read the file is not overwritten.
+                require(macros.load(localId)?.yaml == expected) { "매크로가 그사이 바뀌었습니다." }
+                macros.save(yaml, localId)
+            } != null
     }
 
     val market: MarketHub by lazy {
@@ -637,7 +646,13 @@ class MacroRuntime(private val app: Application) {
         val id = macro.document.metadata.id
         // A dry run sends and changes nothing; a real run of a blocked macro is what the block is for.
         if (!dryRun && market.links.mayNotRun(id)) {
-            messages.trySend(if (market.links.isDenied(id)) R.string.market_blocked_cannot_run else R.string.market_waiting_cannot_run)
+            messages.trySend(
+                when {
+                    market.links.isDenied(id) -> R.string.market_blocked_cannot_run
+                    market.links.get(id)?.updateRequired == true -> R.string.market_waiting_update_cannot_run
+                    else -> R.string.market_waiting_cannot_run
+                },
+            )
             return@launch
         }
         val accepted = triggers.submitManual(macro, dryRun, trigger) {

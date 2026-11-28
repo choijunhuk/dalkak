@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 업데이트가 막힌 상태 -->
+    <string name="market_state_update_required">업데이트해야 다시 등록돼요</string>
+    <string name="market_waiting_update_cannot_run">마켓에 다시 등록하려면 먼저 이 매크로를 업데이트해야 해요. 업데이트하면 실행할 수 있어요.</string>
+
+    <!-- 오류: 계정 -->
+    <string name="market_error_otp">코드가 맞지 않거나 시간이 지났어요. 새 코드를 받아 다시 넣어 주세요.</string>
+    <string name="market_error_email_in_use">이미 다른 계정에서 쓰는 이메일이에요.</string>
+    <string name="market_error_email_invalid">이메일 주소를 확인해 주세요.</string>
+    <string name="market_error_captcha">사람 확인에 실패했어요. 잠시 뒤에 다시 해 주세요.</string>
+    <string name="market_error_need_email">이메일을 연결한 계정만 할 수 있어요. 설정의 계정에서 이메일을 연결해 주세요.</string>
+
+    <!-- 오류: 올리기·신고·업데이트 -->
+    <string name="market_error_report_not_allowed">이 매크로를 설치한 적이 있는, 이메일을 연결한 계정만 신고할 수 있어요.</string>
+    <string name="market_error_already_reported">이미 신고한 매크로예요.</string>
+    <string name="market_error_version_not_increased">서버에 이미 같거나 더 높은 버전이 있어요. 매크로의 버전을 올린 뒤 다시 올려 주세요.</string>
+    <string name="market_error_forked">원본을 설치한 기록이 맞지 않아 올릴 수 없어요. 마켓에서 설치한 매크로를 고쳐 올릴 때는 새 id로 올려야 해요.</string>
+    <string name="market_error_forbidden">이 id는 다른 사람이 이미 쓰고 있어요. 매크로의 id를 바꿔 주세요.</string>
+    <string name="market_error_publish_check">서버 검사를 통과하지 못했어요.</string>
+    <string name="market_error_publish_blocked">이 매크로는 마켓에서 차단돼서 새 버전을 올릴 수 없어요.</string>
+    <string name="market_error_publish_withdrawn">이 매크로는 내려간 상태라서 새 버전을 올릴 수 없어요.</string>
+    <string name="market_error_changed">업데이트를 준비하는 사이에 매크로가 바뀌었어요. 다시 열어서 확인해 주세요.</string>
+    <string name="market_error_not_updatable">이 매크로는 지금 업데이트할 수 없어요.</string>
+
+    <!-- 이슈(공유할 수 없는 이유). %1$s는 위치, %2$s는 항목 이름 -->
+    <string name="market_issue_where">위치: %1$s</string>
+    <string name="market_issue_too_large">매크로가 너무 커요. 256KB를 넘을 수 없어요.</string>
+    <string name="market_issue_secret_default">비밀 변수에 값이 남아 있어요. 올릴 때는 비워서 올려요.</string>
+    <string name="market_issue_credential_header">헤더에 인증 값이 직접 적혀 있어요. 비밀 변수를 만들어 {{vars.이름}}으로 넣어 주세요.</string>
+    <string name="market_issue_credential_query">주소의 쿼리에 인증 값이 직접 적혀 있어요. 비밀 변수를 {{vars.이름}}으로 넣어 주세요.</string>
+    <string name="market_issue_uses_call">다른 매크로를 부르는 단계(call)는 올릴 수 없어요. 설치한 사람의 기기에는 그 매크로가 없어요.</string>
+    <string name="market_issue_uses_webhook">webhook 트리거는 아직 올릴 수 없어요.</string>
+    <string name="market_issue_unknown_type">이 앱이 모르는 항목이에요: %1$s</string>
+    <string name="market_issue_url_not_http">http나 https 주소가 아니거나 주소를 읽을 수 없어요.</string>
+    <string name="market_issue_host_header">Host 헤더는 쓸 수 없어요.</string>
+    <string name="market_issue_headers_not_literal">헤더는 하나씩 적어야 해요. 변수 하나로 통째로 넣을 수 없어요.</string>
+    <string name="market_issue_secret_literal_set">비밀 변수에는 다른 비밀 변수나 트리거 값만 넣을 수 있어요. 글자를 직접 쓰거나 섞을 수 없어요.</string>
+    <string name="market_issue_private_address">내 기기나 내부 네트워크로 가는 주소는 올릴 수 없어요.</string>
+    <string name="market_issue_uses_macro_control">다른 매크로를 켜고 끄는 단계는 올릴 수 없어요.</string>
+    <string name="market_issue_other">마켓 규칙에 맞지 않아요: %1$s</string>
+
+    <!-- 매크로의 마켓 화면 -->
+    <string name="editor_market">마켓</string>
+    <string name="market_manage_title">마켓</string>
+    <string name="market_manage_installed">마켓에서 설치한 매크로 · %1$s · v%2$s</string>
+    <string name="market_manage_mine_title">내 올리기 상태</string>
+    <string name="market_mine_none">아직 올리지 않았어요.</string>
+    <string name="market_mine_published">공개됨 (v%1$s)</string>
+    <string name="market_mine_pending">검수 대기 (v%1$s) · 검수가 끝나면 공개돼요</string>
+    <string name="market_mine_also_pending">v%1$s는 검수를 기다려요</string>
+    <string name="market_mine_hidden">숨겨짐 · 신고가 쌓여 마켓 목록에서 빠졌어요</string>
+    <string name="market_mine_blocked">차단됨</string>
+    <string name="market_mine_blocked_reason">차단됨: %1$s</string>
+    <string name="market_mine_withdrawn">내려감 · 작성자 계정이 지워졌어요</string>
+    <string name="market_mine_failed">올리기 상태를 읽지 못했어요.</string>
+    <string name="market_publish_button">마켓에 올리기</string>
+    <string name="market_publish_need_email">이메일을 연결한 계정만 올릴 수 있어요. 설정의 계정에서 이메일을 연결해 주세요.</string>
+    <string name="market_update_button">업데이트 (v%1$s)</string>
+    <string name="market_update_check_button">업데이트 확인</string>
+    <string name="market_report_button">신고</string>
+    <string name="market_report_need_email">이메일을 연결한 계정이고 이 매크로를 설치한 적이 있어야 신고할 수 있어요.</string>
+
+    <!-- 올리기 -->
+    <string name="market_publish_title">마켓에 올리기</string>
+    <string name="market_publish_checking">이 기기에서 검사하는 중…</string>
+    <string name="market_publish_refused_title">올릴 수 없어요</string>
+    <string name="market_publish_refused_invalid">매크로에 오류가 있어요. 편집기에서 오류를 고친 뒤 다시 와 주세요.</string>
+    <string name="market_publish_refused_note">서버에는 아무것도 보내지 않았어요.</string>
+    <string name="market_publish_facts_note">아래는 이 기기가 매크로를 읽은 결과예요. 서버가 같은 규칙으로 다시 검사해요.</string>
+    <string name="market_publish_secret_removed">비밀 변수에 넣어 둔 값(%1$s)은 올리지 않아요. 비워서 올라가요.</string>
+    <string name="market_publish_warn_random">%1$s에 길고 무작위로 보이는 글자가 있어요. 비밀 키를 붙여 넣은 것이라면 비밀 변수로 옮겨 주세요. 올리는 것을 막지는 않아요.</string>
+    <string name="market_publish_limit_note">헤더나 본문에 직접 쓴 비밀 값은 완전히 걸러낼 수 없어요. 올리기 전에 내용을 한 번 더 확인해 주세요.</string>
+    <string name="market_publish_version_line">올릴 버전 v%1$s</string>
+    <string name="market_publish_version_low">서버에는 이미 v%1$s가 있어요. 매크로의 버전을 그보다 높게 올린 뒤 다시 와 주세요. 앱이 버전을 대신 올리지는 않아요.</string>
+    <string name="market_publish_blocked">이 매크로는 마켓에서 차단돼서 새 버전을 올릴 수 없어요.</string>
+    <string name="market_publish_withdrawn">이 매크로는 내려간 상태라서 새 버전을 올릴 수 없어요.</string>
+    <string name="market_publish_review_note">위험도가 높아서 올리면 검수를 거친 뒤 공개돼요. 그동안은 다른 사람에게 보이지 않아요.</string>
+    <string name="market_publish_fork_note">마켓에서 설치한 매크로를 바탕으로 한 것으로 기록돼요.</string>
+    <string name="market_publish_title_label">제목</string>
+    <string name="market_publish_summary_label">요약</string>
+    <string name="market_publish_changelog_label">변경 내용</string>
+    <string name="market_publish_go">올리기</string>
+    <string name="market_publish_going">올리는 중…</string>
+    <string name="market_publish_done_public">%1$s v%2$s를 올렸어요. 마켓에 공개됐어요.</string>
+    <string name="market_publish_done_review">%1$s v%2$s를 올렸어요. 검수 대기 중이고, 검수가 끝나면 공개돼요.</string>
+    <string name="market_publish_server_issues">서버 검사에서 걸린 것</string>
+    <string name="market_publish_device_ok">이 기기의 검사는 통과했어요.</string>
+
+    <!-- 업데이트 -->
+    <string name="market_update_title">%1$s 업데이트</string>
+    <string name="market_update_versions">v%1$s → v%2$s</string>
+    <string name="market_update_checking">새 버전을 확인하는 중…</string>
+    <string name="market_update_none">받을 새 버전이 없어요.</string>
+    <string name="market_update_unreadable">이 매크로 파일을 읽을 수 없어서 비교할 수 없어요.</string>
+    <string name="market_update_changelog">변경 내용</string>
+    <string name="market_update_changelog_empty">작성자가 적지 않았어요.</string>
+    <string name="market_update_diff_title">권한과 주소의 차이</string>
+    <string name="market_update_diff_none">권한, 위험도, 보내는 주소가 그대로예요.</string>
+    <string name="market_update_diff_grew">늘어난 것이 있어요. 확인한 뒤 적용해 주세요.</string>
+    <string name="market_update_risk_up">위험도가 올랐어요: %1$s → %2$s</string>
+    <string name="market_update_risk_down">위험도가 내려갔어요: %1$s → %2$s</string>
+    <string name="market_update_perm_added">권한 늘어남: %1$s</string>
+    <string name="market_update_perm_removed">권한 줄어듦: %1$s</string>
+    <string name="market_update_domain_added">보내는 주소 늘어남: %1$s</string>
+    <string name="market_update_domain_removed">보내는 주소 줄어듦: %1$s</string>
+    <string name="market_update_dynamic_up">실행 때 정해지는 주소가 늘어났어요: %1$d개 → %2$d개</string>
+    <string name="market_update_dynamic_down">실행 때 정해지는 주소가 줄었어요: %1$d개 → %2$d개</string>
+    <string name="market_update_edited">이 매크로를 고친 내용이 사라져요. 작성자의 새 버전으로 바뀌어요. 지키고 싶다면 먼저 복제해 두세요.</string>
+    <string name="market_update_secrets_kept">입력해 둔 비밀 값은 그대로 두어요: %1$s</string>
+    <string name="market_update_secrets_new">새 비밀 변수는 값을 넣어 주세요: %1$s</string>
+    <string name="market_update_keeps">켜짐 상태와 매크로 id는 그대로예요.</string>
+    <string name="market_update_apply">적용</string>
+    <string name="market_update_applying">적용하는 중…</string>
+    <string name="market_update_done">v%1$s로 업데이트했어요.</string>
+    <string name="market_update_done_pending">업데이트는 적용했지만 마켓 서버에는 아직 알리지 못했어요. 다음 동기화 때 다시 시도해요.</string>
+
+    <!-- 신고 -->
+    <string name="market_report_title">신고하기</string>
+    <string name="market_report_reason_unsafe">안전하지 않아 보여요</string>
+    <string name="market_report_reason_differs">설명과 다르게 동작해요</string>
+    <string name="market_report_reason_spam">스팸이거나 광고예요</string>
+    <string name="market_report_reason_other">기타</string>
+    <string name="market_report_detail_label">자세한 내용 (500자까지)</string>
+    <string name="market_report_send">신고하기</string>
+    <string name="market_report_done">신고했어요. 여러 명이 신고하면 마켓 목록에서 빠져요.</string>
+
+    <!-- 계정 -->
+    <string name="account_title">계정</string>
+    <string name="account_anonymous">이메일을 연결하지 않았어요. 연결하면 매크로를 올리고 신고할 수 있어요. 설치한 매크로는 그대로예요.</string>
+    <string name="account_email_label">이메일</string>
+    <string name="account_send_code">코드 받기</string>
+    <string name="account_code_sent">%1$s로 6자리 코드를 보냈어요.</string>
+    <string name="account_code_label">메일로 온 6자리 코드</string>
+    <string name="account_confirm">확인</string>
+    <string name="account_other_email">다른 이메일로 다시</string>
+    <string name="account_linked_title">연결된 이메일</string>
+    <string name="account_linked_done">이메일을 연결했어요.</string>
+    <string name="account_not_connected">마켓에 연결할 수 없는 앱이에요.</string>
+    <string name="account_delete">계정 삭제</string>
+    <string name="account_delete_title">마켓 계정을 지울까요?</string>
+    <string name="account_delete_body">지우면 이렇게 돼요.\n· 올린 매크로는 작성자가 내린 상태가 되고, 올린 내용이 서버에서 지워져요.\n· 차단됐거나 숨겨진 매크로는 증거로 남아요.\n· 설치한 매크로는 이 기기에서 계속 동작해요. 다음 동기화 때 새 계정으로 다시 등록돼요.</string>
+    <string name="account_delete_continue">계속</string>
+    <string name="account_delete_final_title">정말 지울까요?</string>
+    <string name="account_delete_final_body">계정을 지우면 되돌릴 수 없어요. 연결한 이메일도 이 계정에서 떨어져요.</string>
+    <string name="account_delete_confirm">지우기</string>
+    <string name="account_deleted">계정을 지웠어요.</string>
+</resources>

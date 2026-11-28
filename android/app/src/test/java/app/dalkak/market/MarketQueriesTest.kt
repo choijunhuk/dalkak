@@ -61,7 +61,7 @@ class MarketQueriesTest {
     fun idsAndVersionsAreCheckedBeforeTheyGoInAPath() {
         val id = "11111111-1111-1111-1111-111111111111"
         assertEquals(
-            "/rest/v1/macro_versions?macro_id=eq.$id&version=eq.1.2.0&select=yaml,yaml_sha256,facts,min_app_version",
+            "/rest/v1/macro_versions?macro_id=eq.$id&version=eq.1.2.0&select=yaml,yaml_sha256,facts,min_app_version,changelog",
             MarketQueries.version(id, "1.2.0"),
         )
         assertNull(MarketQueries.version("$id&select=owner", "1.0.0"))

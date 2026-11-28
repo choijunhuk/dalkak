@@ -302,7 +302,8 @@ class RunPipeline(
             // past the file (it is not coming back). No run, no record.
             if (!running) return
         }
-        val executor = executorFor(MacroLookup { macros.load(it)?.document })
+        // `call` does not find a macro the market blocked (or whose install is not registered): it would run with the caller's HTTP rules.
+        val executor = executorFor(MacroLookup { id -> if (marketDenied(id)) null else macros.load(id)?.document })
         val started = clock()
         var completed: RunRecord? = null
         var failure: Throwable? = null

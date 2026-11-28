@@ -60,6 +60,10 @@ import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.RunSummary
 import app.dalkak.ui.editor.MacroRef
 import app.dalkak.store.StoredRun
+import app.dalkak.ui.screens.AccountScreen
+import app.dalkak.ui.screens.MarketManageScreen
+import app.dalkak.ui.screens.MarketPublishScreen
+import app.dalkak.ui.screens.MarketUpdateScreen
 import app.dalkak.ui.screens.DeveloperSettingsScreen
 import app.dalkak.ui.screens.HealthScreen
 import app.dalkak.ui.screens.HomeScreen
@@ -78,6 +82,10 @@ private const val EDITOR = "editor/{id}?template={template}"
 private const val HISTORY = "history/{id}"
 private const val RUN = "run/{macroId}/{id}"
 private const val MARKET_DETAIL = "market/{id}"
+private const val MARKET_MANAGE = "market/manage/{id}"
+private const val MARKET_PUBLISH = "market/publish/{id}"
+private const val MARKET_UPDATE = "market/update/{id}"
+private const val ACCOUNT = "settings/account"
 private const val HEALTH = "health"
 private const val DEVELOPER = "settings/developer"
 private const val HISTORY_PAGE_SIZE = 20
@@ -243,9 +251,52 @@ fun DalkakApp(state: DalkakState) {
                         },
                     )
                 }
+                composable(MARKET_MANAGE) { entry ->
+                    val id = requireNotNull(entry.arguments?.getString("id"))
+                    MarketManageScreen(
+                        localId = id,
+                        name = snapshot.macros.firstOrNull { it.document.metadata.id == id }?.document?.metadata?.name ?: id,
+                        link = marketLinks[id],
+                        emailLinked = state.market.account.email != null,
+                        myMacros = state.market::myMacros,
+                        report = { reason -> state.market.report(id, reason) },
+                        onPublish = { nav.navigate("market/publish/$id") },
+                        onUpdate = { nav.navigate("market/update/$id") },
+                        onBack = back,
+                    )
+                }
+                composable(MARKET_PUBLISH) { entry ->
+                    val id = requireNotNull(entry.arguments?.getString("id"))
+                    MarketPublishScreen(
+                        localId = id,
+                        prepare = { state.market.preparePublish(id) },
+                        publish = state.market::publish,
+                        onBack = back,
+                    )
+                }
+                composable(MARKET_UPDATE) { entry ->
+                    val id = requireNotNull(entry.arguments?.getString("id"))
+                    MarketUpdateScreen(
+                        localId = id,
+                        prepare = { state.market.prepareUpdate(id) },
+                        apply = state.market::applyUpdate,
+                        onBack = back,
+                    )
+                }
+                composable(ACCOUNT) {
+                    AccountScreen(
+                        configured = state.market.configured,
+                        readEmail = { state.market.account.email },
+                        requestCode = state.market::requestEmailCode,
+                        confirmCode = state.market::confirmEmailCode,
+                        deleteAccount = state.market::deleteAccount,
+                        onBack = back,
+                    )
+                }
                 composable(Tab.Settings.route) {
                     SettingsScreen(
                         onOpenDeveloper = { nav.navigate(DEVELOPER) },
+                        onOpenAccount = { nav.navigate(ACCOUNT) },
                         failureAlerts = failureAlerts,
                         onFailureAlerts = state::setFailureAlertsEnabled,
                     )
@@ -345,6 +396,7 @@ fun DalkakApp(state: DalkakState) {
                                 onDelete = { state.delete(it); back() },
                                 onHistory = { nav.navigate("history/$it") },
                                 knownMacros = snapshot.macros.map { MacroRef(it.document.metadata.id, it.document.metadata.name) },
+                                onMarket = { nav.navigate("market/manage/$it") },
                                 marketNote = marketLinks[savedId ?: id]?.takeIf { !it.removed }?.let { marketLinkLine(resources, it) },
                             )
                         }

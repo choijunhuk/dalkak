@@ -141,7 +141,8 @@ class MarketSync(
      * left. Returns true when the server could not be reached or some are left for the next run.
      */
     private suspend fun registerAll(deadline: Long): Boolean {
-        val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && (link.installId == null || link.reregister) }
+        // A link that waits for an update is not tried again: the server would say the same until the update is applied.
+        val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && !link.updateRequired && (link.installId == null || link.reregister) }
         var done = 0
         var left = false
         for ((id, link) in todo) {
@@ -152,6 +153,11 @@ class MarketSync(
                 links.registered(id, installId, userIdOrNull())
             } catch (failure: MarketException) {
                 if (failure.code in UNREACHABLE) return true
+                if (failure.code == VERSION_NOT_CURRENT) {
+                    // An old version: the macro waits (it does not run, MarketLinks.mayNotRun) until an update registers the new one.
+                    guarded { links.update(id) { it.copy(updateRequired = true) } }
+                    continue
+                }
                 // Only an answer about this macro switches it off; anything else (a proxy's 4xx, a code this app does not
                 // know) is tried again next time. Meanwhile the macro does not run (MarketLinks.mayNotRun).
                 if (failure.code !in REFUSED) {
@@ -180,7 +186,17 @@ class MarketSync(
     /** One heartbeat for every registered install. Returns true when the server could not be reached. */
     private suspend fun reportAll(now: Long): Boolean {
         // A link that waits to be registered again has an install id the server does not know: it is not reported (unless its macro is deleted).
-        val entries = links.all().filter { (_, link) -> link.installId != null && (!link.reregister || link.removed) }
+        val currentUser by lazy { userIdOrNull() }
+        // A macro the author withdrew keeps running, and its install is not registered again by another account: it is
+        // not reported either (the server would answer "not found"). Its answer time moves on, as if the server had spoken.
+        fun orphanedWithdrawn(link: MarketLink) =
+            !link.removed && link.withdrawn && link.userId != null && currentUser?.let { it != link.userId } == true
+        links.all().filter { (_, link) -> link.withdrawn && orphanedWithdrawn(link) }.keys.forEach { id ->
+            guarded { links.update(id) { it.copy(lastSyncedAtMs = now, staleHandled = false) } }
+        }
+        val entries = links.all().filter { (_, link) ->
+            link.installId != null && (!link.reregister || link.removed) && !orphanedWithdrawn(link)
+        }
         if (entries.isEmpty()) return false
         // One entry per install id (a deleted macro and its new install can share one): the live link speaks for it.
         val byInstall = entries.entries.groupBy({ it.value.installId!! }, { it.key to it.value })
@@ -190,7 +206,6 @@ class MarketSync(
             val id = (live ?: group.first()).first
             HeartbeatItem(installId, live != null && host.isEnabled(id), runs.getValue(id), live == null)
         }
-        val currentUser by lazy { userIdOrNull() }
         var unreachable = false
         for (chunk in items.chunked(MAX_ITEMS)) {
             val answers = try {
@@ -243,7 +258,8 @@ class MarketSync(
                 }
                 if (link.userId != null && currentUser()?.let { it != link.userId } == true) {
                     // The account is another one than the one that registered this install: the server lost it, not refused it. Register it again.
-                    links.update(localId) { it.copy(reregister = true, lastSyncedAtMs = now) }
+                    // Unless the author withdrew the macro: it keeps running as it is and is not registered (the server would refuse).
+                    links.update(localId) { it.copy(reregister = !link.withdrawn, lastSyncedAtMs = now) }
                     return
                 }
                 // The server does not know this install (fail closed): off, and told once.
@@ -307,7 +323,10 @@ class MarketSync(
         )
 
         /** What `install` answers about the macro itself (server `market_install`, request checks): these switch it off. */
-        private val REFUSED = setOf("NOT_FOUND", "NOT_INSTALLABLE", "VERSION_NOT_CURRENT", "BAD_REQUEST")
+        private val REFUSED = setOf("NOT_FOUND", "NOT_INSTALLABLE", "BAD_REQUEST")
+
+        /** `install` answers this when the version is not the public one: the macro waits for an update (it does not run, it is not turned off). */
+        private const val VERSION_NOT_CURRENT = "VERSION_NOT_CURRENT"
 
         /** When the next sync is due: a day after the last one that worked, a few hours after one that failed. */
         fun nextDueMs(state: SyncStateStore.State, nowMs: Long): Long {

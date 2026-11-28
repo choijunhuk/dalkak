@@ -14,7 +14,7 @@ import java.io.IOException
 import org.json.JSONObject
 
 /** The public version of a macro as the server stores it (`macro_versions`). [facts] is the server's value, kept as JSON. */
-class ServerVersion(val yaml: String, val yamlSha256: String, val facts: JSONObject, val minAppVersion: Int)
+class ServerVersion(val yaml: String, val yamlSha256: String, val facts: JSONObject, val minAppVersion: Int, val changelog: String = "")
 
 /** Why an install did not go on. Everything but [APP_TOO_OLD] and [NEEDS_FULL_BUILD] means "do not install, and report it" (fail closed). */
 enum class RefusalReason {
@@ -45,18 +45,45 @@ class InstallPlan internal constructor(
      * notification permission is asked when the user turns it on). Null when the written text does not derive the same
      * facts (never expected; then nothing is saved).
      */
-    fun yamlFor(localId: String): String? {
-        val text = MacroWriter().write(document.copy(metadata = document.metadata.copy(id = localId, enabled = false)))
+    fun yamlFor(localId: String): String? = yamlForUpdate(localId, enabled = false, keep = emptyMap())
+
+    /**
+     * The text of an update of [localId]: the new version with the local id, the switch as it is now ([enabled]) and the
+     * secret values the user typed ([keep], by variable name; only a secret variable of the new version takes one).
+     * The kept values are taken out again for the checks, so what is compared is what the market sent. Null when the
+     * written text does not pass them (never expected; then nothing is saved).
+     */
+    fun yamlForUpdate(localId: String, enabled: Boolean, keep: Map<String, Any?>): String? {
+        val merged = document.copy(
+            metadata = document.metadata.copy(id = localId, enabled = enabled),
+            variables = document.variables.map { if (it.secret && it.name in keep) it.copy(default = keep[it.name]) else it },
+        )
+        val text = try {
+            MacroWriter().write(merged)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
         val again = (MacroParser().parse(text) as? ParseResult.Success)?.document ?: return null
-        if (MarketCheck.check(again).isNotEmpty()) return null
+        val shared = again.copy(variables = again.variables.map { if (it.secret) it.copy(default = null) else it })
+        if (MarketCheck.check(shared).isNotEmpty()) return null
         // The structure too, not the facts alone: what was received (parsed again) against what is saved, without id and enabled (positions are not compared by the model).
         val received = (MacroParser().parse(yaml) as? ParseResult.Success)?.document ?: return null
-        if (neutral(received) != neutral(again)) return null
-        return text.takeIf { sameMeaning(MarketFacts.derive(again).toJsonValue(), facts.toJsonValue()) }
+        if (neutral(received) != neutral(shared)) return null
+        return text.takeIf { sameMeaning(MarketFacts.derive(shared).toJsonValue(), facts.toJsonValue()) }
     }
 
     private fun neutral(doc: MacroDoc) = doc.copy(metadata = doc.metadata.copy(id = "", enabled = false))
 }
+
+/** SHA-256 of the macro without its id, its switch and its secret values: what stays the same when only those change. */
+internal fun coreSha256(doc: MacroDoc): String = sha256Hex(
+    MacroWriter().write(
+        doc.copy(
+            metadata = doc.metadata.copy(id = "core", enabled = false),
+            variables = doc.variables.map { if (it.secret) it.copy(default = null) else it },
+        ),
+    ),
+)
 
 object InstallVerifier {
     /**
@@ -130,7 +157,7 @@ class MarketInstaller(
             macroId = listing.id, slug = listing.slug, title = listing.title, version = plan.version, installId = null,
             yamlSha256 = plan.yamlSha256, installedAtMs = now, risk = plan.facts.risk.name.lowercase(), reportedUntilMs = now,
             serverStatus = ServerStatus.PUBLISHED, publishedVersion = plan.version, lastSyncedAtMs = now,
-            savedSha256 = sha256Hex(yaml),
+            savedSha256 = sha256Hex(yaml), coreSha256 = (MacroParser().parse(yaml) as? ParseResult.Success)?.document?.let(::coreSha256),
         )
         try {
             links.put(localId, link)

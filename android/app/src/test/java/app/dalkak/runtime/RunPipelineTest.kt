@@ -160,6 +160,39 @@ class RunPipelineTest {
         rig.awaitRecords(2)
     }
 
+    private val callerYaml = """
+        dalkak: 1
+        id: parent
+        name: Parent
+        version: 1.0.0
+        when: [{ manual: {} }]
+        do:
+          - call: { macro: deposit }
+    """.trimIndent()
+
+    @Test
+    fun aCallDoesNotFindAMarketMacroThatMayNotRun() {
+        // A macro of the user's own that calls one the market blocked (or whose install waits): the called one does not run,
+        // or it would run with the caller's rules instead of the stricter ones of a market macro.
+        val ran = AtomicInteger()
+        val denied = Rig(handler = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }, marketDenied = { it == "deposit" })
+        denied.macros.save(macroYaml)
+        denied.macros.save(callerYaml)
+        assertTrue(denied.pipeline.submit(denied.request(trigger = "manual", id = "parent")).accepted)
+        denied.awaitRecords(1)
+        assertEquals(0, ran.get())
+        assertEquals(RunStatus.FAILED, denied.summaries("parent").single().status)
+
+        // The same call of a macro that may run goes through.
+        val allowed = Rig(handler = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }, dir = temporary.newFolder())
+        allowed.macros.save(macroYaml)
+        allowed.macros.save(callerYaml)
+        assertTrue(allowed.pipeline.submit(allowed.request(trigger = "manual", id = "parent")).accepted)
+        allowed.awaitRecords(1)
+        assertEquals(1, ran.get())
+        assertEquals(RunStatus.SUCCESS, allowed.summaries("parent").single().status)
+    }
+
     @Test
     fun aTriggerRunIsRecordedWithItsTriggerAndLeavesTheLedgerEmpty() {
         val rig = Rig()
