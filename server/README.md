@@ -27,7 +27,7 @@ supabase stop --no-backup            # 끝낼 때 (로컬 데이터를 버린다
 
 `supabase test db`는 처음 한 번 `pg_prove` 이미지를 내려받는다. 테스트는 로컬 데이터를 지우지 않고 자기 행만 본다. 처음 상태로 돌리려면 `supabase db reset`.
 
-함수 비밀 값은 `supabase/functions/.env`(로컬 전용 소금 값이라 비밀이 아니다)에서 읽는다. `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`는 Supabase가 넣어 준다.
+함수 비밀 값은 `supabase/functions/.env`에서 읽는다. 처음 한 번 `cp supabase/functions/.env.example supabase/functions/.env`로 만든다(로컬 전용 소금 값이라 비밀은 아니지만 `.env`는 저장소에 넣지 않는다). `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`는 Supabase가 넣어 준다.
 
 ## 엔진이 바뀌면
 
