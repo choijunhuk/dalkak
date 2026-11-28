@@ -14,6 +14,7 @@ import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.nio.charset.Charset
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +62,10 @@ class HttpRequestHandler(
     private val queueTooLargeMessage: String = "request too large for the queue",
     private val queueFullMessage: String = "queue is full",
     private val queueFailedMessage: String = "could not queue the request",
+    /** Stricter rules for macros that came from the market; null (or any other macro) keeps the plain rules. */
+    private val market: MarketHttpPolicy? = null,
+    private val privateAddressMessage: String = "HTTP address is not allowed",
+    private val marketDeniedMessage: String = "the market blocked this macro",
 ) : ActionHandler {
     /**
      * A step with `when_offline: queue` (the executor says so in [QueueParams]) goes to the queue when the device is
@@ -69,10 +74,14 @@ class HttpRequestHandler(
      */
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
+        // First of all, before anything is queued or sent: a blocked macro (or one the server does not know) sends nothing, a queued request of it included.
+        if (market?.denies(currentCoroutineContext()[RunningMacro]?.id) == true) throw ActionFailure(marketDeniedMessage)
+        // A macro that came from the market is held to what its install screen showed; the user's own macros are not.
+        val strictHost = if (market?.appliesTo(currentCoroutineContext()[RunningMacro]?.id) == true) {
+            (parameters["url"] as? String)?.let(MarketDomains::normalize) ?: throw ActionFailure(invalidUrlMessage)
+        } else null
         val url = try {
             val text = parameters.getValue("url") as String
-            // The market shows the host MarketDomains finds; a URL it cannot read is not sent (display and request must agree).
-            require(MarketDomains.normalize(text) != null)
             URL(text).also {
                 require(it.protocol.lowercase() in setOf("http", "https") && it.toURI().rawUserInfo == null)
             }
@@ -94,6 +103,16 @@ class HttpRequestHandler(
         val macroId = parameters[QueueParams.MACRO_ID] as? String
         if (queueing && (connectivity!!.isOffline() || (macroId != null && outbox!!.hasPending(macroId)))) {
             return enqueue(url.toString(), method, sent, timeoutMs.toLong(), deliveryId)
+        }
+        // A market macro never goes to a private or loopback host (publishing refuses those); another host must not resolve to the installer's own network.
+        if (strictHost != null) {
+            if (MarketDomains.isPrivate(strictHost)) throw ActionFailure(privateAddressMessage)
+            val blocked = try {
+                runInterruptible(Dispatchers.IO) { market!!.resolvesToPrivate(strictHost) }
+            } catch (_: UnknownHostException) {
+                throw ActionFailure(connectionFailedMessage)
+            }
+            if (blocked) throw ActionFailure(privateAddressMessage)
         }
         val connection = try {
             (url.openConnection() as HttpURLConnection).apply {
@@ -269,14 +288,17 @@ class HttpRequestHandler(
 class HandlerTransport(private val handler: HttpRequestHandler) : Transport {
     override suspend fun send(item: app.dalkak.outbox.OutboxItem): Int {
         val answer = withTimeoutOrNull(item.timeoutMillis.coerceAtLeast(1L)) {
-            handler.execute("http.request", buildMap {
-                put("method", item.method)
-                put("url", item.url)
-                put("headers", item.headers)
-                item.body?.let { put("body", it) }
-                put("timeout", item.timeoutMillis)
-                put(STATUS_ONLY, true)
-            })
+            // The macro that queued the request is the one whose rules the send follows.
+            withContext(RunningMacro(item.macroId)) {
+                handler.execute("http.request", buildMap {
+                    put("method", item.method)
+                    put("url", item.url)
+                    put("headers", item.headers)
+                    item.body?.let { put("body", it) }
+                    put("timeout", item.timeoutMillis)
+                    put(STATUS_ONLY, true)
+                })
+            }
         } ?: throw NetworkFailure("timed out")
         return (answer["status"] as Number).toInt()
     }

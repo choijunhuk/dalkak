@@ -1,5 +1,6 @@
 package app.dalkak.runtime
 
+import app.dalkak.actions.RunningMacro
 import app.dalkak.engine.run.Executor
 import app.dalkak.engine.run.RunContext
 import app.dalkak.engine.run.RunRecord
@@ -55,6 +56,9 @@ interface RunMessages {
 
     /** A boot firing of a macro whose file could not be read at that boot. */
     fun notStartedBootUnreadable(): String
+
+    /** A run of a macro the market blocked (or does not know) that was about to start. */
+    fun notStartedMarketDenied(): String = notStarted(null, null)
 }
 
 /**
@@ -119,6 +123,8 @@ class RunPipeline(
      * delivery that ends later cannot write next to a record that is gone. Throws [IOException] to be tried again.
      */
     private val deleteQueued: (macroId: String) -> Unit = {},
+    /** The market blocked the macro or does not know its install: a real run of it does not start (a dry run does). */
+    private val marketDenied: (macroId: String) -> Boolean = { false },
     /** Called when a ledger or record write failed (once per step that is then tried again). */
     private val onWriteFailed: () -> Unit = {},
     /** Called when an outcome cannot be recorded at all: it stays in the ledger (the status check counts it). */
@@ -272,6 +278,11 @@ class RunPipeline(
                 return
             }
         }
+        // Checked here, where every real run (screen, trigger, widget, tile, queued) passes just before it starts.
+        if (!request.dryRun && marketDenied(request.macroId)) {
+            finishWith(firingId, RunKind.NOT_STARTED, messages.notStartedMarketDenied())
+            return
+        }
         val yamlHash = hashOf(macro.yaml)
         if (!request.dryRun) {
             // No RUNNING on disk, no effects: a run that cannot be found again after a crash does not start. What is
@@ -296,7 +307,8 @@ class RunPipeline(
         var completed: RunRecord? = null
         var failure: Throwable? = null
         try {
-            executor.run(macro.document, request.context) { completed = it }
+            // The macro's id travels with the run, so the HTTP handler can hold a market macro to the stricter rules.
+            withContext(RunningMacro(request.macroId)) { executor.run(macro.document, request.context) { completed = it } }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (thrown: Throwable) {

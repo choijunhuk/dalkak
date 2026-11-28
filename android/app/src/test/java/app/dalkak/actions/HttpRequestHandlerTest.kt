@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -398,9 +399,13 @@ class HttpRequestHandlerTest {
         assertTrue(messages.none { it?.contains("secret-token") == true })
     }
 
-    /** The market shows the host `MarketDomains.normalize` finds, so a URL it cannot read must not be sent at all. */
+    /**
+     * The market shows the host `MarketDomains.normalize` finds, so a macro that came from the market must not send a URL
+     * it cannot read. (The user's own macros are not held to this: see `MarketHttpPolicyTest`.)
+     */
     @Test
     fun urlsTheMarketCannotReadAreRefusedWithAFixedMessage() = runBlocking {
+        val handler = HttpRequestHandler("HTTP 주소 오류", "HTTP 연결 오류", "본문 지원 안 함", market = MarketHttpPolicy({ it == "from-market" }))
         server.start()
         val port = server.address.port
         val unreadable = listOf(
@@ -409,7 +414,7 @@ class HttpRequestHandlerTest {
             "http://127.1:$port/hit", "http://[::ffff:127.0.0.1]:$port/hit",
         )
         unreadable.forEach { text ->
-            val failure = runCatching { handler.execute("http.request", mapOf("url" to text)) }.exceptionOrNull()
+            val failure = runCatching { withContext(RunningMacro("from-market")) { handler.execute("http.request", mapOf("url" to text)) } }.exceptionOrNull()
             assertTrue("$text was not refused: $failure", failure is ActionFailure)
             assertEquals(text, "HTTP 주소 오류", failure?.message)
         }

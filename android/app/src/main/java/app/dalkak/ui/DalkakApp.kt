@@ -65,7 +65,9 @@ import app.dalkak.ui.screens.HealthScreen
 import app.dalkak.ui.screens.HomeScreen
 import app.dalkak.ui.screens.MacroEditorScreen
 import app.dalkak.ui.screens.MacrosScreen
+import app.dalkak.ui.screens.MarketDetailScreen
 import app.dalkak.ui.screens.MarketScreen
+import app.dalkak.ui.screens.marketLinkLine
 import app.dalkak.ui.screens.RunDetailScreen
 import app.dalkak.ui.screens.RunHistoryScreen
 import app.dalkak.ui.screens.SettingsScreen
@@ -75,6 +77,7 @@ import kotlinx.coroutines.launch
 private const val EDITOR = "editor/{id}?template={template}"
 private const val HISTORY = "history/{id}"
 private const val RUN = "run/{macroId}/{id}"
+private const val MARKET_DETAIL = "market/{id}"
 private const val HEALTH = "health"
 private const val DEVELOPER = "settings/developer"
 private const val HISTORY_PAGE_SIZE = 20
@@ -90,6 +93,7 @@ fun DalkakApp(state: DalkakState) {
         val failureAlerts by state.failureAlertsEnabled.collectAsState()
         val outboxChanges by state.outboxChanges.collectAsState()
         val openRequest by state.openRunRequest.collectAsState()
+        val marketLinks by state.marketLinks.collectAsState()
         val context = LocalContext.current
         val resources = LocalResources.current
         val scope = rememberCoroutineScope()
@@ -212,9 +216,33 @@ fun DalkakApp(state: DalkakState) {
                         },
                         onHistory = { nav.navigate("history/$it") },
                         onEditBroken = { nav.navigate("editor/$it") },
+                        market = marketLinks,
                     )
                 }
-                composable(Tab.Market.route) { MarketScreen() }
+                composable(Tab.Market.route) {
+                    val browse by state.marketBrowse.state.collectAsState()
+                    MarketScreen(
+                        configured = state.market.configured,
+                        state = browse,
+                        onEnter = state.marketBrowse::ensureLoaded,
+                        onSearch = state.marketBrowse::search,
+                        onMore = state.marketBrowse::more,
+                        onRefresh = state.marketBrowse::refresh,
+                        onOpen = { nav.navigate("market/${it.id}") },
+                    )
+                }
+                composable(MARKET_DETAIL) { entry ->
+                    MarketDetailScreen(
+                        id = requireNotNull(entry.arguments?.getString("id")),
+                        prepare = state.market::prepare,
+                        install = state.market::install,
+                        onBack = back,
+                        onOpenMacro = { localId ->
+                            nav.popBackStack()
+                            nav.navigate("editor/$localId")
+                        },
+                    )
+                }
                 composable(Tab.Settings.route) {
                     SettingsScreen(
                         onOpenDeveloper = { nav.navigate(DEVELOPER) },
@@ -317,6 +345,7 @@ fun DalkakApp(state: DalkakState) {
                                 onDelete = { state.delete(it); back() },
                                 onHistory = { nav.navigate("history/$it") },
                                 knownMacros = snapshot.macros.map { MacroRef(it.document.metadata.id, it.document.metadata.name) },
+                                marketNote = marketLinks[savedId ?: id]?.takeIf { !it.removed }?.let { marketLinkLine(resources, it) },
                             )
                         }
                     }

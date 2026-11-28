@@ -53,6 +53,7 @@ import app.dalkak.R
 import app.dalkak.engine.model.MacroDoc
 import app.dalkak.engine.registry.Kind
 import app.dalkak.engine.run.RunStatus
+import app.dalkak.market.MarketLink
 import app.dalkak.store.BrokenMacro
 import app.dalkak.store.BrokenReason
 import app.dalkak.store.RunSummary
@@ -81,6 +82,8 @@ fun MacrosScreen(
     onEnabled: (String, Boolean) -> Unit,
     onHistory: (String) -> Unit,
     onEditBroken: (String) -> Unit = {},
+    /** The macros that came from the market, by local macro id. */
+    market: Map<String, MarketLink> = emptyMap(),
 ) {
     val nothing = snapshot.macros.isEmpty() && snapshot.broken.isEmpty()
     var filter by rememberSaveable { mutableStateOf(MacroFilter.All) }
@@ -173,7 +176,7 @@ fun MacrosScreen(
                 }
                 items(visible, key = { it.document.metadata.id }) { macro ->
                     val id = macro.document.metadata.id
-                    MacroCard(macro.document, latest[id], { onEdit(id) }, { onEnabled(id, it) }, { onHistory(id) })
+                    MacroCard(macro.document, latest[id], { onEdit(id) }, { onEnabled(id, it) }, { onHistory(id) }, market[id]?.takeIf { !it.removed })
                 }
             }
             if (snapshot.broken.isNotEmpty()) {
@@ -199,6 +202,7 @@ private fun MacroCard(
     onEdit: () -> Unit,
     onEnabled: (Boolean) -> Unit,
     onHistory: () -> Unit,
+    link: MarketLink? = null,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -215,7 +219,16 @@ private fun MacroCard(
                 Switch(
                     checked = macro.metadata.enabled,
                     onCheckedChange = onEnabled,
+                    // A macro the market blocked cannot be turned on again; one that is on can always be turned off.
+                    enabled = link?.denied != true || macro.metadata.enabled,
                     modifier = Modifier.padding(start = 12.dp).semantics { contentDescription = label },
+                )
+            }
+            if (link != null) {
+                Text(
+                    marketLinkLine(LocalResources.current, link),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (link.blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             val trigger = macro.triggers.firstOrNull()

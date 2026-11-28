@@ -1,3 +1,4 @@
+import java.util.Properties
 import java.util.concurrent.Callable
 import com.android.build.api.artifact.SingleArtifact
 
@@ -17,6 +18,15 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "app.dalkak.M2bInstrumentation"
+
+        // The market's address and public (anon) key. They come from `android/local.properties` (not in git); without them
+        // the market tab says it cannot connect. Local development: `dalkak.marketUrl=http://10.0.2.2:54321` (emulator to the Mac).
+        val local = Properties().apply {
+            rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
+        }
+        fun quoted(name: String) = "\"" + (local.getProperty(name) ?: "").trim().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        buildConfigField("String", "MARKET_URL", quoted("dalkak.marketUrl"))
+        buildConfigField("String", "MARKET_ANON_KEY", quoted("dalkak.marketAnonKey"))
     }
 
     flavorDimensions += "dist"
@@ -39,6 +49,20 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// A release build talks to the market over https only (the app also treats another address as "not connected" there).
+val releaseMarketUrl = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
+}.getProperty("dalkak.marketUrl")?.trim().orEmpty()
+tasks.configureEach {
+    if (name.startsWith("generate") && name.endsWith("ReleaseBuildConfig")) {
+        doFirst {
+            check(releaseMarketUrl.isEmpty() || releaseMarketUrl.startsWith("https://")) {
+                "dalkak.marketUrl must start with https:// in a release build"
+            }
+        }
     }
 }
 
