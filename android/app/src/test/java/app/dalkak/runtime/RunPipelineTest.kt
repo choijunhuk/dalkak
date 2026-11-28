@@ -130,6 +130,20 @@ class RunPipelineTest {
         Firing(id, macroId, 0, "2.0.0", "time.at", null, stage, Instant.parse("2026-11-27T01:00:00Z").toEpochMilli(), "dead", outcome = outcome)
 
     @Test
+    fun theMacrosIdTravelsWithTheRunToTheActionHandler() {
+        // The HTTP handler reads it to hold a macro that came from the market to the stricter rules.
+        val seen = java.util.concurrent.atomic.AtomicReference<String?>()
+        val rig = Rig(handler = ActionHandler { _, _ ->
+            seen.set(kotlinx.coroutines.currentCoroutineContext()[app.dalkak.actions.RunningMacro]?.id)
+            emptyMap()
+        })
+        rig.macros.save(macroYaml)
+        assertTrue(rig.pipeline.submit(rig.request()).accepted)
+        rig.awaitRecords(1)
+        assertEquals("deposit", seen.get())
+    }
+
+    @Test
     fun aTriggerRunIsRecordedWithItsTriggerAndLeavesTheLedgerEmpty() {
         val rig = Rig()
         rig.macros.save(macroYaml)

@@ -16,6 +16,8 @@ import app.dalkak.engine.run.TriggerEvent
 import app.dalkak.engine.spi.MacroLookup
 import app.dalkak.engine.validate.MacroValidator
 import app.dalkak.health.HealthReport
+import app.dalkak.market.MarketBrowseModel
+import app.dalkak.market.MarketLink
 import app.dalkak.outbox.DeliveryResult
 import app.dalkak.outbox.DeliveryView
 import app.dalkak.store.BrokenMacro
@@ -65,6 +67,11 @@ class DalkakState(private val app: Application) : AndroidViewModel(app) {
     val intentTriggersEnabled: StateFlow<Boolean> = runtime.intentTriggersEnabled
     val failureAlertsEnabled: StateFlow<Boolean> = runtime.failureAlertsEnabled
     val outboxChanges: StateFlow<Int> = runtime.outboxChanges
+
+    /** The market: its list lives here so coming back from a macro's page keeps it. */
+    val market get() = runtime.market
+    val marketLinks: StateFlow<Map<String, MarketLink>> get() = runtime.market.links.state
+    val marketBrowse by lazy { MarketBrowseModel({ search, offset -> runtime.market.list(search, offset) }, viewModelScope) }
 
     /** A notification asked to open this run (macro id, run id); the screen takes it and sets it back to null. */
     val openRunRequest = MutableStateFlow<Pair<String, String>?>(null)

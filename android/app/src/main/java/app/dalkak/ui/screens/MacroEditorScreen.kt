@@ -153,6 +153,8 @@ fun MacroEditorScreen(
     onHistory: (String) -> Unit,
     knownMacros: List<MacroRef> = emptyList(),
     startOnCode: Boolean = false,
+    /** Where the macro came from and what the market said about it ("마켓에서 설치 · 차단됨: ..."); null for a macro of the user's own. */
+    marketNote: String? = null,
 ) {
     val saveFailedText = stringResource(R.string.editor_save_failed)
     val resources = LocalResources.current
@@ -384,6 +386,14 @@ fun MacroEditorScreen(
             }
         }
 
+        if (marketNote != null) {
+            Text(
+                marketNote,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
             val shape = MaterialTheme.shapes.medium
             Row(

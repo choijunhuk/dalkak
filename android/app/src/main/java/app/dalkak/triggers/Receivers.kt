@@ -27,6 +27,16 @@ class AlarmReceiver : BroadcastReceiver() {
             runtime.outbox.kickFromAlarm { finish() }
             return
         }
+        if (intent.action == app.dalkak.market.AndroidMarketAlarm.ACTION) {
+            // The daily market sync. The broadcast is held open until it ends (like the queue's alarm), and the next alarm
+            // is set when it does; the hold is cut short after a while so a slow network is not an "application not responding".
+            val pending = goAsync()
+            val finished = java.util.concurrent.atomic.AtomicBoolean()
+            val finish = { if (finished.compareAndSet(false, true)) pending.finish() }
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(finish, BROADCAST_HOLD_MILLIS)
+            runtime.syncMarket { finish() }
+            return
+        }
         val firing = AndroidAlarmPort.firingOf(intent) ?: return
         // The time limit of the broadcast is counted from here; the ledger write happens off the main thread.
         val received = android.os.SystemClock.elapsedRealtime()

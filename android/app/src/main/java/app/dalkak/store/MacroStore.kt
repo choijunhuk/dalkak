@@ -44,7 +44,11 @@ interface MacroSource {
     fun delete(id: String): Boolean
 }
 
-class MacroStore(private val directory: File) : MacroSource {
+/**
+ * [blocked] says a macro may not be turned on (the market blocked it). It is checked here, where every way of turning
+ * a macro on ends (the switch, the editor, `macro.enable`), so no path forgets it.
+ */
+class MacroStore(private val directory: File, private val blocked: (String) -> Boolean = { false }) : MacroSource {
     init {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("매크로 저장 폴더를 만들 수 없습니다.")
     }
@@ -96,6 +100,7 @@ class MacroStore(private val directory: File) : MacroSource {
         require(issue == null) { "${issue?.line}행: ${issue?.message}" }
 
         val id = parsed.document.metadata.id
+        require(!(parsed.document.metadata.enabled && blocked(id))) { "마켓에서 차단된 매크로는 켤 수 없습니다." }
         val target = file(id)
         if (previousId != null) {
             require(previousId == id) { "저장된 매크로의 id는 바꿀 수 없습니다. 복제를 사용하세요." }

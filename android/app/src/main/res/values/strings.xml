@@ -35,8 +35,6 @@
     <string name="add_macro">매크로 추가</string>
 
     <!-- 마켓 -->
-    <string name="market_title">마켓은 준비 중이에요</string>
-    <string name="market_body">다른 사람이 만든 매크로를 골라 설치하는 곳이에요. 조금만 기다려 주세요.</string>
 
     <!-- 설정 -->
     <string name="settings_general">일반</string>

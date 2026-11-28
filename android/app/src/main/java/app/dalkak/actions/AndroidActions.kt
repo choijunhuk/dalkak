@@ -48,8 +48,9 @@ class AndroidActions(
     macros: MacroSwitch,
     outbox: Outbox? = null,
     connectivity: Connectivity? = null,
+    market: MarketHttpPolicy? = null,
 ) : ActionHandler {
-    internal val http = httpHandler(context, outbox, connectivity)
+    internal val http = httpHandler(context, outbox, connectivity, market)
 
     internal val device = DeviceActions(
         AndroidFailureText(context), AndroidScreenPort(context), AndroidClipboardPort(context), AndroidTorchPort(context),
@@ -66,7 +67,9 @@ class AndroidActions(
 
     companion object {
         /** The one HTTP handler, with its messages. [outbox] and [connectivity] are given where a step may queue offline. */
-        fun httpHandler(context: Context, outbox: Outbox? = null, connectivity: Connectivity? = null) = HttpRequestHandler(
+        fun httpHandler(
+            context: Context, outbox: Outbox? = null, connectivity: Connectivity? = null, market: MarketHttpPolicy? = null,
+        ) = HttpRequestHandler(
             context.getString(R.string.http_invalid_url),
             context.getString(R.string.http_request_failed),
             context.getString(R.string.http_method_body_unsupported),
@@ -76,6 +79,8 @@ class AndroidActions(
             context.getString(R.string.http_queue_too_large),
             context.getString(R.string.http_queue_full),
             context.getString(R.string.http_queue_failed),
+            market,
+            context.getString(R.string.http_private_address),
         )
     }
 

@@ -1,5 +1,6 @@
 package app.dalkak.runtime
 
+import app.dalkak.actions.RunningMacro
 import app.dalkak.engine.run.Executor
 import app.dalkak.engine.run.RunContext
 import app.dalkak.engine.run.RunRecord
@@ -296,7 +297,8 @@ class RunPipeline(
         var completed: RunRecord? = null
         var failure: Throwable? = null
         try {
-            executor.run(macro.document, request.context) { completed = it }
+            // The macro's id travels with the run, so the HTTP handler can hold a market macro to the stricter rules.
+            withContext(RunningMacro(request.macroId)) { executor.run(macro.document, request.context) { completed = it } }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (thrown: Throwable) {

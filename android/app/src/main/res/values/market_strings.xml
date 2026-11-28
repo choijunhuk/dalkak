@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 마켓 출처 매크로의 HTTP 요청 -->
+    <string name="http_private_address">이 주소는 사설 주소로 이어져서 보내지 않았어요. 설치 화면에 보인 주소와 실제로 연결되는 곳이 달라요.</string>
+
+    <!-- 차단 -->
+    <string name="market_blocked_cannot_enable">마켓에서 차단된 매크로는 다시 켤 수 없어요. 지우는 것은 할 수 있어요.</string>
+    <string name="market_blocked_cannot_run">마켓에서 차단된 매크로는 실행할 수 없어요.</string>
+
+    <!-- 알림 -->
+    <string name="market_notice_channel">마켓</string>
+    <string name="market_notice_blocked">%1$s 차단됨</string>
+    <string name="market_notice_blocked_reason">마켓이 이 매크로를 차단하고 끈 이유: %1$s</string>
+    <string name="market_notice_blocked_body">마켓이 이 매크로를 차단해서 껐어요. 다시 켤 수 없어요.</string>
+    <string name="market_notice_not_found">%1$s 꺼짐</string>
+    <string name="market_notice_not_found_body">마켓이 이 설치를 알아보지 못해서 안전을 위해 껐어요.</string>
+    <string name="market_notice_stale">%1$s 꺼짐</string>
+    <string name="market_notice_stale_body">7일 넘게 마켓에 연결하지 못해 위험도가 높은 매크로를 껐어요. 연결되면 다시 켤 수 있어요.</string>
+
+    <!-- 마켓 탭 -->
+    <string name="market_not_connected_title">마켓에 연결할 수 없어요</string>
+    <string name="market_not_connected_body">이 앱에는 마켓 주소가 들어 있지 않아요.</string>
+    <string name="market_search_label">제목이나 설명으로 찾기</string>
+    <string name="market_retry">다시 시도</string>
+    <string name="market_more">더 보기</string>
+    <string name="market_empty_title">아직 보여 줄 매크로가 없어요</string>
+    <string name="market_empty_body">검색어를 바꾸거나 나중에 다시 와 주세요.</string>
+    <string name="market_users">%1$d명 사용 중</string>
+    <string name="market_risk_short">위험도 %1$s</string>
+    <string name="market_risk_high">높음</string>
+    <string name="market_risk_medium">보통</string>
+    <string name="market_risk_low">낮음</string>
+
+    <!-- 오류 -->
+    <string name="market_error_network">마켓에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.</string>
+    <string name="market_error_not_configured">마켓에 연결할 수 없어요.</string>
+    <string name="market_error_rate_limited">요청이 너무 많아요. 잠시 뒤에 다시 해 주세요.</string>
+    <string name="market_error_account">마켓 계정을 만들거나 확인하지 못했어요.</string>
+    <string name="market_error_gone">이 매크로는 더 이상 설치할 수 없어요.</string>
+    <string name="market_error_version_moved">그새 새 버전이 나왔어요. 화면을 닫고 다시 열어 주세요.</string>
+    <string name="market_error_server">마켓 서버에 문제가 있어요. 잠시 뒤에 다시 해 주세요.</string>
+    <string name="market_error_bad_response">마켓의 답을 읽을 수 없었어요.</string>
+    <string name="market_error_save_failed">매크로를 저장하지 못했어요. 저장 공간을 확인해 주세요.</string>
+    <string name="market_error_unknown">알 수 없는 오류가 났어요.</string>
+
+    <!-- 설치 거부 -->
+    <string name="market_refused_title">설치하지 않았어요</string>
+    <string name="market_refused_app_old">이 매크로는 더 새로운 앱이 필요해요. 앱을 업데이트해 주세요.</string>
+    <string name="market_refused_full_build">이 매크로는 전체 기능 판에서만 쓸 수 있어요.</string>
+    <string name="market_refused_hash">받은 내용이 서버가 알려 준 내용과 달라요.</string>
+    <string name="market_refused_unreadable">이 매크로를 읽을 수 없거나 형식이 맞지 않아요.</string>
+    <string name="market_refused_check">이 매크로는 마켓 규칙에 맞지 않아요.</string>
+    <string name="market_refused_mismatch">이 기기가 읽은 권한과 주소가 서버가 보여 준 내용과 달라요.</string>
+    <string name="market_refused_report">안전하지 않을 수 있어요. 마켓에 신고해 주세요.</string>
+
+    <!-- 권한 -->
+    <string name="perm_internet">인터넷으로 데이터를 보내고 받음</string>
+    <string name="perm_notifications">알림 보내기</string>
+    <string name="perm_sms_receive">문자 받기</string>
+    <string name="perm_sms_send">문자 보내기</string>
+    <string name="perm_vibrate">진동</string>
+    <string name="perm_wifi">Wi-Fi 상태 읽기</string>
+    <string name="perm_audio">소리 설정 바꾸기</string>
+    <string name="perm_exact_alarm">정확한 시각에 알람</string>
+    <string name="perm_boot">기기가 켜질 때 실행</string>
+    <string name="perm_camera">카메라(손전등)</string>
+    <string name="perm_location">위치 읽기</string>
+
+    <!-- 매크로 목록·상세의 마켓 표시 -->
+    <string name="market_origin">마켓에서 설치 · %1$s</string>
+    <string name="market_state_blocked">차단됨</string>
+    <string name="market_state_blocked_reason">차단됨: %1$s</string>
+    <string name="market_state_not_found">마켓이 이 설치를 알아보지 못해 껐어요</string>
+    <string name="market_state_withdrawn">작성자가 내림, 업데이트 없음</string>
+    <string name="market_state_update">업데이트 있음 (v%1$s)</string>
+    <string name="market_state_pending">서버 등록 대기</string>
+
+    <!-- 상세와 설치 확인 -->
+    <string name="market_detail_meta">%1$s · v%2$s · %3$d명 사용 중</string>
+    <string name="market_install">설치</string>
+    <string name="market_installing">설치하는 중…</string>
+    <string name="market_show_code">코드 보기</string>
+    <string name="market_close">닫기</string>
+    <string name="market_section_does">이 매크로가 하는 일</string>
+    <string name="market_section_permissions">권한과 위험도</string>
+    <string name="market_section_sends">데이터를 보내는 곳</string>
+    <string name="market_section_inputs">설치 후 입력할 것</string>
+    <string name="market_risk_line">위험도 %1$s</string>
+    <string name="market_no_permissions">필요한 권한이 없어요.</string>
+    <string name="market_sends_nothing">밖으로 데이터를 보내지 않아요.</string>
+    <string name="market_private_warning">내 기기나 내부 네트워크로 이어지는 주소예요.</string>
+    <string name="market_dynamic_address">실행 때 정해지는 주소</string>
+    <string name="market_dynamic_address_note">어디로 보낼지 설치할 때는 알 수 없어요. 위험도를 높음으로 봐요.</string>
+    <string name="market_inputs_note">값을 비워 둔 채로 설치돼요. 설치한 뒤에 직접 넣어야 해요.</string>
+    <string name="market_installs_off">설치하면 꺼진 상태로 저장돼요. 확인한 뒤 직접 켜 주세요.</string>
+    <string name="market_installed_title">%1$s 설치함</string>
+    <string name="market_installed_body">꺼진 상태로 저장했어요. 내용을 확인하고 켜 주세요.</string>
+    <string name="market_installed_secrets">값을 넣어 주세요: %1$s</string>
+    <string name="market_installed_pending">마켓 서버에는 아직 알리지 못했어요. 다음 동기화 때 다시 시도해요.</string>
+    <string name="market_open_macro">열기</string>
+</resources>
