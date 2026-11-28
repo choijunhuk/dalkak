@@ -386,7 +386,7 @@ class MarketUpdateTest {
     @Test
     fun theRoutesOfASecretAreReadFromTheStepsThatUseIt() {
         val doc = parse(macro("1.0.0", steps = listOf(TOKEN_TO_API, TOKEN_TO_OTHER, "notify: {title: t, text: \"{{vars.token}}\"}", "if: {cond: \"true\", then: [{http.request: {url: \"https://a.example.net\", body: \"{{vars.token}}\"}}]}")))
-        assertEquals(setOf("api.example.com", "other.example.org", "notify{text={{vars.token}}, title=t}", "a.example.net"), SecretRoutes.of(doc, "token"))
+        assertEquals(setOf("api.example.com", "other.example.org", "notify{\"text\":\"{{vars.token}}\",\"title\":\"t\"}", "a.example.net"), SecretRoutes.of(doc, "token"))
         assertTrue(SecretRoutes.of(parse(macro("1.0.0", steps = listOf(OTHER))), "token").isEmpty())
         // Inside the old set, outside it, anywhere.
         assertTrue(SecretRoutes.covers(setOf("a", "b"), setOf("a")))
@@ -406,6 +406,12 @@ class MarketUpdateTest {
         fun sms(to: String) = parse(macro("1.0.0", steps = listOf("sms.send: {to: \"$to\", text: \"PIN {{vars.token}}\"}")))
         assertFalse(SecretRoutes.covers(SecretRoutes.of(sms("01011112222"), "token"), SecretRoutes.of(sms("01099998888"), "token")))
         assertTrue(SecretRoutes.covers(SecretRoutes.of(sms("01011112222"), "token"), SecretRoutes.of(sms("01011112222"), "token")))
+        // A number that comes from another variable can change without the step changing: only known at run time.
+        val viaVariable = parse(macro("1.0.0", steps = listOf("sms.send: {to: \"{{vars.number}}\", text: \"PIN {{vars.token}}\"}")))
+        assertEquals(setOf(SecretRoutes.DYNAMIC), SecretRoutes.of(viaVariable, "token"))
+        // Two different steps never give the same route text (the old toString could: "x, b=y" against two keys).
+        fun notify(params: String) = SecretRoutes.of(parse(macro("1.0.0", steps = listOf("notify: {$params}"))), "token")
+        assertFalse(notify("title: \"x, text={{vars.token}}\"") == notify("title: x, text: \"{{vars.token}}\""))
     }
 
     @Test

@@ -236,6 +236,13 @@ object SecretRoutes {
             is List<*> -> value.any(::mentions)
             else -> false
         }
+        val own = Regex("\\{\\{\\s*vars\\.${Regex.escape(secret)}\\s*\\}\\}")
+        fun othersIn(value: Any?): Boolean = when (value) {
+            is String -> own.replace(value, "").contains("{{")
+            is Map<*, *> -> value.values.any(::othersIn)
+            is List<*> -> value.any(::othersIn)
+            else -> false
+        }
         val found = mutableSetOf<String>()
         fun visit(steps: List<Step>) {
             steps.forEach { step ->
@@ -245,8 +252,11 @@ object SecretRoutes {
                             step.typeId == "var.set" -> ANYWHERE
                             step.parameters.containsKey("url") -> domainOf(step.parameters["url"])
                             // No address: the action and everything it is told (an `sms.send` to another number is another
-                            // destination), so any change to the step counts as a new route.
-                            else -> step.typeId + java.util.TreeMap(step.parameters.mapKeys { it.key.toString() }).toString()
+                            // destination), so any change to the step counts as a new route. A parameter that names anything
+                            // else (`{{vars.number}}`, a trigger field, a step's output) can change without the step changing:
+                            // the route is then only known at run time.
+                            othersIn(step.parameters) -> DYNAMIC
+                            else -> step.typeId + canonical(step.parameters)
                         }
                     }
                     is Step.Call -> if (mentions(step.args)) found += ANYWHERE
@@ -270,6 +280,16 @@ object SecretRoutes {
      */
     fun covers(old: Set<String>, next: Set<String>): Boolean =
         DYNAMIC !in next && ANYWHERE !in next && old.containsAll(next)
+
+    /** One text per parameter structure: keys sorted, strings quoted and escaped, so two different steps never read the same. */
+    private fun canonical(value: Any?): String = when (value) {
+        null -> "null"
+        is String -> org.json.JSONObject.quote(value)
+        is Map<*, *> -> value.entries.sortedBy { it.key.toString() }
+            .joinToString(",", "{", "}") { org.json.JSONObject.quote(it.key.toString()) + ":" + canonical(it.value) }
+        is List<*> -> value.joinToString(",", "[", "]") { canonical(it) }
+        else -> value.toString()
+    }
 
     /** The domain of a URL text, read from the text alone: what comes before the first `{{` must hold the whole authority. */
     private fun domainOf(url: Any?): String {

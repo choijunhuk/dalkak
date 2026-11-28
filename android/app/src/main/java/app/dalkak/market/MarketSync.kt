@@ -162,7 +162,7 @@ class MarketSync(
         // Links that wait for an update go last: they are usually refused again (VERSION_NOT_CURRENT) and must not use up
         // the few registrations a sync makes before new installs and re-registrations get theirs.
         val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && (link.installId == null || link.reregister || link.updateRequired) }
-            .toList().sortedBy { (_, link) -> link.updateRequired && link.installId != null && !link.reregister }
+            .toList().sortedBy { (_, link) -> link.updateRequired }
         var done = 0
         var left = false
         for ((id, link) in todo) {

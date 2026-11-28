@@ -95,9 +95,10 @@ class MarketAccountSyncTest {
     @Test
     fun linksWaitingForAnUpdateDoNotStarveANewInstallOfItsRegistration() = runBlocking {
         // Review round 2: five links refused for an old version came first every day and used up the sync's registrations.
+        // The state the code makes: waiting to be registered again (`reregister`) and refused for an old version.
         for (n in 1..5) {
             link("old$n")
-            links.update("old$n") { it.copy(updateRequired = true) }
+            links.update("old$n") { it.copy(updateRequired = true, reregister = true) }
         }
         link("fresh", installId = null)
         server.reinstallAnswer = { previous -> if (previous == null) null else throw MarketException("VERSION_NOT_CURRENT") }
