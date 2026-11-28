@@ -92,4 +92,5 @@ class MarketFiles(val root: File) {
     val device = DeviceStore(File(root, "device.json"))
     val syncState = SyncStateStore(File(root, "sync.json"))
     val linksDirectory = File(root, "links")
+    val forksDirectory = File(root, "forks")
 }

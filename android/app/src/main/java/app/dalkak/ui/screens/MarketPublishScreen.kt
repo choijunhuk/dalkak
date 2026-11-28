@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
+import app.dalkak.market.ForkNote
 import app.dalkak.market.MarketException
 import app.dalkak.market.MarketPublisher
 import app.dalkak.market.PublishDraft
@@ -65,6 +66,8 @@ fun MarketPublishScreen(
     localId: String,
     prepare: suspend () -> PublishPrep?,
     publish: suspend (PublishDraft, String, String, String) -> PublishResult,
+    /** Makes the copy under a new id and opens its upload screen. */
+    onCopy: () -> Unit,
     onBack: () -> Unit,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -94,6 +97,13 @@ fun MarketPublishScreen(
             }
             is PrepState.Loaded -> when (val prep = current.prep) {
                 is PublishPrep.Refused -> Refused(prep)
+                is PublishPrep.Linked -> Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.market_publish_title), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                    Text(stringResource(if (prep.copyAllowed) R.string.market_publish_linked else R.string.market_publish_linked_denied))
+                    Button(onClick = onCopy, enabled = prep.copyAllowed, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.market_publish_copy))
+                    }
+                }
                 is PublishPrep.Ready -> Ready(prep.draft, publish, onBack)
             }
         }
@@ -138,6 +148,7 @@ private fun Ready(draft: PublishDraft, publish: suspend (PublishDraft, String, S
             PublishProblem.VERSION_NOT_INCREASED -> Problem(stringResource(R.string.market_publish_version_low, draft.serverVersion ?: ""))
             PublishProblem.MACRO_BLOCKED -> Problem(stringResource(R.string.market_publish_blocked))
             PublishProblem.MACRO_WITHDRAWN -> Problem(stringResource(R.string.market_publish_withdrawn))
+            PublishProblem.ORIGIN_DENIED -> Problem(stringResource(R.string.market_publish_origin_denied))
             null -> Unit
         }
         Text(stringResource(R.string.market_publish_facts_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -151,6 +162,7 @@ private fun Ready(draft: PublishDraft, publish: suspend (PublishDraft, String, S
         Text(stringResource(R.string.market_publish_limit_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (draft.needsReview) Text(stringResource(R.string.market_publish_review_note), color = MaterialTheme.colorScheme.error)
         if (draft.forkedFrom != null) Text(stringResource(R.string.market_publish_fork_note), style = MaterialTheme.typography.bodySmall)
+        if (draft.forkNote == ForkNote.UNKNOWN) Text(stringResource(R.string.market_publish_fork_unknown), style = MaterialTheme.typography.bodySmall)
 
         OutlinedTextField(
             value = title, onValueChange = { title = it.take(MarketPublisher.MAX_TITLE) }, singleLine = true, enabled = !busy,

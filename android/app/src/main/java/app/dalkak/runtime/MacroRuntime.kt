@@ -300,6 +300,7 @@ class MacroRuntime(private val app: Application) {
             },
             deleteQueued = { outbox.deleteMacro(it) },
             marketDenied = { market.links.mayNotRun(it) },
+            marketMacro = { market.links.isMarketMacro(it) },
             forgetLaunchers = {
                 launcherBindings.forgetMacro(it)
                 LauncherSurfaces.refresh(app)
@@ -421,7 +422,10 @@ class MacroRuntime(private val app: Application) {
             return null
         }
         val fromMarket = market.links.isMarketMacro(id)
-        return writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName, off = fromMarket) }
+        val copy = writeMacro(ids = listOf(id, newId)) { macros.duplicate(id, newId, newName, off = fromMarket) }
+        // The copy remembers which market macro it came from, so its upload can say `forked_from` (when it may).
+        if (copy != null && fromMarket) withContext(Dispatchers.IO) { market.recordFork(newId, id) }
+        return copy
     }
 
     fun setEnabled(id: String, enabled: Boolean) {
@@ -499,6 +503,7 @@ class MacroRuntime(private val app: Application) {
                     } catch (_: IOException) {
                         java.util.logging.Logger.getLogger("MacroRuntime").warning("마켓 연결 정보를 지움 표시하지 못했습니다.")
                     }
+                    market.forgetFork(id)
                 }
                 if (deleted == null) guarded(R.string.storage_read_failed) {
                     val listing = withContext(Dispatchers.IO) { macros.listAll().withoutDeleted() }

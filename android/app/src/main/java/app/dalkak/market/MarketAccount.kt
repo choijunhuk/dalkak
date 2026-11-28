@@ -37,7 +37,8 @@ class MarketAccount(private val client: MarketClient) {
      * dropped when the server did not answer well.
      */
     fun delete() {
-        client.post("/functions/v1/delete_account", JSONObject())
+        // The account the device has, nothing else: a token that cannot be renewed fails the deletion (no new account is made to delete).
+        client.postWithExistingAccount("/functions/v1/delete_account", JSONObject())
         client.forgetSession()
     }
 

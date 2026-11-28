@@ -205,6 +205,85 @@ class MarketAccountTest {
     }
 
     @Test
+    fun aRegistrationAgainSendsThePreviousInstallIdAndReadsWhatTheServerSaysOfTheMacro() {
+        anonymousSignup()
+        var body = JSONObject()
+        answers["/functions/v1/install"] = {
+            body = JSONObject(it.body!!)
+            MarketResponse(200, """{"install_id":"i-old","version":"1.0.0","adopted":true,"macro_status":"blocked","published_version":"1.0.0","block_reason":"steals data"}""")
+        }
+        val server = RestMarketServer(client)
+        val answer = server.reinstall("m", "1.0.0", "device", "i-old")
+        assertEquals("i-old", body.getString("previous_install_id"))
+        assertEquals(InstallAnswer("i-old", true, "blocked", "1.0.0", "steals data"), answer)
+        // The first registration has none, and an ordinary answer is not an adoption.
+        answers["/functions/v1/install"] = {
+            body = JSONObject(it.body!!)
+            MarketResponse(200, """{"install_id":"i-new","version":"1.0.0"}""")
+        }
+        assertEquals("i-new", server.install("m", "1.0.0", "device"))
+        assertFalse(body.has("previous_install_id"))
+        assertFalse(server.reinstall("m", "1.0.0", "device", "i-old").adopted)
+    }
+
+    @Test
+    fun aDeletionWhoseTokenCannotBeRenewedFailsAndDoesNotMakeANewAccount() {
+        anonymousSignup()
+        client.userId()
+        // The access token is refused and the refresh token is refused too: other calls would start a new account here.
+        answers["/functions/v1/delete_account"] = { MarketResponse(401, """{"error":"UNAUTHENTICATED"}""") }
+        answers["/auth/v1/token?grant_type=refresh_token"] = { MarketResponse(400, """{"error":"invalid_grant"}""") }
+        assertEquals("UNAUTHENTICATED", code { account.delete() })
+        assertEquals("only the signup of the start", 1, signups)
+        // The session is not touched: the user can try again.
+        assertTrue(sessionFile.exists())
+        assertEquals("anon-1", sessions.read()?.accessToken)
+    }
+
+    @Test
+    fun aDeletionWithoutAnyAccountMakesNoneEither() {
+        anonymousSignup()
+        assertEquals("UNAUTHENTICATED", code { account.delete() })
+        assertEquals(0, signups)
+    }
+
+    @Test
+    fun anAnswerOfAnotherUserDoesNotReplaceTheSessionWhenLinkingAnEmail() {
+        anonymousSignup()
+        answers["/auth/v1/verify"] = { session("other", "u-other", "a@b.kr") }
+        client.userId()
+        assertEquals("UNAUTHENTICATED", code { account.confirm("a@b.kr", "123456") })
+        assertEquals("anon-1", sessions.read()?.accessToken)
+        assertNull(account.email)
+    }
+
+    @Test
+    fun theLinkedEmailIsReadWhileACallIsOnTheNetwork() {
+        anonymousSignup()
+        client.userId()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        answers["/auth/v1/verify"] = {
+            started.countDown()
+            release.await()
+            session("linked", "u1", "a@b.kr")
+        }
+        val worker = Thread { account.confirm("a@b.kr", "123456") }
+        worker.start()
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // The call holds the client's lock; reading the email does not wait for it.
+        var read: String? = "not read"
+        val reader = Thread { read = account.email }
+        reader.start()
+        reader.join(2000)
+        assertFalse("the email read waited for the network call", reader.isAlive)
+        assertNull(read)
+        release.countDown()
+        worker.join(5000)
+        assertEquals("a@b.kr", account.email)
+    }
+
+    @Test
     fun afterTheDeletionTheNextSyncRegistersTheInstallsAgainWithTheNewAnonymousAccount() = runBlocking {
         var user = "u1"
         answers["/auth/v1/signup"] = { signups++; session("anon-$signups", user) }

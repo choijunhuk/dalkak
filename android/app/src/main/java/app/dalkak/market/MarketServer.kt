@@ -120,9 +120,15 @@ class RestMarketServer(private val client: MarketClient) : MarketBrowser, SyncSe
 
     override fun userId(): String = client.userId()
 
-    override fun install(macroId: String, version: String, deviceHash: String): String {
-        val answer = client.post("/functions/v1/install", JSONObject().put("macro_id", macroId).put("version", version).put("device_hash", deviceHash))
-        return answer.optString("install_id").takeIf { it.isNotEmpty() } ?: throw MarketException(MarketException.BAD_RESPONSE)
+    override fun install(macroId: String, version: String, deviceHash: String): String = reinstall(macroId, version, deviceHash, null).installId
+
+    override fun reinstall(macroId: String, version: String, deviceHash: String, previousInstallId: String?): InstallAnswer {
+        val body = JSONObject().put("macro_id", macroId).put("version", version).put("device_hash", deviceHash)
+        previousInstallId?.let { body.put("previous_install_id", it) }
+        val answer = client.post("/functions/v1/install", body)
+        val installId = answer.optString("install_id").takeIf { it.isNotEmpty() } ?: throw MarketException(MarketException.BAD_RESPONSE)
+        fun text(key: String) = answer.optString(key).takeIf { it.isNotEmpty() && !answer.isNull(key) }
+        return InstallAnswer(installId, answer.optBoolean("adopted", false), text("macro_status"), text("published_version"), text("block_reason"))
     }
 
     override fun heartbeat(items: List<HeartbeatItem>): List<HeartbeatAnswer> {

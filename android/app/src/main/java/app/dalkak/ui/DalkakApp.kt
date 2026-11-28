@@ -271,6 +271,17 @@ fun DalkakApp(state: DalkakState) {
                         localId = id,
                         prepare = { state.market.preparePublish(id) },
                         publish = state.market::publish,
+                        onCopy = {
+                            val source = snapshot.macros.firstOrNull { it.document.metadata.id == id }
+                            if (source != null) scope.launch {
+                                val name = resources.getString(R.string.macro_duplicate_name, source.document.metadata.name)
+                                // The copy is the user's own macro (off, no link); it remembers the original for `forked_from`.
+                                state.duplicate(id, newMacroId(), name)?.let {
+                                    nav.popBackStack()
+                                    nav.navigate("market/publish/${it.document.metadata.id}")
+                                }
+                            }
+                        },
                         onBack = back,
                     )
                 }

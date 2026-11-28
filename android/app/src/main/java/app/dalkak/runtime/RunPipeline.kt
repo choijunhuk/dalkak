@@ -125,6 +125,8 @@ class RunPipeline(
     private val deleteQueued: (macroId: String) -> Unit = {},
     /** The market blocked the macro or does not know its install: a real run of it does not start (a dry run does). */
     private val marketDenied: (macroId: String) -> Boolean = { false },
+    /** A macro that came from the market (its link is alive): `call` does not find it, whoever calls (dry runs too). */
+    private val marketMacro: (macroId: String) -> Boolean = { false },
     /** Called when a ledger or record write failed (once per step that is then tried again). */
     private val onWriteFailed: () -> Unit = {},
     /** Called when an outcome cannot be recorded at all: it stays in the ledger (the status check counts it). */
@@ -302,8 +304,8 @@ class RunPipeline(
             // past the file (it is not coming back). No run, no record.
             if (!running) return
         }
-        // `call` does not find a macro the market blocked (or whose install is not registered): it would run with the caller's HTTP rules.
-        val executor = executorFor(MacroLookup { id -> if (marketDenied(id)) null else macros.load(id)?.document })
+        // `call` does not find a macro that came from the market (blocked, waiting, or not): its steps would run with the caller's HTTP rules.
+        val executor = executorFor(MacroLookup { id -> if (marketDenied(id) || marketMacro(id)) null else macros.load(id)?.document })
         val started = clock()
         var completed: RunRecord? = null
         var failure: Throwable? = null

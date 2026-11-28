@@ -62,6 +62,7 @@ class RunPipelineTest {
         /** Removes what the widget and the tile hold about the macro. */
         val forgetLaunchers: (String) -> Unit = {},
         val marketDenied: (String) -> Boolean = { false },
+        val marketMacro: (String) -> Boolean = { false },
     ) {
         val macros = MacroStore(File(dir, "macros"))
         private val source = object : app.dalkak.store.MacroSource by macros {
@@ -87,7 +88,7 @@ class RunPipelineTest {
             executorFor = { lookup -> beforeExecute(); Executor(handler, macroLookup = lookup) },
             messages = TestMessages, hashOf = { "hash-of-${it.length}" }, maxPending = maxPending,
             onRecorded = { _, _ -> recorded.incrementAndGet() },
-            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued, forgetLaunchers = forgetLaunchers, marketDenied = marketDenied,
+            onRecordSaved = onRecordSaved, deleteQueued = deleteQueued, forgetLaunchers = forgetLaunchers, marketDenied = marketDenied, marketMacro = marketMacro,
             wake = object : WakePort {
                 override fun acquire() { acquired.incrementAndGet() }
                 override fun release() { released.incrementAndGet() }
@@ -191,6 +192,29 @@ class RunPipelineTest {
         allowed.awaitRecords(1)
         assertEquals(1, ran.get())
         assertEquals(RunStatus.SUCCESS, allowed.summaries("parent").single().status)
+    }
+
+    @Test
+    fun aCallDoesNotFindAMarketMacroEvenWhenItMayRunAndADryRunDoesNotEither() {
+        // A macro of the user's own calling one that came from the market: it would run with the caller's HTTP rules.
+        val ran = AtomicInteger()
+        val rig = Rig(handler = ActionHandler { _, _ -> ran.incrementAndGet(); emptyMap() }, marketMacro = { it == "deposit" })
+        rig.macros.save(macroYaml)
+        rig.macros.save(callerYaml)
+        assertTrue(rig.pipeline.submit(rig.request(trigger = "manual", id = "parent")).accepted)
+        rig.awaitRecords(1)
+        assertEquals(0, ran.get())
+        assertEquals(RunStatus.FAILED, rig.summaries("parent").single().status)
+        // The same in a dry run.
+        val dry = RunRequest("parent", RunContext(TriggerEvent("manual"), dryRun = true), null, "1.0.0")
+        assertTrue(rig.pipeline.submit(dry).accepted)
+        rig.awaitRecords(2)
+        assertEquals(0, ran.get())
+        assertEquals(listOf(RunStatus.FAILED, RunStatus.FAILED), rig.summaries("parent").map { it.status })
+        // The market macro itself still runs by its own trigger (the check is for what a call finds).
+        assertTrue(rig.pipeline.submit(rig.request()).accepted)
+        rig.awaitRecords(3)
+        assertEquals(1, ran.get())
     }
 
     @Test

@@ -67,6 +67,20 @@ class FakeSyncServer : SyncServer {
         installs += Triple(macroId, version, deviceHash)
         return installAnswer()
     }
+
+    /** The `previous_install_id` of every registration that went through [reinstall]. */
+    val previous = mutableListOf<String?>()
+
+    /** When set, answers a registration that carries a previous install id (the server moved it, or not). */
+    var reinstallAnswer: ((String?) -> InstallAnswer?)? = null
+
+    override fun reinstall(macroId: String, version: String, deviceHash: String, previousInstallId: String?): InstallAnswer {
+        previous += previousInstallId
+        val answer = reinstallAnswer?.invoke(previousInstallId)
+        if (answer == null) return InstallAnswer(install(macroId, version, deviceHash))
+        installs += Triple(macroId, version, deviceHash)
+        return answer
+    }
 }
 
 class FakeHost : MarketHost {
@@ -106,10 +120,14 @@ class FakeHost : MarketHost {
     /** The files as the update flow sees them: [yamlOf] reads them and [replace] writes one only while it still has the expected text. */
     val files = mutableMapOf<String, String>()
     var replaceWorks = true
+
+    /** Runs once, at the first [replace] (something that happens between the file and the link being written). */
+    var onReplace: (() -> Unit)? = null
     val replaced = mutableListOf<String>()
     override suspend fun yamlOf(localId: String): String? = files[localId]
     override suspend fun replace(localId: String, expected: String, yaml: String): Boolean {
         replaced += localId
+        onReplace?.also { onReplace = null }?.invoke()
         if (!replaceWorks || files[localId] != expected) return false
         files[localId] = yaml
         return true

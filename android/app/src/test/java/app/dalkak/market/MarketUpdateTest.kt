@@ -330,6 +330,155 @@ class MarketUpdateTest {
         assertFalse(links.mayNotRun("notify"))
     }
 
+    // ---- where a typed secret value may go ---------------------------------------------------------
+
+    private val TOKEN_TO_API = HTTP
+    private val TOKEN_TO_OTHER = "http.request: {url: \"https://other.example.org/y\", headers: {Authorization: \"Bearer {{vars.token}}\"}}"
+    private val API_ONLY = "http.request: {url: \"https://api.example.com/x\"}"
+
+    private fun typedUpdate(vararg newSteps: String, vars: String = "  token: {type: string, secret: true}", oldSteps: List<String> = listOf(TOKEN_TO_API, OTHER)): UpdatePlan {
+        val old = macro("1.0.0", steps = oldSteps)
+        installed(old, typed = mapOf("token" to "my-secret-value"))
+        val next = (listOf("dalkak: 1", "id: notify", "name: 알림 전달", "version: 2.0.0", "vars:", vars, "when:", "  - manual: {}", "do:") + newSteps.map { "  - $it" }).joinToString("\n") + "\n"
+        publish(next)
+        return ready()
+    }
+
+    @Test
+    fun aSecretValueIsKeptWhenItGoesWhereItWentBefore() {
+        val plan = typedUpdate(TOKEN_TO_API, OTHER, NOTIFY)
+        assertEquals(listOf("token"), plan.secretsKept)
+        assertEquals(mapOf("token" to listOf("api.example.com")), plan.keptRoutes)
+    }
+
+    @Test
+    fun aSecretValueIsNotKeptWhenOnlyItsDestinationMovedAndTheDomainListIsTheSame() {
+        // Both versions talk to api.example.com and other.example.org; the new one sends the token to the second.
+        val plan = typedUpdate(API_ONLY, TOKEN_TO_OTHER)
+        assertTrue(plan.diff.addedDomains.isEmpty() && plan.diff.removedDomains.isEmpty())
+        assertTrue(plan.secretsKept.isEmpty())
+        assertEquals(listOf("token"), plan.secretsToFill)
+        runBlocking { updater.apply(plan) }
+        assertFalse(host.files.getValue("notify").contains("my-secret-value"))
+    }
+
+    @Test
+    fun aSecretValueIsNotKeptWhenItMovesToAnAddressOnlyKnownWhenTheMacroRuns() {
+        val plan = typedUpdate(
+            "http.request: {url: \"{{vars.base}}/x\", headers: {Authorization: \"Bearer {{vars.token}}\"}}", OTHER,
+            vars = "  token: {type: string, secret: true}\n  base: {type: string, default: \"https://api.example.com\"}",
+        )
+        assertTrue(plan.secretsKept.isEmpty())
+        // A known prefix with the host in it is a domain: a path that is computed does not change where the value goes.
+        val path = typedUpdate("http.request: {url: \"https://api.example.com/{{vars.p}}\", headers: {Authorization: \"Bearer {{vars.token}}\"}}", OTHER, vars = "  token: {type: string, secret: true}\n  p: {type: string, default: a}")
+        assertEquals(listOf("token"), path.secretsKept)
+    }
+
+    @Test
+    fun aSecretValueIsNotKeptWhenTheNewVersionCopiesItWithVarSet() {
+        val plan = typedUpdate(
+            TOKEN_TO_API, "var.set: {name: copy, value: \"{{vars.token}}\"}", OTHER,
+            vars = "  token: {type: string, secret: true}\n  copy: {type: string, default: x}",
+        )
+        assertTrue(plan.secretsKept.isEmpty())
+    }
+
+    @Test
+    fun theRoutesOfASecretAreReadFromTheStepsThatUseIt() {
+        val doc = parse(macro("1.0.0", steps = listOf(TOKEN_TO_API, TOKEN_TO_OTHER, "notify: {title: t, text: \"{{vars.token}}\"}", "if: {cond: \"true\", then: [{http.request: {url: \"https://a.example.net\", body: \"{{vars.token}}\"}}]}")))
+        assertEquals(setOf("api.example.com", "other.example.org", "notify", "a.example.net"), SecretRoutes.of(doc, "token"))
+        assertTrue(SecretRoutes.of(parse(macro("1.0.0", steps = listOf(OTHER))), "token").isEmpty())
+        // Inside the old set, outside it, anywhere.
+        assertTrue(SecretRoutes.covers(setOf("a", "b"), setOf("a")))
+        assertTrue(SecretRoutes.covers(setOf("a"), emptySet()))
+        assertFalse(SecretRoutes.covers(setOf("a"), setOf("a", "b")))
+        assertFalse(SecretRoutes.covers(setOf("a"), setOf(SecretRoutes.ANYWHERE)))
+        assertFalse(SecretRoutes.covers(emptySet(), setOf(SecretRoutes.DYNAMIC)))
+        assertTrue(SecretRoutes.covers(setOf(SecretRoutes.ANYWHERE), setOf("a", SecretRoutes.ANYWHERE)))
+    }
+
+    // ---- review round 1 ---------------------------------------------------------------------------
+
+    @Test
+    fun theDiffNamesTheActionsThatWereAddedAndRemovedAndAnAddedOneCountsAsGrowth() {
+        installed(V1)
+        publish(V2)
+        val diff = ready().diff
+        assertEquals(listOf("notify"), diff.addedTypeIds)
+        assertTrue(diff.removedTypeIds.isEmpty())
+        // Only an action more, nothing else grew: it is growth all the same.
+        val before = MarketFacts.derive(parse(V1))
+        val onlyAction = MarketFacts.derive(parse(V1.replace("  - $HTTP", "  - $HTTP\n  - log: {message: x}")))
+        val change = FactsDiff.of(before, onlyAction)
+        assertEquals(listOf("log"), change.addedTypeIds)
+        assertTrue(change.increased)
+        val shrunk = FactsDiff.of(onlyAction, before)
+        assertEquals(listOf("log"), shrunk.removedTypeIds)
+        assertFalse(shrunk.increased)
+    }
+
+    @Test
+    fun theChangelogIsCutAtTheLengthTheServerAllows() {
+        installed(V1)
+        publish(V2, changelog = "가".repeat(5000))
+        assertEquals(2000, ready().changelog.length)
+    }
+
+    @Test
+    fun anUpdateThatAsksForMoreIsSavedOffAndOneThatDoesNotKeepsTheSwitch() = runBlocking {
+        installed(V1, enabled = true)
+        publish(V2)
+        val plan = ready()
+        assertTrue(plan.savedOff)
+        val done = updater.apply(plan) as UpdateOutcome.Done
+        assertTrue(done.savedOff)
+        assertFalse(parse(host.files.getValue("notify")).metadata.enabled)
+
+        installed(V1, enabled = true)
+        publish(macro("2.0.0", secrets = listOf("token", "apikey")))
+        val same = ready()
+        assertFalse(same.savedOff)
+        assertTrue((updater.apply(same) as UpdateOutcome.Done).savedOff.not())
+        assertTrue(parse(host.files.getValue("notify")).metadata.enabled)
+        // A macro that was off stays off and says nothing about being turned off.
+        installed(V1, enabled = false)
+        publish(V2)
+        assertFalse(ready().savedOff)
+    }
+
+    @Test
+    fun aLinkThatWasDeletedOrBlockedBetweenTheFileAndTheLinkStopsTheUpdateAndPutsTheTextBack() = runBlocking {
+        val text = installed(V1)
+        publish(V2)
+        val plan = ready()
+        host.onReplace = { links.update("notify") { it.copy(serverStatus = "blocked") } }
+        assertEquals(MarketUpdater.NOT_UPDATABLE, (updater.apply(plan) as UpdateOutcome.Failed).code)
+        assertEquals(text, host.files["notify"])
+        assertEquals("1.0.0", links.get("notify")!!.version)
+        assertTrue("blocked stays blocked", links.get("notify")!!.blocked)
+        assertTrue(server.installs.isEmpty())
+
+        installed(V1)
+        host.onReplace = { links.update("notify") { it.copy(removed = true) } }
+        assertEquals(MarketUpdater.NOT_UPDATABLE, (updater.apply(plan) as UpdateOutcome.Failed).code)
+        assertEquals("1.0.0", links.get("notify")!!.version)
+        assertTrue(links.get("notify")!!.removed)
+    }
+
+    @Test
+    fun anUpdateWaitsForTheSyncThatHoldsTheSameLock() = runBlocking {
+        installed(V1)
+        publish(V2)
+        val plan = ready()
+        val lock = kotlinx.coroutines.sync.Mutex()
+        val locked = MarketUpdater(browser, server, links, { "device-hash" }, host, false, lock)
+        lock.lock()
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(200) { locked.apply(plan) })
+        assertTrue("nothing was written while the sync held the lock", host.replaced.isEmpty())
+        lock.unlock()
+        assertTrue(locked.apply(plan) is UpdateOutcome.Done)
+    }
+
     private fun nothingChanged0(text: String) {
         assertEquals(listOf("notify"), host.replaced)
         assertEquals(text, host.files["notify"])

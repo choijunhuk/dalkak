@@ -19,6 +19,17 @@ Deno.serve(serve(async (req, body) => {
     ["1 minute", "24 hours", "24 hours"],
   );
 
+  // An install of this device whose account is gone moves to the caller (the macro's state does not matter).
+  if (body.previous_install_id !== undefined && body.previous_install_id !== null) {
+    const adopted = await rpc("market_adopt_install", {
+      p_user: caller.id,
+      p_install: requireUuid(body.previous_install_id),
+      p_macro: macroId,
+      p_device_hash: deviceHash,
+    });
+    if (adopted) return adopted;
+  }
+
   return await rpc("market_install", {
     p_user: caller.id,
     p_macro: macroId,

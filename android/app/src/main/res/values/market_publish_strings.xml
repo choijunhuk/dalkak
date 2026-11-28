@@ -16,6 +16,7 @@
     <string name="market_error_already_reported">이미 신고한 매크로예요.</string>
     <string name="market_error_version_not_increased">서버에 이미 같거나 더 높은 버전이 있어요. 매크로의 버전을 올린 뒤 다시 올려 주세요.</string>
     <string name="market_error_forked">원본을 설치한 기록이 맞지 않아 올릴 수 없어요. 마켓에서 설치한 매크로를 고쳐 올릴 때는 새 id로 올려야 해요.</string>
+    <string name="market_error_forked_blocked">원본이 마켓에서 차단돼서 이 매크로를 올릴 수 없어요.</string>
     <string name="market_error_forbidden">이 id는 다른 사람이 이미 쓰고 있어요. 매크로의 id를 바꿔 주세요.</string>
     <string name="market_error_publish_check">서버 검사를 통과하지 못했어요.</string>
     <string name="market_error_publish_blocked">이 매크로는 마켓에서 차단돼서 새 버전을 올릴 수 없어요.</string>
@@ -76,6 +77,11 @@
     <string name="market_publish_blocked">이 매크로는 마켓에서 차단돼서 새 버전을 올릴 수 없어요.</string>
     <string name="market_publish_withdrawn">이 매크로는 내려간 상태라서 새 버전을 올릴 수 없어요.</string>
     <string name="market_publish_review_note">위험도가 높아서 올리면 검수를 거친 뒤 공개돼요. 그동안은 다른 사람에게 보이지 않아요.</string>
+    <string name="market_publish_linked">마켓에서 설치한 매크로는 그대로 올릴 수 없어요(id가 원본과 같아요). 새 id로 복사해서 올려 주세요. 복사본은 꺼진 채로 만들어져요.</string>
+    <string name="market_publish_linked_denied">원본이 차단됐거나 마켓이 모르는 매크로이거나 아직 등록되지 않아서 복사해 올릴 수 없어요.</string>
+    <string name="market_publish_copy">새 id로 복사해서 올리기</string>
+    <string name="market_publish_fork_unknown">원본을 이 계정이 설치했는지 이 기기에서 확인할 수 없어서 원본 표시 없이 올려요.</string>
+    <string name="market_publish_origin_denied">원본이 마켓에서 차단됐거나 마켓이 모르는 매크로라서 이 복사본을 올릴 수 없어요.</string>
     <string name="market_publish_fork_note">마켓에서 설치한 매크로를 바탕으로 한 것으로 기록돼요.</string>
     <string name="market_publish_title_label">제목</string>
     <string name="market_publish_summary_label">요약</string>
@@ -106,6 +112,12 @@
     <string name="market_update_domain_removed">보내는 주소 줄어듦: %1$s</string>
     <string name="market_update_dynamic_up">실행 때 정해지는 주소가 늘어났어요: %1$d개 → %2$d개</string>
     <string name="market_update_dynamic_down">실행 때 정해지는 주소가 줄었어요: %1$d개 → %2$d개</string>
+    <string name="market_update_type_added">하는 일 늘어남: %1$s</string>
+    <string name="market_update_type_removed">하는 일 줄어듦: %1$s</string>
+    <string name="market_update_secret_route">비밀 값은 새 버전에서도 같은 곳으로만 가요: %1$s → %2$s</string>
+    <string name="market_route_dynamic">실행 때 정해지는 주소</string>
+    <string name="market_route_anywhere">다른 변수·매크로로 넘어가 어디든</string>
+    <string name="market_update_saved_off">늘어난 것이 있어서 꺼진 상태로 저장했어요. 확인한 뒤 켜 주세요.</string>
     <string name="market_update_edited">이 매크로를 고친 내용이 사라져요. 작성자의 새 버전으로 바뀌어요. 지키고 싶다면 먼저 복제해 두세요.</string>
     <string name="market_update_secrets_kept">입력해 둔 비밀 값은 그대로 두어요: %1$s</string>
     <string name="market_update_secrets_new">새 비밀 변수는 값을 넣어 주세요: %1$s</string>

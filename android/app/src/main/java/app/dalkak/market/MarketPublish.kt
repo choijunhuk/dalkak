@@ -23,6 +23,20 @@ data class MyMacro(
     val forkedFrom: String?,
 )
 
+/**
+ * `forked_from` of a copy made from the market macro [origin] (null: the macro is no copy). Sent only when the original's
+ * install is registered ([MarketLink.installId], not waiting to be registered again) by the account in use now; when that
+ * cannot be told the upload goes without it and says so. An original that is blocked or unknown to the market stops the upload.
+ */
+internal fun forkInputOf(origin: String?, links: MarketLinks, currentUser: () -> String?): ForkInput? {
+    if (origin == null) return null
+    val originLink = links.all().values.firstOrNull { it.macroId == origin && !it.removed } ?: return ForkInput(null, ForkNote.UNKNOWN)
+    if (originLink.denied) return ForkInput(null, ForkNote.ORIGIN_DENIED)
+    val user = currentUser()
+    val sure = originLink.installId != null && !originLink.reregister && user != null && originLink.userId == user
+    return if (sure) ForkInput(origin, ForkNote.SENT) else ForkInput(null, ForkNote.UNKNOWN)
+}
+
 class PublishRequest(
     val slug: String,
     val version: String,
@@ -49,7 +63,13 @@ interface PublishServer {
 }
 
 /** Why a macro that passed the device checks still cannot be uploaded as it is. */
-enum class PublishProblem { VERSION_NOT_INCREASED, MACRO_BLOCKED, MACRO_WITHDRAWN }
+enum class PublishProblem { VERSION_NOT_INCREASED, MACRO_BLOCKED, MACRO_WITHDRAWN, ORIGIN_DENIED }
+
+/** What the upload of a copy says about `forked_from`: [SENT] with the original's id, [UNKNOWN] not sent (the device cannot tell the original is this account's), [ORIGIN_DENIED] the original is blocked or unknown to the market. */
+enum class ForkNote { SENT, UNKNOWN, ORIGIN_DENIED }
+
+/** [macroId] is what is sent as `forked_from` (null for [ForkNote.UNKNOWN] and [ForkNote.ORIGIN_DENIED]). */
+class ForkInput(val macroId: String?, val note: ForkNote)
 
 /**
  * A macro that passed the checks on this device. [shareYaml] is exactly what is sent (secret defaults removed) and
@@ -69,6 +89,8 @@ class PublishDraft(
     val warnings: List<String>,
     /** The macro the user installed from the market that this one is made from. Sent for a new macro only. */
     val forkedFrom: String?,
+    /** Why [forkedFrom] is what it is, for a copy of a market macro; null for a macro that is not one. */
+    val forkNote: ForkNote?,
     /** The account's macro with this slug, when one exists. */
     val existing: MyMacro?,
 ) {
@@ -79,6 +101,7 @@ class PublishDraft(
         get() = when {
             existing?.status == ServerStatus.BLOCKED -> PublishProblem.MACRO_BLOCKED
             existing?.status == ServerStatus.WITHDRAWN -> PublishProblem.MACRO_WITHDRAWN
+            forkNote == ForkNote.ORIGIN_DENIED -> PublishProblem.ORIGIN_DENIED
             serverVersion?.let { compareVersions(version, it) <= 0 } == true -> PublishProblem.VERSION_NOT_INCREASED
             else -> null
         }
@@ -91,6 +114,12 @@ sealed interface PublishPrep {
     /** The device refused: nothing was sent to the server. [issues] are the engine's codes (empty when the macro is not valid at all). */
     class Refused(val issues: List<MarketIssue>) : PublishPrep
     class Ready(val draft: PublishDraft) : PublishPrep
+
+    /**
+     * The macro came from the market (it has a link): it is not uploaded as it is, its id is the original's slug. The screen offers a
+     * copy under a new id. [copyAllowed] is false when the original is blocked, unknown to the market or waits for registration.
+     */
+    class Linked(val copyAllowed: Boolean) : PublishPrep
 }
 
 /**
@@ -100,7 +129,7 @@ sealed interface PublishPrep {
  */
 class MarketPublisher(private val server: PublishServer) {
     /** Throws [MarketException] (the account's macro list could not be read). */
-    fun prepare(yaml: String, link: MarketLink?): PublishPrep {
+    fun prepare(yaml: String, fork: ForkInput? = null): PublishPrep {
         val document = (MacroParser().parse(yaml) as? ParseResult.Success)?.document ?: return PublishPrep.Refused(emptyList())
         val shareYaml = try {
             MacroWriter().writeForShare(document)
@@ -122,7 +151,8 @@ class MarketPublisher(private val server: PublishServer) {
                 removedSecretValues = document.variables.filter { it.secret && it.default != null }.map { it.name },
                 warnings = longRandomTexts(shared),
                 // The server takes it for a new macro only, and only when this account installed the original.
-                forkedFrom = if (existing == null) link?.takeIf { !it.removed }?.macroId else null,
+                forkedFrom = if (existing == null) fork?.macroId else null,
+                forkNote = if (existing == null) fork?.note else null,
                 existing = existing,
             ),
         )
@@ -153,6 +183,9 @@ class MarketPublisher(private val server: PublishServer) {
         private val LONG_RANDOM = Regex("[A-Za-z0-9+/=_-]{32,}")
         private val REFERENCE = Regex("\\{\\{.*?\\}\\}")
 
+        /** `scheme://host[:port]` at the start of a URL: what is left is the path and the query. */
+        private val URL_AUTHORITY = Regex("^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+
         /**
          * Design section 4, rule 4: a long random-looking text in an HTTP body may be a pasted key. Only a warning: text that is
          * not a secret looks the same. A token of 32 or more letters, digits and `+/=_-` with at least one digit and one letter.
@@ -173,7 +206,10 @@ class MarketPublisher(private val server: PublishServer) {
                 steps.forEachIndexed { index, step ->
                     val path = "$prefix[$index]"
                     when (step) {
-                        is Step.Action -> if (step.typeId == "http.request" && texts(step.parameters["body"]).any(::looksRandom)) found += "$path.body"
+                        is Step.Action -> if (step.typeId == "http.request") {
+                            if (texts(step.parameters["url"]).any { looksRandom(URL_AUTHORITY.replaceFirst(it, "")) }) found += "$path.url"
+                            if (texts(step.parameters["body"]).any(::looksRandom)) found += "$path.body"
+                        }
                         is Step.If -> {
                             visit("$path.then", step.thenSteps)
                             visit("$path.else", step.elseSteps)
@@ -185,6 +221,8 @@ class MarketPublisher(private val server: PublishServer) {
             }
             visit("do", doc.steps)
             visit("on_error", doc.onError)
+            // A key pasted as a variable's default that is not marked secret travels with the macro.
+            doc.variables.filter { !it.secret }.forEach { if (texts(it.default).any(::looksRandom)) found += "variables.${it.name}" }
             return found
         }
     }

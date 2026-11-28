@@ -99,12 +99,24 @@ class MarketClient(
     private val sessions: SessionStore,
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
+    /** Read without a lock by [linkedEmail]: a call on the network holds the lock, and the screen must not wait for it. */
+    @Volatile
     private var cached: MarketSession? = null
 
     val configured: Boolean get() = config.configured
 
     /** GET of a path under the project (for example `/rest/v1/macros?...`). Returns the body. */
     fun get(path: String): String = call("GET", path, null).body
+
+    /**
+     * POST with the account the device has, and only that one: no account is made when there is none or its token cannot be
+     * renewed (the call fails with [MarketException.UNAUTHENTICATED]). For the deletion of the account, which must not start a new one.
+     */
+    fun postWithExistingAccount(path: String, body: JSONObject): JSONObject {
+        val text = call("POST", path, body.toString(), newAccount = false).body
+        if (text.isBlank()) return JSONObject()
+        return parseJsonObject(text)
+    }
 
     /** POST of a JSON body to an Edge Function or RPC. Returns the JSON answer (an empty answer is `{}`). */
     fun post(path: String, body: JSONObject): JSONObject {
@@ -127,18 +139,20 @@ class MarketClient(
      * POST without the account's token: the code in [body] is the credential (`/auth/v1/verify`). The answer is a
      * session, which replaces the stored one (same user id when an email was linked to the anonymous account).
      */
+    @Synchronized
     fun postForSession(path: String, body: JSONObject): MarketSession {
         if (!config.configured) throw MarketException(MarketException.NOT_CONFIGURED)
         val response = send("POST", path, body.toString(), null)
         if (response.status !in 200..299) throw MarketException(errorCode(response))
-        return readSession(response)
+        // Linking an email keeps the account: an answer for another user would silently change whose installs these are.
+        val previous = (cached ?: sessions.read())?.userId
+        return readSession(response, onlyUser = previous)
     }
 
     /** The id of the account the calls are made as (signs up when there is none yet). Throws [MarketException]. */
     fun userId(): String = session().userId
 
     /** The email linked to the account, or null (no session yet, or still anonymous). Reads the stored session; no network. */
-    @Synchronized
     fun linkedEmail(): String? = (cached ?: sessions.read())?.email
 
     /** The account was deleted: the stored session goes. The next call signs up a new anonymous account. */
@@ -152,12 +166,12 @@ class MarketClient(
         }
     }
 
-    private fun call(method: String, path: String, body: String?): MarketResponse {
+    private fun call(method: String, path: String, body: String?, newAccount: Boolean = true): MarketResponse {
         if (!config.configured) throw MarketException(MarketException.NOT_CONFIGURED)
-        var used = session()
+        var used = session(newAccount)
         var response = send(method, path, body, used.accessToken)
         if (response.status == 401) {
-            used = refresh(used)
+            used = refresh(used, newAccount)
             response = send(method, path, body, used.accessToken)
         }
         if (response.status !in 200..299) throw MarketException(errorCode(response), issuesOf(response))
@@ -176,14 +190,14 @@ class MarketClient(
     }
 
     @Synchronized
-    private fun session(): MarketSession {
-        val current = cached ?: sessions.read() ?: return signUp()
+    private fun session(newAccount: Boolean = true): MarketSession {
+        val current = cached ?: sessions.read() ?: if (newAccount) return signUp() else throw MarketException(MarketException.UNAUTHENTICATED)
         cached = current
-        return if (current.expiresAtSeconds - nowSeconds() < EXPIRY_MARGIN_SECONDS) refresh(current) else current
+        return if (current.expiresAtSeconds - nowSeconds() < EXPIRY_MARGIN_SECONDS) refresh(current, newAccount) else current
     }
 
     @Synchronized
-    private fun refresh(old: MarketSession): MarketSession {
+    private fun refresh(old: MarketSession, newAccount: Boolean = true): MarketSession {
         // Another caller may have renewed it while this one waited for the lock.
         cached?.let { if (it.accessToken != old.accessToken) return it }
         val response = send("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", old.refreshToken).toString(), null)
@@ -192,7 +206,8 @@ class MarketClient(
             // Only a refusal the server says out loud (the token is unknown or used up) starts a new anonymous account,
             // and with it a new user: every install of the old one is then unknown to the server. A network failure,
             // a 5xx, a rate limit or any other answer keeps the session.
-            response.status in 400..499 && refreshRefused(response) -> signUp()
+            response.status in 400..499 && refreshRefused(response) ->
+                if (newAccount) signUp() else throw MarketException(MarketException.UNAUTHENTICATED)
             else -> throw MarketException(errorCode(response))
         }
     }
@@ -214,7 +229,8 @@ class MarketClient(
         return readSession(response)
     }
 
-    private fun readSession(response: MarketResponse): MarketSession {
+    /** [onlyUser]: the session is taken only when it belongs to this user id (otherwise [MarketException.UNAUTHENTICATED], nothing replaced). */
+    private fun readSession(response: MarketResponse, onlyUser: String? = null): MarketSession {
         val session = try {
             val json = parseJsonObject(response.body)
             val expiresAt = if (json.has("expires_at")) json.getLong("expires_at") else nowSeconds() + json.getLong("expires_in")
@@ -227,6 +243,7 @@ class MarketClient(
         } catch (_: JSONException) {
             throw MarketException(MarketException.BAD_RESPONSE)
         }
+        if (onlyUser != null && session.userId != onlyUser) throw MarketException(MarketException.UNAUTHENTICATED)
         cached = session
         try {
             sessions.write(session)

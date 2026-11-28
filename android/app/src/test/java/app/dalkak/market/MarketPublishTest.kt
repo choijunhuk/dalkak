@@ -22,7 +22,7 @@ class MarketPublishTest {
     private fun macro(version: String = "1.2.0", steps: String = HTTP_STEP, vars: String = SECRET_VAR) =
         listOf("dalkak: 1", "id: deposit", "name: 입금 알림", "version: $version", vars, "when:", "  - manual: {}", "do:", steps).joinToString("\n") + "\n"
 
-    private fun ready(yaml: String, link: MarketLink? = null) = (publisher.prepare(yaml, link) as PublishPrep.Ready).draft
+    private fun ready(yaml: String, fork: ForkInput? = null) = (publisher.prepare(yaml, fork) as PublishPrep.Ready).draft
 
     private fun failure(block: () -> Unit): MarketException = try {
         block()
@@ -114,20 +114,76 @@ class MarketPublishTest {
 
     @Test
     fun aMacroInstalledFromTheMarketIsSentWithItsOriginalForNewMacrosOnly() {
-        val link = MarketLink("market-original", "deposit-orig", "t", "1.0.0", "i-1", "h", 0, "low", 0, lastSyncedAtMs = 0)
-        publisher.publish(ready(macro(), link), "", "", "")
+        val fork = ForkInput("market-original", ForkNote.SENT)
+        publisher.publish(ready(macro(), fork), "", "", "")
         assertEquals("market-original", server.published.single().forkedFrom)
 
         // A macro of this account that exists already keeps the original it was made with: nothing is sent.
         server.mine = listOf(MyMacro("id-1", "deposit", "published", "1.0.0", null, null, "market-original"))
-        publisher.publish(ready(macro("1.3.0"), link), "", "", "")
+        publisher.publish(ready(macro("1.3.0"), fork), "", "", "")
         assertNull(server.published.last().forkedFrom)
-        // Not from the market, or deleted since: no original.
+        // Not a copy of a market macro: no original.
         server.mine = emptyList()
         publisher.publish(ready(macro(), null), "", "", "")
         assertNull(server.published.last().forkedFrom)
-        publisher.publish(ready(macro(), link.copy(removed = true)), "", "", "")
+        // The device cannot tell the original is this account's: uploaded without it, and the draft says why.
+        val unknown = ready(macro(), ForkInput(null, ForkNote.UNKNOWN))
+        assertEquals(ForkNote.UNKNOWN, unknown.forkNote)
+        publisher.publish(unknown, "", "", "")
         assertNull(server.published.last().forkedFrom)
+        // A blocked original stops the upload.
+        val denied = ready(macro(), ForkInput(null, ForkNote.ORIGIN_DENIED))
+        assertEquals(PublishProblem.ORIGIN_DENIED, denied.problem)
+        assertEquals("ORIGIN_DENIED", failure { publisher.publish(denied, "", "", "") }.code)
+    }
+
+    private fun link(macroId: String, installId: String? = "i-1", userId: String? = "u1", reregister: Boolean = false, status: String = "published") =
+        MarketLink(macroId, "slug-$macroId", "t", "1.0.0", installId, "h", 0, "low", 0, serverStatus = status, lastSyncedAtMs = 0, userId = userId, reregister = reregister)
+
+    @Test
+    fun forkedFromIsSentOnlyWhenTheOriginalIsRegisteredByTheAccountInUse() {
+        val directory = java.nio.file.Files.createTempDirectory("fork-input").toFile()
+        try {
+            val links = MarketLinks(java.io.File(directory, "links"))
+            links.put("orig", link("market-original"))
+            fun input(origin: String? = "market-original", user: String? = "u1") = forkInputOf(origin, links) { user }
+            assertEquals(ForkNote.SENT, input()!!.note)
+            assertEquals("market-original", input()!!.macroId)
+            assertNull(input(origin = null))
+            // Another account is in use, the install waits, or it is registered again: not sure, so not sent.
+            assertEquals(ForkNote.UNKNOWN, input(user = "u2")!!.note)
+            assertNull(input(user = null)!!.macroId)
+            links.update("orig") { it.copy(installId = null) }
+            assertEquals(ForkNote.UNKNOWN, input()!!.note)
+            links.update("orig") { it.copy(installId = "i-1", reregister = true) }
+            assertEquals(ForkNote.UNKNOWN, input()!!.note)
+            links.update("orig") { it.copy(reregister = false, userId = null) }
+            assertEquals(ForkNote.UNKNOWN, input()!!.note)
+            // The original was deleted: unknown. Blocked or unknown to the market: the copy is not uploaded.
+            links.update("orig") { it.copy(userId = "u1", removed = true) }
+            assertEquals(ForkNote.UNKNOWN, input()!!.note)
+            links.update("orig") { it.copy(removed = false, serverStatus = "blocked") }
+            assertEquals(ForkNote.ORIGIN_DENIED, input()!!.note)
+            links.update("orig") { it.copy(serverStatus = "not_found") }
+            assertEquals(ForkNote.ORIGIN_DENIED, input()!!.note)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aCopyRemembersItsOriginInAFileThatGoesWithTheMacro() {
+        val directory = java.nio.file.Files.createTempDirectory("forks").toFile()
+        try {
+            val forks = MarketForks(java.io.File(directory, "forks"))
+            assertNull(forks.get("copy"))
+            forks.put("copy", "market-original")
+            assertEquals("market-original", MarketForks(java.io.File(directory, "forks")).get("copy"))
+            forks.delete("copy")
+            assertNull(forks.get("copy"))
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test
@@ -199,6 +255,20 @@ class MarketPublishTest {
         // Inside a nested step the path says where.
         val nested = macro(steps = "  - if:\n      cond: \"1 == 1\"\n      then:\n        - http.request: {url: \"https://api.example.com/x\", body: {k: \"Zk3jD9sLq0Pa7XmN2vB8cR5tY1wE4uHg6\"}}")
         assertEquals(listOf("do[0].then[0].body"), ready(nested).warnings)
+    }
+
+    @Test
+    fun aLongRandomTextInTheUrlPathOrInAPlainVariableDefaultIsWarnedAboutToo() {
+        val key = "Zk3jD9sLq0Pa7XmN2vB8cR5tY1wE4uHg6"
+        val inPath = macro(steps = "  - http.request: {url: \"https://api.example.com/v1/$key/send\"}")
+        assertEquals(listOf("do[0].url"), ready(inPath).warnings)
+        // The host alone (letters and digits are common there) is not read as a key.
+        assertTrue(ready(macro(steps = "  - http.request: {url: \"https://$key.example.com/x\"}")).warnings.isEmpty())
+        val log = "  - log: {message: hi}"
+        val inVariable = macro(steps = log, vars = "vars:\n  apikey: {type: string, default: \"$key\"}\n  plain: {type: string, default: hello}")
+        assertEquals(listOf("variables.apikey"), ready(inVariable).warnings)
+        // A secret variable's value is removed before it goes out, so it is not a warning.
+        assertTrue(ready(macro(steps = log, vars = "vars:\n  apikey: {type: string, secret: true, default: \"$key\"}")).warnings.isEmpty())
     }
 
     @Test

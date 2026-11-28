@@ -1,7 +1,9 @@
 package app.dalkak.market
 
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 /** What the install screen needs: the listing as it is now and the check of its public version. */
@@ -22,9 +24,13 @@ class MarketHub(
     val links = MarketLinks(files.linksDirectory)
     private val client = MarketClient(config, transport, files.session)
     private val server = RestMarketServer(client)
-    private val sync = MarketSync(server, links, files.device::hash, host, notifier, files.syncState, clock)
+    private val forks = MarketForks(files.forksDirectory)
+
+    /** The sync and an update write the links one at a time. */
+    private val lock = Mutex()
+    private val sync = MarketSync(server, links, files.device::hash, host, notifier, files.syncState, lock, clock)
     private val installer = MarketInstaller(server, links, files.device::hash, host, clock)
-    private val updater = MarketUpdater(server, server, links, files.device::hash, host, isFullBuild)
+    private val updater = MarketUpdater(server, server, links, files.device::hash, host, isFullBuild, lock, clock)
     private val publisher = MarketPublisher(server)
 
     /** The email side of the account: link an address with a mailed code, or delete the account. */
@@ -53,8 +59,32 @@ class MarketHub(
     /** Reads the macro's file and checks it for upload. Throws [MarketException]. */
     suspend fun preparePublish(localId: String): PublishPrep? = withContext(Dispatchers.IO) {
         val yaml = host.yamlOf(localId) ?: return@withContext null
-        publisher.prepare(yaml, links.get(localId))
+        // A macro that came from the market is not uploaded as it is (its id is the original's): the screen offers a copy.
+        if (links.isMarketMacro(localId)) return@withContext PublishPrep.Linked(copyAllowed = !links.mayNotRun(localId))
+        publisher.prepare(yaml, forkInput(localId))
     }
+
+    private fun forkInput(localId: String): ForkInput? = forkInputOf(forks.get(localId), links) {
+        try {
+            server.userId()
+        } catch (_: MarketException) {
+            null
+        }
+    }
+
+    /** [copyId] was made from [originId] (a macro of the market): it is remembered for the upload. Nothing when the original is not allowed to run. */
+    fun recordFork(copyId: String, originId: String) {
+        val origin = links.get(originId)?.takeIf { !it.removed } ?: return
+        if (links.mayNotRun(originId)) return
+        try {
+            forks.put(copyId, origin.macroId)
+        } catch (_: IOException) {
+            // The copy is uploaded without `forked_from` (it says so).
+        }
+    }
+
+    /** The macro is deleted: what it was a copy of is forgotten. */
+    fun forgetFork(localId: String) = forks.delete(localId)
 
     suspend fun publish(draft: PublishDraft, title: String, summary: String, changelog: String): PublishResult =
         withContext(Dispatchers.IO) { publisher.publish(draft, title, summary, changelog) }

@@ -37,23 +37,42 @@ class MarketAccountSyncTest {
     }
 
     @Test
-    fun aWithdrawnMacroIsNotRegisteredAgainWhenTheAccountChangedAndKeepsRunning() = runBlocking {
+    fun aWithdrawnMacroIsRegisteredAgainWithItsOldInstallIdAndKeepsRunning() = runBlocking {
         // The author took the macro down; this device's account is another one now (the user deleted theirs).
         link(status = "withdrawn", risk = "high", lastSynced = now - TimeUnit.DAYS.toMillis(8))
         server.user = "u2"
+        server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "not_found", null, null, null) } }
+        // The server moves the install (its account is gone) and says the macro is still withdrawn.
+        server.reinstallAnswer = { InstallAnswer(it!!, adopted = true, macroStatus = "withdrawn", publishedVersion = "1.0.0") }
         assertEquals(SyncResult.OK, sync.sync())
 
         val stored = links.get("m1")!!
+        assertEquals(listOf<String?>("i-m1"), server.previous)
         assertFalse(stored.reregister)
         assertEquals("i-m1", stored.installId)
-        assertTrue("it is not reported: the server would say not found", server.heartbeats.isEmpty())
-        assertTrue("it is not registered: the server would refuse it", server.installs.isEmpty())
+        assertEquals("u2", stored.userId)
+        assertEquals("withdrawn", stored.serverStatus)
         assertTrue(host.disabled.isEmpty())
         assertTrue(notifier.events.isEmpty())
         assertFalse(links.mayNotRun("m1"))
-        // Nothing to ask the server, so the seven day rule has nothing to say about it either.
+        // The server spoke, so the time moves because of its answer, not without one.
         assertEquals(now, stored.lastSyncedAtMs)
         assertTrue(host.enabled.getValue("m1"))
+    }
+
+    @Test
+    fun anInstallOfABlockedMacroThatMovedIsBlockedOnTheDevice() = runBlocking {
+        link(status = "published")
+        server.user = "u2"
+        server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "not_found", null, null, null) } }
+        server.reinstallAnswer = { InstallAnswer(it!!, adopted = true, macroStatus = "blocked", blockReason = "steals data") }
+        sync.sync()
+        val stored = links.get("m1")!!
+        assertTrue(stored.blocked)
+        assertEquals("steals data", stored.blockReason)
+        assertEquals(listOf("m1"), host.disabled)
+        assertEquals(listOf("blocked:m1:steals data"), notifier.events)
+        assertEquals("i-m1", stored.installId)
     }
 
     @Test
@@ -63,13 +82,13 @@ class MarketAccountSyncTest {
         sync.sync()
         assertEquals(1, server.heartbeats.size)
         assertEquals("withdrawn", links.get("m1")!!.serverStatus)
-        // And a macro that is not withdrawn is still registered again by the new account.
+        // A macro whose account changed is registered again, a withdrawn one too (the server moves the install, or refuses it).
         link(id = "m2", status = "published")
         server.user = "u2"
         server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "not_found", null, null, null) } }
         now += TimeUnit.DAYS.toMillis(1)
         sync.sync()
-        assertEquals(listOf("market-m2"), server.installs.map { it.first })
+        assertEquals(setOf("market-m1", "market-m2"), server.installs.map { it.first }.toSet())
         assertFalse(links.get("m1")!!.reregister)
     }
 
@@ -93,11 +112,29 @@ class MarketAccountSyncTest {
         assertFalse(links.isDenied("m1"))
         assertTrue(waiting.canUpdate)
 
-        // The next sync does not ask the server again for the same refusal.
-        now += TimeUnit.DAYS.toMillis(1)
+        // The next day's sync asks again (once a day), and the server answering, "not current" or not, is the server speaking.
+        now += TimeUnit.DAYS.toMillis(8)
         sync.sync()
-        assertEquals(1, server.installs.size)
-        assertTrue(links.get("m1")!!.updateRequired)
+        assertEquals(2, server.installs.size)
+        val again = links.get("m1")!!
+        assertTrue(again.updateRequired)
+        assertEquals(now, again.lastSyncedAtMs)
+        assertFalse(again.staleHandled)
+    }
+
+    @Test
+    fun aMacroWaitingForAnUpdateIsNotTurnedOffBySevenDaysOfSilenceWhileTheServerAnswers() = runBlocking {
+        link(userId = "u1", risk = "high", lastSynced = now - TimeUnit.DAYS.toMillis(6))
+        links.update("m1") { it.copy(updateRequired = true, reregister = true) }
+        server.user = "u2"
+        server.installAnswer = { throw MarketException("VERSION_NOT_CURRENT") }
+        sync.sync()
+        assertEquals(now, links.get("m1")!!.lastSyncedAtMs)
+        // Without the daily answer the macro would be 12 days without one now.
+        now += TimeUnit.DAYS.toMillis(6)
+        sync.sync()
+        assertTrue("not turned off", host.disabled.isEmpty())
+        assertTrue(host.enabled.getValue("m1"))
     }
 
     @Test

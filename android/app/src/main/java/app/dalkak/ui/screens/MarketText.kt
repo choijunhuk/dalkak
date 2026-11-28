@@ -30,6 +30,7 @@ internal fun marketErrorText(code: String?): Int = when (code) {
     "ALREADY_REPORTED" -> R.string.market_error_already_reported
     "VERSION_NOT_INCREASED" -> R.string.market_error_version_not_increased
     "FORKED_FROM_NOT_INSTALLED", "FORKED_FROM_IMMUTABLE" -> R.string.market_error_forked
+    "FORKED_FROM_BLOCKED" -> R.string.market_error_forked_blocked
     "FORBIDDEN" -> R.string.market_error_forbidden
     "ID_MISMATCH", "VERSION_MISMATCH", "INVALID_DOCUMENT", "CHECK_FAILED" -> R.string.market_error_publish_check
     MarketUpdater.CHANGED -> R.string.market_error_changed

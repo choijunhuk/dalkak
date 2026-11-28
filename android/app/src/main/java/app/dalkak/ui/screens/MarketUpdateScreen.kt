@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.dalkak.R
 import app.dalkak.market.FactsDiff
+import app.dalkak.market.SecretRoutes
 import app.dalkak.market.UpdateOutcome
 import app.dalkak.market.UpdatePlan
 import app.dalkak.market.UpdatePrep
@@ -107,7 +108,17 @@ private fun Ready(plan: UpdatePlan, apply: suspend (UpdatePlan) -> UpdateOutcome
         }
         Section(R.string.market_update_diff_title) { DiffLines(plan.diff) }
         if (plan.editedLocally) Warning(stringResource(R.string.market_update_edited))
+        if (plan.savedOff) Warning(stringResource(R.string.market_update_saved_off))
         if (plan.secretsKept.isNotEmpty()) Text(stringResource(R.string.market_update_secrets_kept, plan.secretsKept.joinToString(", ")))
+        // Where each kept secret goes, one line each: the user sees the value does not move to a place it did not go before.
+        plan.keptRoutes.forEach { (name, routes) ->
+            if (routes.isNotEmpty()) {
+                Text(
+                    stringResource(R.string.market_update_secret_route, name, routes.map { routeText(it) }.joinToString(", ")),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         if (plan.secretsToFill.isNotEmpty()) Text(stringResource(R.string.market_update_secrets_new, plan.secretsToFill.joinToString(", ")), color = MaterialTheme.colorScheme.tertiary)
         Text(stringResource(R.string.market_update_keeps), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(
@@ -137,6 +148,7 @@ private fun Ready(plan: UpdatePlan, apply: suspend (UpdatePlan) -> UpdateOutcome
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.market_update_done, plan.toVersion))
                     if (!done.registered) Text(stringResource(R.string.market_update_done_pending))
+                    if (done.savedOff) Text(stringResource(R.string.market_update_saved_off))
                     if (done.secretsToFill.isNotEmpty()) Text(stringResource(R.string.market_update_secrets_new, done.secretsToFill.joinToString(", ")))
                 }
             },
@@ -168,6 +180,8 @@ private fun DiffLines(diff: FactsDiff) {
     diff.removedPermissions.forEach { any = true; Text(stringResource(R.string.market_update_perm_removed, permissionText(resources, it))) }
     diff.addedDomains.forEach { any = true; Text(stringResource(R.string.market_update_domain_added, it), color = grew) }
     diff.removedDomains.forEach { any = true; Text(stringResource(R.string.market_update_domain_removed, it)) }
+    diff.addedTypeIds.forEach { any = true; Text(stringResource(R.string.market_update_type_added, it), color = grew) }
+    diff.removedTypeIds.forEach { any = true; Text(stringResource(R.string.market_update_type_removed, it)) }
     if (diff.dynamicIncreased) {
         any = true
         Text(stringResource(R.string.market_update_dynamic_up, diff.dynamicBefore, diff.dynamicAfter), color = grew)
@@ -177,6 +191,13 @@ private fun DiffLines(diff: FactsDiff) {
     }
     if (!any) Text(stringResource(R.string.market_update_diff_none))
     if (diff.increased) Text(stringResource(R.string.market_update_diff_grew), color = grew, style = MaterialTheme.typography.titleSmall)
+}
+
+@Composable
+private fun routeText(route: String): String = when (route) {
+    SecretRoutes.DYNAMIC -> stringResource(R.string.market_route_dynamic)
+    SecretRoutes.ANYWHERE -> stringResource(R.string.market_route_anywhere)
+    else -> route
 }
 
 @Composable
