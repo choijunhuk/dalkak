@@ -1,0 +1,8 @@
+dalkak: 1
+id: full-sms-send
+name: 문자 보내기
+version: 1.0.0
+when:
+  - sms.received: {from: "+821012345678"}
+do:
+  - sms.send: {to: "+821012345678", text: got it}

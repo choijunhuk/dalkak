@@ -1,0 +1,12 @@
+dalkak: 1
+id: headers-template
+name: 헤더 전체가 변수
+version: 1.0.0
+vars:
+  h: {type: map, default: {Accept: json}}
+  b: {type: string, default: hello}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://a.example.com/", headers: "{{vars.h}}"}
+  - http.request: {method: POST, url: "https://a.example.com/", body: "{{vars.b}}"}

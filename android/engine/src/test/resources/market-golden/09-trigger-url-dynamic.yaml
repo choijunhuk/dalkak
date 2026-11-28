@@ -1,0 +1,8 @@
+dalkak: 1
+id: trigger-url-dynamic
+name: 트리거 주소
+version: 1.0.0
+when:
+  - intent.received: {action: com.example.GO}
+do:
+  - http.request: {url: "{{trigger.target}}"}

@@ -1,0 +1,8 @@
+dalkak: 1
+id: url-in-body-ignored
+name: 본문의 주소
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {method: POST, url: "https://real.example.com/", body: {callback: "https://not-the-destination.example.com/"}}

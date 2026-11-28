@@ -1,0 +1,13 @@
+{
+  "facts": {
+    "permissions": ["android.permission.CAMERA", "notification-listener"],
+    "risk": "medium",
+    "typeIds": ["flashlight.set", "notification.received", "tts.speak"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": []
+}

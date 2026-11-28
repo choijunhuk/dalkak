@@ -1,0 +1,12 @@
+dalkak: 1
+id: varset-in-on-error
+name: 오류 때 바뀜
+version: 1.0.0
+vars:
+  u: {type: string, default: "https://u.example.com"}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "{{vars.u}}"}
+on_error:
+  - var.set: {name: u, value: "https://other.example.com"}

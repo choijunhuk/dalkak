@@ -1,0 +1,10 @@
+dalkak: 1
+id: unknown-types
+name: 모르는 유형
+version: 1.0.0
+when:
+  - bogus.trigger: {}
+if:
+  - bogus.cond: {}
+do:
+  - bogus.action: {}

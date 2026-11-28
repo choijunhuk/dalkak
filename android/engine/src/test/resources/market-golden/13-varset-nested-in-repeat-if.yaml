@@ -1,0 +1,18 @@
+dalkak: 1
+id: varset-nested-in-repeat-if
+name: 깊은 곳에서 바뀜
+version: 1.0.0
+vars:
+  go: {type: boolean, default: true}
+  u: {type: string, default: "https://u.example.com"}
+when:
+  - manual: {}
+do:
+  - repeat:
+      times: 1
+      do:
+        - if:
+            cond: "{{vars.go}} == true"
+            then:
+              - var.set: {name: u, value: "https://other.example.com"}
+  - url.open: {url: "{{vars.u}}"}

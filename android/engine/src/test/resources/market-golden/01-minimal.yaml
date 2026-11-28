@@ -1,0 +1,8 @@
+dalkak: 1
+id: minimal
+name: 최소
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - log: {message: hello}

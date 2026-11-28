@@ -1,0 +1,21 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "high",
+    "typeIds": ["http.request", "manual", "url.open"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [
+      {"path": "do[0]", "typeId": "url.open"},
+      {"path": "do[1]", "typeId": "url.open"},
+      {"path": "do[2]", "typeId": "http.request"}
+    ],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "URL_NOT_HTTP", "path": "do[0].url"},
+    {"code": "URL_NOT_HTTP", "path": "do[1].url"},
+    {"code": "URL_NOT_HTTP", "path": "do[2].url"}
+  ]
+}

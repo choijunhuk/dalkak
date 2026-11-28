@@ -323,39 +323,11 @@ object MacroValidator {
 
         private fun inspectHttpCredentials(step: Step.Action, path: String) {
             val secretNames = doc.variables.filter { it.secret }.map { it.name }.toSet()
-            fun referencesSecret(value: Any?): Boolean = (value as? String)?.let { text ->
-                try {
-                    Templates.references(text).any { reference ->
-                        reference.startsWith("vars.") && reference.substringAfter("vars.") in secretNames
-                    }
-                } catch (_: IllegalArgumentException) {
-                    false
-                }
-            } == true
             val message = "인증 정보는 secret: true로 표시한 변수에 넣으세요."
-            (step.parameters["headers"] as? Map<*, *>)?.forEach { (name, value) ->
-                val header = name as? String ?: return@forEach
-                if (credentialLike(header) && !referencesSecret(value)) warning("$path.headers.$header", step.position, message, IssueCode.CREDENTIAL_UNPROTECTED)
+            CredentialRules.findings(secretNames, step.parameters["headers"], step.parameters["url"]).forEach { finding ->
+                val target = if (finding.kind == CredentialKind.HEADER) "$path.headers.${finding.name}" else "$path.url"
+                warning(target, step.position, message, IssueCode.CREDENTIAL_UNPROTECTED)
             }
-            val url = step.parameters["url"] as? String ?: return
-            val query = url.substringBefore('#').substringAfter('?', "")
-            query.split('&').forEach { parameter ->
-                val key = try {
-                    java.net.URLDecoder.decode(parameter.substringBefore('='), "UTF-8")
-                } catch (_: IllegalArgumentException) {
-                    return@forEach
-                }
-                val value = parameter.substringAfter('=', "")
-                if (credentialLike(key) && value.isNotEmpty() && !referencesSecret(value)) {
-                    warning("$path.url", step.position, message, IssueCode.CREDENTIAL_UNPROTECTED)
-                }
-            }
-        }
-
-        private fun credentialLike(name: String): Boolean {
-            val lower = name.lowercase()
-            return lower in setOf("authorization", "proxy-authorization", "cookie") ||
-                listOf("token", "secret", "key", "password").any(lower::contains)
         }
 
         private fun sharedOutputs(

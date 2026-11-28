@@ -9,6 +9,7 @@ import app.dalkak.engine.run.Executor
 import app.dalkak.engine.run.RunContext
 import app.dalkak.engine.run.RunStatus
 import app.dalkak.engine.run.TriggerEvent
+import app.dalkak.engine.spi.ActionFailure
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -395,6 +396,23 @@ class HttpRequestHandlerTest {
         )
         assertEquals(listOf("HTTP 주소 오류", "HTTP 연결 오류", "HTTP 주소 오류", "본문 지원 안 함"), messages)
         assertTrue(messages.none { it?.contains("secret-token") == true })
+    }
+
+    /** The market shows the host `MarketDomains.normalize` finds, so a URL it cannot read must not be sent at all. */
+    @Test
+    fun urlsTheMarketCannotReadAreRefusedWithAFixedMessage() = runBlocking {
+        server.start()
+        val port = server.address.port
+        val unreadable = listOf(
+            " http://127.0.0.1:$port/hit", "http://127.0.0.1:$port/hit ", "url:http://127.0.0.1:$port/hit", "http:127.0.0.1:$port/hit",
+            "http:/127.0.0.1:$port/hit", "http://127%2e0.0.1:$port/hit", "http://2130706433:$port/hit", "http://0x7f.0.0.1:$port/hit",
+            "http://127.1:$port/hit", "http://[::ffff:127.0.0.1]:$port/hit",
+        )
+        unreadable.forEach { text ->
+            val failure = runCatching { handler.execute("http.request", mapOf("url" to text)) }.exceptionOrNull()
+            assertTrue("$text was not refused: $failure", failure is ActionFailure)
+            assertEquals(text, "HTTP 주소 오류", failure?.message)
+        }
     }
 
     private fun url(path: String) = "http://127.0.0.1:${server.address.port}$path"

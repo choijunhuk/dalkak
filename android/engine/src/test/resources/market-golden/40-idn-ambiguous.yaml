@@ -1,0 +1,10 @@
+dalkak: 1
+id: idn-ambiguous
+name: 해석이 갈리는 국제 도메인
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "http://faß.de/"}
+  - http.request: {url: "http://example。com/"}
+  - http.request: {url: "http://bücher.de/"}

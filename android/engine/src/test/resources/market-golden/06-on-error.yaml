@@ -1,0 +1,16 @@
+dalkak: 1
+id: on-error
+name: 오류 처리
+version: 1.0.0
+vars:
+  flag: {type: boolean, default: false}
+when:
+  - manual: {}
+do:
+  - log: {message: start}
+on_error:
+  - http.request: {method: POST, url: "https://alerts.example.net/fail"}
+  - if:
+      cond: "{{vars.flag}} == true"
+      then:
+        - url.open: {url: "https://deep.example.io/err"}

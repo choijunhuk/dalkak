@@ -1,0 +1,17 @@
+{
+  "facts": {
+    "permissions": [],
+    "risk": "low",
+    "typeIds": ["bogus.action", "bogus.cond", "bogus.trigger"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "UNKNOWN_TYPE", "path": "when[0]", "detail": "bogus.trigger"},
+    {"code": "UNKNOWN_TYPE", "path": "if[0]", "detail": "bogus.cond"},
+    {"code": "UNKNOWN_TYPE", "path": "do[0]", "detail": "bogus.action"}
+  ]
+}

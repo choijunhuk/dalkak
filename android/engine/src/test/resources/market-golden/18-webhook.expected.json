@@ -1,0 +1,15 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "medium",
+    "typeIds": ["log", "webhook"],
+    "variant": "any",
+    "domains": [],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": true
+  },
+  "issues": [
+    {"code": "USES_WEBHOOK", "path": "when[0]"}
+  ]
+}

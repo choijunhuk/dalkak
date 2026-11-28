@@ -1,0 +1,11 @@
+dalkak: 1
+id: constant-vars-in-url
+name: 변수로 만든 주소
+version: 1.0.0
+vars:
+  host: {type: string, default: svc.example.com}
+  port: {type: integer, default: 8443}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://{{ vars.host }}:{{vars.port}}/p"}

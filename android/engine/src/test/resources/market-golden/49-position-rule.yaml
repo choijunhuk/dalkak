@@ -1,0 +1,16 @@
+dalkak: 1
+id: position-rule
+name: 참조의 위치
+version: 1.0.0
+vars:
+  token: {type: string, secret: true}
+when:
+  - manual: {}
+do:
+  - http.request: {url: "https://api.example.com/v1?key={{vars.token}}"}
+  - http.request: {url: "https://api.example.com:8443/{{trigger.path}}"}
+  - http.request: {url: "https://other.example.com?x={{trigger.q}}"}
+  - http.request: {url: "https://{{trigger.host}}/x"}
+  - http.request: {url: "https://third.example.com{{trigger.rest}}"}
+  - http.request: {url: "https://third.example.com:{{trigger.port}}/"}
+  - http.request: {url: "https://x.example.com#{{trigger.frag}}"}

@@ -1,0 +1,18 @@
+dalkak: 1
+id: private-loopback
+name: 내부망 주소
+version: 1.0.0
+when:
+  - manual: {}
+do:
+  - http.request: {url: "http://127.0.0.1:8080/x"}
+  - http.request: {url: "http://10.0.0.5/"}
+  - http.request: {url: "http://172.20.0.1/"}
+  - http.request: {url: "http://192.168.1.1/"}
+  - http.request: {url: "http://169.254.169.254/latest"}
+  - http.request: {url: "http://[::1]/"}
+  - http.request: {url: "http://[fd12:3456:0:0:0:0:0:1]/"}
+  - http.request: {url: "http://[fe80::1]/"}
+  - http.request: {url: "http://localhost/"}
+  - http.request: {url: "http://Printer.LOCAL/"}
+  - http.request: {url: "http://172.32.0.1/"}

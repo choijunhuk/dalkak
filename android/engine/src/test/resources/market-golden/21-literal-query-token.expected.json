@@ -1,0 +1,16 @@
+{
+  "facts": {
+    "permissions": ["android.permission.INTERNET"],
+    "risk": "medium",
+    "typeIds": ["http.request", "manual", "url.open"],
+    "variant": "any",
+    "domains": ["api.example.com", "x.example.com"],
+    "dynamicUrls": [],
+    "usesCall": false,
+    "usesWebhook": false
+  },
+  "issues": [
+    {"code": "CREDENTIAL_QUERY", "path": "do[0].url"},
+    {"code": "CREDENTIAL_QUERY", "path": "do[1].url"}
+  ]
+}

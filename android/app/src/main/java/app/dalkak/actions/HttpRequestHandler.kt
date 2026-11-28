@@ -1,5 +1,6 @@
 package app.dalkak.actions
 
+import app.dalkak.engine.market.MarketDomains
 import app.dalkak.engine.spi.ActionFailure
 import app.dalkak.engine.spi.ActionHandler
 import app.dalkak.engine.spi.QueueParams
@@ -69,7 +70,10 @@ class HttpRequestHandler(
     override suspend fun execute(typeId: String, parameters: Map<String, Any?>): Map<String, Any?> {
         currentCoroutineContext().ensureActive()
         val url = try {
-            URL(parameters.getValue("url") as String).also {
+            val text = parameters.getValue("url") as String
+            // The market shows the host MarketDomains finds; a URL it cannot read is not sent (display and request must agree).
+            require(MarketDomains.normalize(text) != null)
+            URL(text).also {
                 require(it.protocol.lowercase() in setOf("http", "https") && it.toURI().rawUserInfo == null)
             }
         } catch (_: Exception) {
