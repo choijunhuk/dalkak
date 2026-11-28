@@ -255,6 +255,12 @@ class MarketClientTest {
         client(FakeTransport { MarketResponse(200, """{"a":"${"[".repeat(500)}","b":$shallow}""") }).post("/f", JSONObject())
         // A huge nesting does not overflow the stack.
         assertEquals("BAD_RESPONSE", code { client(FakeTransport { MarketResponse(200, "[".repeat(200_000)) }).post("/f", JSONObject()) })
+        // org.json's lenient forms cannot hide a quote from the count: single quotes, comments, stray closers.
+        for (hidden in listOf("""{"a":['"',$deep]}""", """{"a":/*"*/$deep}""", "{\"a\":#\"\n$deep}", """{"a":1}]""")) {
+            assertEquals(hidden, "BAD_RESPONSE", code { client(FakeTransport { MarketResponse(200, hidden) }).post("/f", JSONObject()) })
+        }
+        // Inside a "..." string those characters are plain text.
+        client(FakeTransport { MarketResponse(200, """{"a":"it's /a/ #1"}""") }).post("/f", JSONObject())
     }
 
     @Test

@@ -5,7 +5,11 @@ import org.json.JSONObject
 
 private const val MAX_JSON_DEPTH = 64
 
-/** Counted before parsing: the parser (and the code that walks its result) recurses once per level. */
+/**
+ * Counted before parsing: the parser (and the code that walks its result) recurses once per level. org.json is lenient:
+ * it also reads '...' strings and skips /* */, // and # comments, any of which could hide a `"` from this count. The
+ * server only sends strict JSON, so those characters outside a "..." string are refused instead of being understood.
+ */
 private fun checkDepth(text: String) {
     var depth = 0
     var inString = false
@@ -15,8 +19,9 @@ private fun checkDepth(text: String) {
             escaped -> escaped = false
             inString -> if (c == '\\') escaped = true else if (c == '"') inString = false
             c == '"' -> inString = true
+            c == '\'' || c == '/' || c == '#' -> throw MarketException(MarketException.BAD_RESPONSE)
             c == '{' || c == '[' -> if (++depth > MAX_JSON_DEPTH) throw MarketException(MarketException.BAD_RESPONSE)
-            c == '}' || c == ']' -> depth--
+            c == '}' || c == ']' -> if (--depth < 0) throw MarketException(MarketException.BAD_RESPONSE)
         }
     }
 }

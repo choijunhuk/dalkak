@@ -198,7 +198,7 @@ class MacroRuntime(private val app: Application) {
 
     /** Macros that came from the market follow the stricter HTTP rules (their link file is what says so). */
     private val marketHttpPolicy by lazy {
-        MarketHttpPolicy(isMarketMacro = { market.links.isMarketMacro(it) }, isDenied = { market.links.isDenied(it) })
+        MarketHttpPolicy(isMarketMacro = { market.links.isMarketMacro(it) }, isDenied = { market.links.mayNotRun(it) })
     }
 
     /** What the market asks of the macro files. Reads go to the disk, not the snapshot: the sync may run before the screen's list is read. */
@@ -290,7 +290,7 @@ class MacroRuntime(private val app: Application) {
                 if (launcherRuns.finish(record.id) != null) LauncherSurfaces.refresh(app)
             },
             deleteQueued = { outbox.deleteMacro(it) },
-            marketDenied = { market.links.isDenied(it) },
+            marketDenied = { market.links.mayNotRun(it) },
             forgetLaunchers = {
                 launcherBindings.forgetMacro(it)
                 LauncherSurfaces.refresh(app)
@@ -636,8 +636,8 @@ class MacroRuntime(private val app: Application) {
         // Off the main thread: accepting the run writes the ledger.
         val id = macro.document.metadata.id
         // A dry run sends and changes nothing; a real run of a blocked macro is what the block is for.
-        if (!dryRun && market.links.isDenied(id)) {
-            messages.trySend(R.string.market_blocked_cannot_run)
+        if (!dryRun && market.links.mayNotRun(id)) {
+            messages.trySend(if (market.links.isDenied(id)) R.string.market_blocked_cannot_run else R.string.market_waiting_cannot_run)
             return@launch
         }
         val accepted = triggers.submitManual(macro, dryRun, trigger) {

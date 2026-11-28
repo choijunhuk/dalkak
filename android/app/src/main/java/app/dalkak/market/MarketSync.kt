@@ -143,6 +143,7 @@ class MarketSync(
     private suspend fun registerAll(deadline: Long): Boolean {
         val todo = links.all().filter { (_, link) -> !link.removed && !link.denied && (link.installId == null || link.reregister) }
         var done = 0
+        var left = false
         for ((id, link) in todo) {
             if (done >= MAX_REGISTRATIONS || clock() > deadline) return true
             done++
@@ -151,6 +152,12 @@ class MarketSync(
                 links.registered(id, installId, userIdOrNull())
             } catch (failure: MarketException) {
                 if (failure.code in UNREACHABLE) return true
+                // Only an answer about this macro switches it off; anything else (a proxy's 4xx, a code this app does not
+                // know) is tried again next time. Meanwhile the macro does not run (MarketLinks.mayNotRun).
+                if (failure.code !in REFUSED) {
+                    left = true
+                    continue
+                }
                 // The server answered and refused (the macro is not installable, the version is old): fail closed.
                 // A blocked macro is told the same way (the server does not say "blocked" here), and stays blocked on the device.
                 guarded {
@@ -161,7 +168,7 @@ class MarketSync(
                 localFailure = true
             }
         }
-        return false
+        return left
     }
 
     private fun userIdOrNull(): String? = try {
@@ -298,6 +305,9 @@ class MarketSync(
             MarketException.NETWORK, MarketException.BAD_RESPONSE, MarketException.SIGNUP_FAILED, MarketException.UNAUTHENTICATED,
             MarketException.RATE_LIMITED, MarketException.NOT_CONFIGURED, "SERVER", "INTERNAL",
         )
+
+        /** What `install` answers about the macro itself (server `market_install`, request checks): these switch it off. */
+        private val REFUSED = setOf("NOT_FOUND", "NOT_INSTALLABLE", "VERSION_NOT_CURRENT", "BAD_REQUEST")
 
         /** When the next sync is due: a day after the last one that worked, a few hours after one that failed. */
         fun nextDueMs(state: SyncStateStore.State, nowMs: Long): Long {

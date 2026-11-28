@@ -210,6 +210,49 @@ class MarketReviewFixTest {
     }
 
     @Test
+    fun aMacroWaitingToBeRegisteredDoesNotRunUntilItIsRegistered() = runBlocking {
+        // Round 2: a link waiting to be registered is left out of the heartbeat, so it could not hear about a block.
+        for (n in 1..6) link("m$n")
+        link("first", installId = null)
+        server.user = "u2"
+        var counter = 0
+        server.installAnswer = { "i-new-${++counter}" }
+        server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "not_found", null, null, null) } }
+        sync.sync()
+        val waiting = links.all().filterValues { it.reregister || it.installId == null }.keys
+        assertEquals(2, waiting.size)
+        for (id in waiting) {
+            assertTrue(id, links.mayNotRun(id))
+            // Not a block: the switch is not taken away.
+            assertFalse(id, links.isDenied(id))
+        }
+        assertTrue(host.disabled.isEmpty())
+        server.heartbeatAnswer = { items -> items.map { HeartbeatAnswer(it.installId, "ok", "published", "1.0.0", null) } }
+        sync.sync()
+        for (id in waiting) assertFalse(id, links.mayNotRun(id))
+    }
+
+    @Test
+    fun aRegistrationAnswerThatIsNotAboutTheMacroIsTriedAgainNotSwitchedOff() = runBlocking {
+        for (code in listOf("FORBIDDEN", "UNKNOWN", "CONFLICT")) {
+            link()
+            server.user = "u2"
+            server.installs.clear()
+            server.installAnswer = { throw MarketException(code) }
+            answerWith(notFound("m1"))
+            sync.sync()
+            assertTrue(code, host.disabled.isEmpty())
+            assertTrue(code, links.get("m1")!!.reregister)
+            assertTrue(code, links.mayNotRun("m1"))
+            server.installAnswer = { "i-later" }
+            sync.sync()
+            assertEquals(code, "i-later", links.get("m1")!!.installId)
+            assertFalse(code, links.mayNotRun("m1"))
+            server.user = "u1"
+        }
+    }
+
+    @Test
     fun theTimeBudgetStopsRegistrations() = runBlocking {
         link("a", installId = null)
         link("b", installId = null)

@@ -131,6 +131,14 @@ class MarketLinks(private val directory: File) {
     /** Blocked, or the server does not know the install: the macro does not run, its requests do not go out, it cannot be turned on. */
     fun isDenied(localId: String): Boolean = isBlocked(localId) || mutable.value[localId]?.let { !it.removed && it.denied } == true
 
+    /**
+     * Denied, or not registered with the server yet (a first registration that did not go through, or one again after the
+     * account changed): the server could not tell this install about a block, so it does not run and its requests do not
+     * go out until it is registered. Turning it on and off is left alone (a wait is not a block).
+     */
+    fun mayNotRun(localId: String): Boolean =
+        isDenied(localId) || mutable.value[localId]?.let { !it.removed && (it.installId == null || it.reregister) } == true
+
     /** Writes the file first; the memory follows only when the write worked. Throws [IOException] when it did not. */
     @Synchronized
     fun put(localId: String, link: MarketLink) {
