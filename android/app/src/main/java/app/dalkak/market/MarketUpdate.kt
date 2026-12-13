@@ -229,14 +229,15 @@ object SecretRoutes {
 
     fun of(doc: MacroDoc, secret: String): Set<String> {
         // Any text that names `vars.<secret>` counts, even one that does not parse as a template: over-reading only keeps fewer values.
-        val reference = Regex("vars\\.${Regex.escape(secret)}(?![A-Za-z0-9_])")
+        val escapedSecret = Regex.escape(secret)
+        val reference = Regex("vars\\.$escapedSecret(?![A-Za-z0-9_])")
         fun mentions(value: Any?): Boolean = when (value) {
             is String -> value.contains("{{") && reference.containsMatchIn(value)
             is Map<*, *> -> value.values.any(::mentions)
             is List<*> -> value.any(::mentions)
             else -> false
         }
-        val own = Regex("\\{\\{\\s*vars\\.${Regex.escape(secret)}\\s*\\}\\}")
+        val own = Regex("\\{\\{\\s*vars\\.$escapedSecret\\s*\\}\\}")
         fun othersIn(value: Any?): Boolean = when (value) {
             is String -> own.replace(value, "").contains("{{")
             is Map<*, *> -> value.values.any(::othersIn)
