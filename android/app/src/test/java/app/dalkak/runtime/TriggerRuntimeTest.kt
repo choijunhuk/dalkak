@@ -499,6 +499,8 @@ class TriggerRuntimeTest : TriggerRuntimeHarness() {
         process.macros.save(intentYaml)
         process.start()
         repeat(300) { assertTrue(triggerRun(process, n = it)) }
+        // A disk-backed batch can take longer than a single run on Windows. Keep the ordinary idle deadline.
+        process.waitUntil("all 300 handlers", timeoutMs = 60_000) { seen.size == 300 }
         process.idle()
         assertEquals((0 until 300).map { "run-$it" }, seen.toList())
         // The store keeps the newest 200 records; every run left one and the ledger is empty.

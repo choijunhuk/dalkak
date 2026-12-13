@@ -107,9 +107,9 @@ abstract class TriggerRuntimeHarness {
         fun slot() = state().slots.values.single()
         fun firings() = state().firings
 
-        fun waitUntil(what: String, condition: () -> Boolean) = runBlocking {
+        fun waitUntil(what: String, timeoutMs: Long = 5_000, condition: () -> Boolean) = runBlocking {
             try {
-                withTimeout(5_000) { while (!condition()) delay(10) }
+                withTimeout(timeoutMs) { while (!condition()) delay(10) }
             } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
                 throw AssertionError("timed out waiting for $what")
             }
